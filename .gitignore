@@ -1,0 +1,44 @@
+node_modules/
+.astro/
+.astro-build-verify*/
+.vite-cache/
+.vite-cache-build/
+.vite-cache-build-codex/
+.vite-cache-codex-build/
+.vite-cache-verify/
+.wrangler-config/
+.wrangler-cache/
+.wrangler/
+out/
+dist/
+build/
+
+.env
+.env.*
+!.env.example
+
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+.DS_Store
+*.log
+
+backups/
+*.bak
+*.bak.*
+*.tmp
+*.swp
+tmp/
+
+# Local editor/workspace state
+.vscode/
+scratch/
+
+# TypeScript incremental cache
+*.tsbuildinfo
+
+# Local assistant notes
+claude.md
+CLAUDE.md

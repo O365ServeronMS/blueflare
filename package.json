@@ -1,0 +1,42 @@
+{
+  "name": "film.bluesia.net",
+  "version": "6.0.1",
+  "private": true,
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "test:image-normalization": "node --no-warnings --experimental-strip-types scripts/test-image-normalization.mjs",
+    "scan:image-hosts": "node --no-warnings --experimental-strip-types --import ./scripts/register-alias.mjs scripts/scan-ophim-image-hosts.mjs",
+    "preview": "astro build && wrangler dev dist/_worker.js/index.js --assets dist",
+    "deploy": "astro build && wrangler deploy dist/_worker.js/index.js --assets dist"
+  },
+  "dependencies": {
+    "@astrojs/cloudflare": "^12.6.13",
+    "@astrojs/react": "^4.4.2",
+    "@tailwindcss/postcss": "^4.3.0",
+    "@types/node": "^25.8.0",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "astro": "^5.15.9",
+    "autoprefixer": "^10.5.0",
+    "clsx": "^2.1.1",
+    "hls.js": "^1.6.16",
+    "lucide-react": "^1.16.0",
+    "postcss": "^8.5.14",
+    "react": "^19.2.6",
+    "react-dom": "^19.2.6",
+    "tailwind-merge": "^3.6.0",
+    "tailwindcss": "^4.3.0",
+    "typescript": "^6.0.3"
+  },
+  "devDependencies": {
+    "wrangler": "latest"
+  },
+  "browserslist": [
+    "Chrome >= 90",
+    "Firefox >= 90",
+    "Safari >= 14",
+    "Edge >= 90",
+    "not IE 11"
+  ]
+}

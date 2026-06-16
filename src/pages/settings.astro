@@ -1,0 +1,35 @@
+---
+import { ArrowLeft, Database, Globe2, ShieldCheck } from "lucide-react";
+import BaseLayout from "@/src/layouts/BaseLayout.astro";
+
+const apiBase = process.env.OPHIM_BASE_URL || "https://ophim1.com";
+---
+
+<BaseLayout title="Cài đặt - Bluesia Cinema">
+  <header class="sticky top-0 z-40 flex items-center gap-3 border-b border-white/5 bg-[#07090f]/90 px-4 py-4 backdrop-blur-xl">
+    <a href="/" class="grid h-11 w-11 place-items-center rounded-full bg-white/10 text-white"><ArrowLeft className="h-5 w-5" /></a>
+    <div>
+      <h1 class="text-2xl font-black">Cài đặt</h1>
+      <p class="text-sm text-zinc-400">Thông tin triển khai Cloudflare Free.</p>
+    </div>
+  </header>
+
+  <section class="grid gap-4 px-4 pt-6">
+    <div class="rounded-3xl bg-white/5 p-5 ring-1 ring-white/10">
+      <div class="mb-3 flex items-center gap-3 text-gold"><Globe2 className="h-6 w-6" /><h2 class="text-lg font-black text-white">Truy cập</h2></div>
+      <p class="text-sm leading-6 text-zinc-300">App đang mở không cần đăng nhập.</p>
+      <p class="mt-2 text-sm leading-6 text-zinc-400">Domain sản xuất giữ nguyên <code>film.bluesia.net</code>. Không đặt route proxy video qua app.</p>
+    </div>
+
+    <div class="rounded-3xl bg-white/5 p-5 ring-1 ring-white/10">
+      <div class="mb-3 flex items-center gap-3 text-gold"><Database className="h-6 w-6" /><h2 class="text-lg font-black text-white">Nguồn dữ liệu</h2></div>
+      <p class="break-all text-sm leading-6 text-zinc-300">{apiBase}</p>
+      <p class="mt-2 text-sm leading-6 text-zinc-400">Danh sách, tìm kiếm, chi tiết và tập phim đi qua proxy metadata nội bộ <code>/api/ophim/*</code>. Metadata và ảnh có thể được cache trên Cloudflare trong giới hạn 500 MiB.</p>
+    </div>
+
+    <div class="rounded-3xl bg-white/5 p-5 ring-1 ring-white/10">
+      <div class="mb-3 flex items-center gap-3 text-red-500"><ShieldCheck className="h-6 w-6" /><h2 class="text-lg font-black text-white">Miễn trừ trách nhiệm</h2></div>
+      <p class="text-sm leading-6 text-zinc-400">Ứng dụng này chỉ proxy metadata và tối ưu ảnh. Chúng tôi không lưu trữ, phân phối hay sở hữu bất kỳ tệp video nào trên máy chủ riêng. Nội dung phim đến từ nguồn dữ liệu bên thứ ba.</p>
+    </div>
+  </section>
+</BaseLayout>

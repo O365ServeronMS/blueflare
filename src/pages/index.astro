@@ -1,0 +1,28 @@
+---
+import BaseLayout from "@/src/layouts/BaseLayout.astro";
+import { HeroSlider } from "@/components/HeroSlider";
+import { SectionRow } from "@/components/SectionRow";
+import { TopBar } from "@/components/TopBar";
+import { createReturnToPath } from "@/lib/navigation";
+import { getHome } from "@/lib/ophim";
+
+const home = await getHome();
+const returnTo = createReturnToPath(Astro.url.pathname, Astro.url.search);
+const firstHeroSigned = home.hero[0]?.posterSigned || home.hero[0]?.thumbSigned;
+const heroPreloadSrcSet = firstHeroSigned
+  ? `${firstHeroSigned.m} 780w, ${firstHeroSigned.d} 1280w`
+  : undefined;
+---
+
+<BaseLayout>
+  {heroPreloadSrcSet && (
+    <Fragment slot="head">
+      <link rel="preload" as="image" imagesrcset={heroPreloadSrcSet} imagesizes="(min-width: 640px) 688px, calc(100vw - 32px)" />
+    </Fragment>
+  )}
+  <TopBar client:load />
+  <HeroSlider client:load items={home.hero} />
+  {home.sections.map((section) => (
+    <SectionRow title={section.title} href={section.href} items={section.items} returnTo={returnTo} />
+  ))}
+</BaseLayout>

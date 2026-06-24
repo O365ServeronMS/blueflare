@@ -4,12 +4,13 @@ import { useState } from "react";
 import { Play } from "lucide-react";
 
 type IframePlayerFacadeProps = {
+  onError?: () => void;
   src: string;
   poster?: string;
   title: string;
 };
 
-export function IframePlayerFacade({ src, poster, title }: IframePlayerFacadeProps) {
+export function IframePlayerFacade({ onError, src, poster, title }: IframePlayerFacadeProps) {
   const [isPlaying, setIsPlaying] = useState(false);
 
   if (isPlaying) {
@@ -17,42 +18,39 @@ export function IframePlayerFacade({ src, poster, title }: IframePlayerFacadePro
       <iframe
         src={src}
         title={title}
-        allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
-        referrerPolicy="origin"
+        allow="autoplay; fullscreen; picture-in-picture"
+        referrerPolicy="no-referrer-when-downgrade"
         allowFullScreen
+        onError={onError}
         className="h-full w-full border-0 bg-black"
       />
     );
   }
 
   return (
-    <div
+    <button
+      type="button"
+      aria-label={`Phát ${title}`}
       onClick={() => setIsPlaying(true)}
-      className="group relative h-full w-full cursor-pointer overflow-hidden bg-zinc-950 transition duration-300"
+      className="group relative block h-full w-full cursor-pointer overflow-hidden bg-obsidian text-left transition duration-300 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-glacier-beam"
     >
       {poster ? (
-        <picture>
-          <img
-            src={poster}
-            alt={title}
-            className="absolute inset-0 h-full w-full object-cover opacity-40 transition duration-700 ease-out group-hover:scale-105 group-hover:opacity-30"
-            loading="eager"
-            decoding="async"
-          />
-        </picture>
+        <img
+          src={poster}
+          alt=""
+          className="absolute inset-0 h-full w-full object-cover opacity-40 transition duration-700 ease-out group-hover:scale-105 group-hover:opacity-30"
+          loading="eager"
+          decoding="async"
+        />
       ) : null}
-      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/40 to-black/20" />
-      <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-4 text-center">
-        <div className="flex h-16 w-16 items-center justify-center rounded-full bg-gold/90 text-black shadow-glow transition duration-300 group-hover:scale-110 group-hover:bg-gold">
-          <Play className="h-6 w-6 fill-black ml-1 transition-transform group-hover:translate-x-0.5" />
-        </div>
-        <div className="space-y-1">
-          <span className="text-sm font-black text-white drop-shadow">Bấm để tải và xem phim</span>
-          <p className="text-xs text-zinc-400 max-w-[280px] mx-auto drop-shadow-sm">
-            Nguồn phát video nhúng sẽ được nạp sau khi nhấp chuột.
-          </p>
-        </div>
-      </div>
-    </div>
+      <span className="absolute inset-0 bg-obsidian/80 transition-colors duration-300 group-hover:bg-obsidian/65" />
+      <span className="absolute inset-0 grid place-items-center p-4">
+        <span className="player-play-pulse rounded-full">
+          <span className="flex h-[96px] w-[96px] items-center justify-center rounded-full border border-snow/20 bg-signal-blue text-snow shadow-[0_10px_32px_rgba(0,0,0,0.45)] transition duration-200 group-hover:scale-105 group-hover:bg-signal-blue/90 sm:h-[112px] sm:w-[112px]">
+            <Play className="ml-1.5 h-[44px] w-[44px] fill-current sm:ml-2 sm:h-[52px] sm:w-[52px]" aria-hidden="true" />
+          </span>
+        </span>
+      </span>
+    </button>
   );
 }

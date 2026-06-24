@@ -1,66 +1,66 @@
 # FilmBluesia
 
-A minimal, high-performance movie catalog and streaming application built with Astro and React. Deployed on Cloudflare Workers/Pages.
+A Vietnamese movie streaming catalog at **[film.bluesia.net](https://film.bluesia.net)** — browse, search, and watch movies with a fast, mobile-first interface.
 
-## Features
+---
 
-- **Astro + React**: Blazing fast server-side and client-side rendering.
-- **Upstream Integration**: Fetches metadata and streams from OPhim.
-- **Image Delivery**: Uses a shared external image cache (`img.bluesia.net`) with HMAC-signed URLs for poster/backdrop images. Requires `PUBLIC_IMAGE_CACHE_URL` and `IMAGE_CACHE_SIGNING_SECRET` environment variables. See [Architectural Decisions](docs/DECISIONS.md) for details.
-- **Responsive Images**: Uses native HTML `srcset` and `<picture>` tags to deliver optimal mobile (`m`) and desktop (`d`) signed image variants without user-agent detection.
-- **Cloudflare Native**: Designed to run efficiently on Cloudflare Pages/Workers using KV, R2, and Cache API.
+## What it does
 
-## Getting Started
+- **Browse & search** Vietnamese movie metadata sourced from the OPhim API
+- **Stream** via embedded players or direct HLS playback, device-aware (iOS vs Android/Desktop)
+- **Remember** your favorites and watch history, stored locally in your browser
+- **Load fast** — pages are edge-cached on Cloudflare, posters served from a shared image CDN
 
-### Prerequisites
+---
 
-- Node.js (v18 or higher)
-- npm
+## Stack (for the curious)
 
-### Installation
+| What | How |
+|---|---|
+| Pages & routing | [Astro 7](https://astro.build) (server-rendered) |
+| Interactive bits | React 19 (islands only) |
+| Styling | Tailwind CSS 4 |
+| Hosting | Cloudflare Workers |
+| Metadata cache | Cloudflare KV |
+| Images | `img.bluesia.net` (HMAC-signed CDN) |
+| Video | hls.js (direct) + Vidsrc embed |
 
-Install the project dependencies:
+---
+
+## Run it locally
 
 ```bash
 npm install
+npm run dev        # → http://localhost:4321
 ```
-
-### Development
-
-Run the development server locally:
 
 ```bash
-npm run dev
+npm run build      # production build
+npm run preview    # build + serve via Wrangler (mirrors Cloudflare env)
 ```
 
-The application will be accessible at `http://localhost:4321`.
+> **Deploy** is intentionally manual: `npm run deploy` — only run this when you mean it.
 
-### Build & Preview
+---
 
-Build the production site:
+## Project layout
+
+```
+src/pages/       # Routes: /, /movie/[slug], /list/[type], /search, …
+components/      # UI: MovieCard, HeroSlider, MoviePlayer, BottomNav, …
+lib/             # Logic: API client, caching, image URLs, types
+docs/            # Architecture notes (start with DECISIONS.md)
+scripts/         # Diagnostic & test scripts
+```
+
+---
+
+## For developers
+
+Full architectural decisions, cache rules, and anti-regression guidelines live in [`docs/DECISIONS.md`](docs/DECISIONS.md). Read it before touching cache behavior, image URLs, navigation, or playback.
+
+The only automated check is the build:
 
 ```bash
-npm run build
+npm run build    # must pass after every change
 ```
-
-Preview the Cloudflare Pages worker environment locally using Wrangler:
-
-```bash
-npm run preview
-```
-
-### Deployment
-
-Deploy to Cloudflare:
-
-```bash
-npm run deploy
-```
-
-## Troubleshooting & Docs
-
-For advanced caching architecture, image proxy details, and configuration:
-- [Cloudflare Caching Configuration](docs/CLOUDFLARE_CACHE.md)
-- [Image Proxy Troubleshooting](docs/IMAGE_TROUBLESHOOTING.md)
-- [Architectural Decisions](docs/DECISIONS.md)
-- [Project File Map](docs/FILE_MAP.md)

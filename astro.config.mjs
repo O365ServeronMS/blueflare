@@ -5,22 +5,15 @@ import react from "@astrojs/react";
 export default defineConfig({
   output: "server",
   site: "https://film.bluesia.net",
-  session: {
-    driver: "memory"
-  },
   integrations: [react()],
   adapter: cloudflare({
     imageService: "passthrough",
-    cloudflareModules: false,
-    workerEntryPoint: {
-      path: "src/worker.ts"
-    },
-    platformProxy: {
-      enabled: false,
-      persist: false
-    }
+    sessionKVBindingName: "KV"
   }),
   vite: {
+    define: {
+      "import.meta.env.PUBLIC_SNAPSHOT_BASE_URL": JSON.stringify(process.env.PUBLIC_SNAPSHOT_BASE_URL || "")
+    },
     cacheDir: process.env.VITE_CACHE_DIR || ".vite-cache-build",
     resolve: {
       alias: {

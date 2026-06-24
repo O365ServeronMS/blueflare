@@ -31,7 +31,6 @@ import { setCacheBypassRefresh } from "@/lib/runtime-env";
 import { normalizeMovieImage } from "@/lib/movie-images";
 import { buildCachedImagePair } from "@/lib/image-cache";
 
-export const IMAGE_CACHE_TTL_SECONDS = 1296000;
 export const LIST_CACHE_TTL_SECONDS = 1800;
 export const MOVIE_LONG_CACHE_TTL_SECONDS = 7776000;
 export const MOVIE_SHORT_CACHE_TTL_SECONDS = 86400;
@@ -68,14 +67,17 @@ export function displayEpisodeServerName(serverName?: string) {
   return /^vietsub/i.test(name) ? "OPhim" : name || "Server";
 }
 
+function normalizeFilterSlug(value?: string) {
+  const slug = String(value || "").trim().toLowerCase();
+  return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) ? slug : "";
+}
+
 function normalizeCountrySlug(country?: string) {
-  const slug = String(country || "").trim().toLowerCase();
-  return countryLabels[slug] ? slug : "";
+  return normalizeFilterSlug(country);
 }
 
 function normalizeCategorySlug(category?: string) {
-  const slug = String(category || "").trim().toLowerCase();
-  return categoryLabels[slug] ? slug : "";
+  return normalizeFilterSlug(category);
 }
 
 function jsonFetchOptions(revalidate: number) {
@@ -214,12 +216,14 @@ async function fetchMoviePayloadWithInfo(slug: string): Promise<MoviePayloadFetc
   const cachedInfo = moviePayloadCacheInfo(cached);
 
   if (cached && cachedEntry && isCacheEntryFresh(cachedEntry.cachedAt, cachedInfo.ttlSeconds)) {
-    logCacheEvent(cachedInfo.cacheClass === "full" ? "KV_METADATA_LONG_TTL_FULL" : "KV_METADATA_SHORT_TTL_TRAILER", {
-      namespace: policy.namespace,
-      key: url,
-      slug: safeSlug,
-      ttlSeconds: cachedInfo.ttlSeconds
-    });
+    if (import.meta.env.DEV) {
+      logCacheEvent(cachedInfo.cacheClass === "full" ? "KV_METADATA_LONG_TTL_FULL" : "KV_METADATA_SHORT_TTL_TRAILER", {
+        namespace: policy.namespace,
+        key: url,
+        slug: safeSlug,
+        ttlSeconds: cachedInfo.ttlSeconds
+      });
+    }
     return { payload: cached, refreshed: false, ...cachedInfo };
   }
 
@@ -283,8 +287,8 @@ function detailLabels(value?: SourceLabel[] | string) {
 
 const hiddenListSlugs = new Set(["khu-rung-than-bi"]);
 
-function visibleListCards(items: MovieCard[]) {
-  return items.filter((item) => item.slug && !hiddenListSlugs.has(item.slug));
+function visibleListCards(items: MovieCard[], preserveOfficialLatest = false) {
+  return items.filter((item) => item.slug && (preserveOfficialLatest || !hiddenListSlugs.has(item.slug)));
 }
 
 export async function normalizeCard(raw: SourceMovie, cdn?: string): Promise<MovieCard> {
@@ -368,12 +372,15 @@ export async function getList(type: string, page = 1, limit = 24, country?: stri
   const query = new URLSearchParams({
     page: String(safePage),
     limit: String(safeLimit),
-    sort_field: "modified",
+    sort_field: apiListType === "phim-moi-cap-nhat" ? "modified.time" : "modified",
     sort_type: "desc"
   });
 
   if (countrySlug) {
     query.set("country", countrySlug);
+  }
+  if (categorySlug && apiListType === type) {
+    query.set("category", categorySlug);
   }
 
   let payload: SourceListPayload;
@@ -384,6 +391,7 @@ export async function getList(type: string, page = 1, limit = 24, country?: stri
     } catch {
       const legacyQuery = new URLSearchParams({ page: String(safePage) });
       if (countrySlug) legacyQuery.set("country", countrySlug);
+      if (categorySlug && apiListType === type) legacyQuery.set("category", categorySlug);
       payload = await fetchJson<SourceListPayload>(`/danh-sach/phim-moi-cap-nhat?${legacyQuery.toString()}`, 300);
     }
   } else {
@@ -393,38 +401,52 @@ export async function getList(type: string, page = 1, limit = 24, country?: stri
   const { items, cdn, data } = getItems(payload);
   const pagination = data?.params?.pagination || data?.pagination || payload?.pagination || {};
   const titleParts = [listLabels[type] || "Danh sách phim"];
-  if (countrySlug) titleParts.push(countryLabels[countrySlug]);
-  if (categorySlug) titleParts.push(categoryLabels[categorySlug]);
+  if (countrySlug && countryLabels[countrySlug]) titleParts.push(countryLabels[countrySlug]);
+  if (categorySlug && categoryLabels[categorySlug]) titleParts.push(categoryLabels[categorySlug]);
 
   const cards = await Promise.all(items.map((item) => normalizeCard(item, cdn)));
 
+  const totalItems = Number(pagination?.totalItems || 0);
+  const totalItemsPerPage = Number(pagination?.totalItemsPerPage || safeLimit);
+  const computedTotalPages = totalItems > 0 && totalItemsPerPage > 0 ? Math.ceil(totalItems / totalItemsPerPage) : 0;
+
   return {
     title: titleParts.join(" - "),
-    items: visibleListCards(cards),
+    items: visibleListCards(cards, apiListType === "phim-moi-cap-nhat"),
     page: Number(pagination?.currentPage || safePage),
-    totalPages: Number(pagination?.totalPages || pagination?.total_pages || 0) || undefined
+    totalPages: Number(pagination?.totalPages || pagination?.total_pages || computedTotalPages) || undefined
   };
 }
 
 export async function searchMovies(keyword: string, page = 1, limit = 24): Promise<ListPayload> {
   const q = keyword.trim();
-  if (!q) return { title: "Tìm kiếm", items: [], page };
-  const payload = await fetchJson<SourceListPayload>(`/v1/api/tim-kiem?keyword=${encodeURIComponent(q)}&page=${page}&limit=${limit}`, 300);
+  const parsedPage = Number(page);
+  const parsedLimit = Number(limit);
+  const safePage = Number.isFinite(parsedPage) ? Math.max(1, Math.trunc(parsedPage)) : 1;
+  const safeLimit = Number.isFinite(parsedLimit)
+    ? Math.min(64, Math.max(12, Math.trunc(parsedLimit)))
+    : 24;
+  if (!q) return { title: "Tìm kiếm", items: [], page: safePage };
+  const payload = await fetchJson<SourceListPayload>(`/v1/api/tim-kiem?keyword=${encodeURIComponent(q)}&page=${safePage}&limit=${safeLimit}`, 300);
   const { items, cdn, data } = getItems(payload);
   const pagination = data?.params?.pagination || {};
   const cards = await Promise.all(items.map((item) => normalizeCard(item, cdn)));
   
+  const totalItems = Number(pagination?.totalItems || 0);
+  const totalItemsPerPage = Number(pagination?.totalItemsPerPage || safeLimit);
+  const computedTotalPages = totalItems > 0 && totalItemsPerPage > 0 ? Math.ceil(totalItems / totalItemsPerPage) : 0;
+
   return {
     title: `Tìm kiếm: ${q}`,
     items: cards.filter((item: MovieCard) => item.slug),
-    page: Number(pagination?.currentPage || page),
-    totalPages: Number(pagination?.totalPages || 0) || undefined
+    page: Number(pagination?.currentPage || safePage),
+    totalPages: Number(pagination?.totalPages || pagination?.total_pages || computedTotalPages) || undefined
   };
 }
 
 export async function getHome(): Promise<HomePayload> {
   const [latest, single, series, animation, tv, cinema, singleAuMy, singleHanQuoc] = await Promise.allSettled([
-    getList("phim-moi-cap-nhat", 1, 18),
+    getList("phim-moi-cap-nhat", 1, 24),
     getList("phim-le", 1, 18),
     getList("phim-bo", 1, 12),
     getList("hoat-hinh", 1, 12),
@@ -444,6 +466,17 @@ export async function getHome(): Promise<HomePayload> {
   const singleAuMyValue = value(singleAuMy);
   const singleHanQuocValue = value(singleHanQuoc);
 
+  const results = [latest, single, series, animation, tv, cinema, singleAuMy, singleHanQuoc];
+  const fulfilledItemCount = results.reduce((count, result) =>
+    count + (result.status === "fulfilled" ? result.value.items.length : 0), 0);
+  const firstFailure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (fulfilledItemCount === 0) {
+    const reason = firstFailure?.reason;
+    throw reason instanceof Error
+      ? reason
+      : new Error(reason ? String(reason) : "All home catalog sources returned no movies");
+  }
+
   const candidates: SpotlightCandidate[] = [
     ...latestValue.items.map((movie, order) => ({ movie, source: "latest", order })),
     ...cinemaValue.items.map((movie, order) => ({ movie, source: "cinema", order })),
@@ -458,6 +491,7 @@ export async function getHome(): Promise<HomePayload> {
   return {
     hero: buildSmartSpotlight(candidates, 24),
     sections: [
+      { title: "Phim mới cập nhật", href: "/list/phim-moi-cap-nhat", items: latestValue.items.slice(0, 24) },
       { title: "Phim lẻ", href: "/list/phim-le", items: singleValue.items },
       { title: "Phim bộ", href: "/list/phim-bo", items: seriesValue.items },
       { title: "TV Show", href: "/list/tv-shows", items: tvValue.items },

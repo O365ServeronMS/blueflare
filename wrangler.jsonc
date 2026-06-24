@@ -1,9 +1,8 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "film-bluesia-cloudflare",
-  "main": "dist/_worker.js/index.js",
+  "name": "film",
+  "main": "src/worker.ts",
   "assets": {
-    "directory": "./dist",
     "binding": "ASSETS"
   },
   "compatibility_date": "2026-05-30",
@@ -14,21 +13,26 @@
       "custom_domain": true
     }
   ],
-  "triggers": {
-    "crons": ["0 */2 * * *"]
-  },
   "observability": {
     "enabled": true,
     "logs": {
       "enabled": true,
+      "head_sampling_rate": 0.01,
       "invocation_logs": true,
       "persist": true
     }
   },
-  "r2_buckets": [
+  "version_metadata": {
+    "binding": "WORKER_VERSION"
+  },
+  "ratelimits": [
     {
-      "binding": "IMAGE_CACHE",
-      "bucket_name": "film-bluesia-cache"
+      "name": "SEARCH_RATE_LIMITER",
+      "namespace_id": "2026062201",
+      "simple": {
+        "limit": 60,
+        "period": 60
+      }
     }
   ],
   "kv_namespaces": [
@@ -38,14 +42,8 @@
     }
   ],
   "vars": {
-    "NEXT_PUBLIC_SITE_URL": "https://film.bluesia.net",
-    "HTML_CACHE_VERSION": "Jun26-v4",
     "IMAGE_CACHE_BASE_URL": "https://img.bluesia.net",
-    "BLUESIA_IMAGE_TRANSFORM_MODE": "cloudflare-free",
-    "IMAGE_CACHE_VERSION": "cf-img-jun-2026-v2",
-    "IMAGE_ALLOWED_HOSTS": "img.ophim1.com,img.ophim.live",
-    "IMAGE_ALLOWED_HOST_SUFFIXES": ".ophim.live,.ophim1.com",
-    "OPHIM_REFRESH_MAX_MOVIES": "24",
-    "OPHIM_REFRESH_DELAY_MS": "1500"
+    "SNAPSHOT_BASE_URL": "https://data.bluesia.net",
+    "PUBLIC_SNAPSHOT_BASE_URL": "https://data.bluesia.net"
   }
 }

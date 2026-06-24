@@ -7,6 +7,7 @@ import type { MovieCard } from "@/lib/types";
 type SearchSuggestProps = {
   initialQuery?: string;
   autoFocus?: boolean;
+  syncWithUrl?: boolean;
 };
 
 type SearchState = "idle" | "loading" | "ready" | "empty" | "error";
@@ -14,12 +15,30 @@ type SearchState = "idle" | "loading" | "ready" | "empty" | "error";
 const MIN_QUERY_LENGTH = 2;
 const SUGGESTION_LIMIT = 6;
 
-export function SearchSuggest({ initialQuery = "", autoFocus = false }: SearchSuggestProps) {
+export function SearchSuggest({ initialQuery = "", autoFocus = false, syncWithUrl = false }: SearchSuggestProps) {
   const [query, setQuery] = useState(initialQuery);
   const [items, setItems] = useState<MovieCard[]>([]);
   const [state, setState] = useState<SearchState>("idle");
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLFormElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!syncWithUrl) return;
+
+    function syncQuery() {
+      const nextQuery = new URLSearchParams(window.location.search).get("q") || "";
+      setQuery(nextQuery);
+      setOpen(false);
+      setItems([]);
+      setState("idle");
+      if (autoFocus && !nextQuery) inputRef.current?.focus();
+    }
+
+    syncQuery();
+    window.addEventListener("popstate", syncQuery);
+    return () => window.removeEventListener("popstate", syncQuery);
+  }, [autoFocus, syncWithUrl]);
 
   useEffect(() => {
     const q = query.trim();
@@ -41,12 +60,10 @@ export function SearchSuggest({ initialQuery = "", autoFocus = false }: SearchSu
         const nextItems = Array.isArray(data.items) ? data.items.slice(0, SUGGESTION_LIMIT) : [];
         setItems(nextItems);
         setState(nextItems.length > 0 ? "ready" : "empty");
-        setOpen(true);
       } catch {
         if (controller.signal.aborted) return;
         setItems([]);
         setState("error");
-        setOpen(true);
       }
     }, 280);
 
@@ -67,6 +84,7 @@ export function SearchSuggest({ initialQuery = "", autoFocus = false }: SearchSu
 
   function changeQuery(nextQuery: string) {
     setQuery(nextQuery);
+    setOpen(true);
     if (nextQuery.trim().length < MIN_QUERY_LENGTH) {
       setItems([]);
       setState("idle");
@@ -80,13 +98,14 @@ export function SearchSuggest({ initialQuery = "", autoFocus = false }: SearchSu
       <label className="flex min-w-0 items-center gap-3 rounded-2xl border border-white/10 bg-white/10 px-4 py-3 text-zinc-300 shadow-sm">
         <Search className="h-5 w-5 shrink-0" />
         <input
+          ref={inputRef}
           name="q"
           value={query}
           onChange={(event) => changeQuery(event.target.value)}
           onFocus={() => setOpen(true)}
           placeholder="Tìm kiếm phim, diễn viên..."
           className="min-w-0 flex-1 bg-transparent text-sm text-white outline-none placeholder:text-zinc-500"
-          autoFocus={autoFocus}
+          autoFocus={autoFocus && !syncWithUrl}
           autoComplete="off"
         />
       </label>
@@ -106,15 +125,21 @@ export function SearchSuggest({ initialQuery = "", autoFocus = false }: SearchSu
                 >
                   <span className="h-16 w-11 shrink-0 overflow-hidden rounded-md bg-zinc-900">
                     {movie.poster || movie.thumb ? (
-                      <img
-                        src={movie.thumbSigned?.d || movie.posterSigned?.d || movie.poster || movie.thumb || ""}
-                        srcSet={(movie.thumbSigned?.m || movie.posterSigned?.m) && (movie.thumbSigned?.d || movie.posterSigned?.d) ? `${movie.thumbSigned?.m || movie.posterSigned?.m} 480w, ${movie.thumbSigned?.d || movie.posterSigned?.d} 960w` : undefined}
-                        sizes="(max-width: 767px) 480px, 960px"
-                        alt=""
-                        className="h-full w-full object-cover"
-                        loading="lazy"
-                        decoding="async"
-                      />
+                      <picture>
+                        {(movie.thumbSigned?.m || movie.posterSigned?.m) && (movie.thumbSigned?.d || movie.posterSigned?.d) ? (
+                          <>
+                            <source media="(max-width: 767px)" srcSet={movie.thumbSigned?.m || movie.posterSigned?.m} />
+                            <source media="(min-width: 768px)" srcSet={movie.thumbSigned?.d || movie.posterSigned?.d} />
+                          </>
+                        ) : null}
+                        <img
+                          src={movie.thumbSigned?.d || movie.posterSigned?.d || movie.poster || movie.thumb || ""}
+                          alt=""
+                          className="h-full w-full object-cover"
+                          loading="lazy"
+                          decoding="async"
+                        />
+                      </picture>
                     ) : null}
                   </span>
                   <span className="min-w-0 flex-1">

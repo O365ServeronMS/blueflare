@@ -1,4 +1,7 @@
 import { defineMiddleware } from "astro:middleware";
+import { env as cloudflareEnv } from "cloudflare:workers";
+import { applyHtmlCacheStorageHeaders, applyNoStoreHeaders, isMoviePlaybackVariantUrl, type HtmlCachePolicy } from "@/lib/html-cache-headers";
+import { isMobilePlaybackUserAgent } from "@/lib/playback";
 import { setCacheBypassRefresh, setRuntimeEnv } from "@/lib/runtime-env";
 
 const CACHEABLE_LIST_TYPES = new Set(["phim-le", "phim-bo", "tv-shows", "hoat-hinh"]);
@@ -8,12 +11,6 @@ const MOVIE_LONG_HTML_TTL_SECONDS = 7776000;
 const MOVIE_SHORT_HTML_TTL_SECONDS = 86400;
 const STALE_WHILE_REVALIDATE_SECONDS = 1800;
 const DEFAULT_HTML_CACHE_VERSION = "2026-06-01-ophim-imdb-v5";
-
-type HtmlCachePolicy = {
-  browserMaxAge: number;
-  sharedMaxAge: number;
-  staleWhileRevalidate: number;
-};
 
 const PUBLIC_HTML_POLICIES = {
   home: { browserMaxAge: 0, sharedMaxAge: LIST_HTML_TTL_SECONDS, staleWhileRevalidate: STALE_WHILE_REVALIDATE_SECONDS },
@@ -31,15 +28,6 @@ function normalizedPath(pathname: string) {
 function isHtmlRequest(request: Request) {
   const accept = request.headers.get("accept") || "";
   return accept.includes("text/html") || accept.includes("*/*");
-}
-
-function cacheHeader(policy: HtmlCachePolicy) {
-  return [
-    "public",
-    `max-age=${policy.browserMaxAge}`,
-    `s-maxage=${policy.sharedMaxAge}`,
-    `stale-while-revalidate=${policy.staleWhileRevalidate}`
-  ].join(", ");
 }
 
 function publicHtmlPolicy(pathname: string): HtmlCachePolicy | null {
@@ -64,14 +52,43 @@ function publicHtmlPolicy(pathname: string): HtmlCachePolicy | null {
 }
 
 function htmlCacheVersion(env: Record<string, unknown> | undefined) {
+  const versionMetadata = env?.WORKER_VERSION;
+  if (versionMetadata && typeof versionMetadata === "object") {
+    const versionId = (versionMetadata as { id?: unknown }).id;
+    if (typeof versionId === "string" && versionId) return versionId;
+  }
+
   return String(env?.HTML_CACHE_VERSION || process.env.HTML_CACHE_VERSION || DEFAULT_HTML_CACHE_VERSION);
 }
 
-function canonicalCacheRequest(url: URL, version: string) {
+function canonicalHtmlSearch(url: URL) {
+  const path = normalizedPath(url.pathname);
+  const source = url.searchParams;
+  const canonical = new URLSearchParams();
+
+  if (/^\/list\/[^/]+$/.test(path)) {
+    for (const key of ["page", "country", "category"]) {
+      const value = source.get(key);
+      if (value) canonical.set(key, value);
+    }
+  } else if (/^\/movie\/[^/]+$/.test(path)) {
+    const returnTo = source.get("returnTo");
+    if (returnTo) canonical.set("returnTo", returnTo);
+  } else if (/^\/(category|the-loai|country|quoc-gia|year|nam)\/[^/]+$/.test(path)) {
+    const page = source.get("page");
+    if (page) canonical.set("page", page);
+  }
+
+  return canonical;
+}
+
+function canonicalCacheRequest(url: URL, version: string, request: Request) {
   const cacheUrl = new URL(url.toString());
-  cacheUrl.searchParams.delete("refresh");
-  cacheUrl.searchParams.delete("token");
-  cacheUrl.searchParams.sort();
+  cacheUrl.search = canonicalHtmlSearch(url).toString();
+  if (/^\/movie\/[^/]+$/.test(normalizedPath(url.pathname))) {
+    const userAgent = request.headers.get("user-agent") || "";
+    cacheUrl.searchParams.set("__playback_device", isMobilePlaybackUserAgent(userAgent) ? "mobile" : "desktop");
+  }
   cacheUrl.searchParams.set("__html_cache_version", version);
   return new Request(cacheUrl.toString(), { method: "GET" });
 }
@@ -91,41 +108,31 @@ function isExplicitlyPrivateHtml(pathname: string) {
   return PRIVATE_HTML_PATHS.has(path) || path.startsWith("/watch/") || path === "/search";
 }
 
-function applyHtmlCacheHeaders(response: Response, policy: HtmlCachePolicy) {
-  const value = cacheHeader(policy);
-  response.headers.set("Cache-Control", value);
-  response.headers.set("CDN-Cache-Control", value);
-  response.headers.set("Cloudflare-CDN-Cache-Control", value);
-  response.headers.append("Vary", "Accept-Encoding");
-}
-
-function applyNoStoreHeaders(response: Response) {
-  response.headers.set("Cache-Control", "no-store");
-  response.headers.set("CDN-Cache-Control", "no-store");
-  response.headers.set("Cloudflare-CDN-Cache-Control", "no-store");
-}
-
 export const onRequest = defineMiddleware(async (context, next) => {
-  const env = context.locals.runtime?.env as Record<string, unknown> | undefined;
+  const env = cloudflareEnv as unknown as Record<string, unknown>;
   setRuntimeEnv(env);
   const bypassRefresh = validRefreshBypass(context.url, env);
   setCacheBypassRefresh(bypassRefresh);
   const cacheVersion = htmlCacheVersion(env);
-  const cacheRequest = canonicalCacheRequest(context.url, cacheVersion);
+  const cacheRequest = canonicalCacheRequest(context.url, cacheVersion, context.request);
   const initialPolicy = publicHtmlPolicy(context.url.pathname);
   const canUseHtmlCache = ["GET", "HEAD"].includes(context.request.method) &&
     isHtmlRequest(context.request) &&
     Boolean(initialPolicy) &&
     !bypassRefresh &&
+    !isMoviePlaybackVariantUrl(context.url) &&
     typeof caches !== "undefined";
 
   if (canUseHtmlCache) {
     const cached = await caches.default.match(cacheRequest);
     if (cached) {
       const hit = new Response(cached.body, cached);
+      applyNoStoreHeaders(hit);
       hit.headers.set("X-Film-Bluesia-Cache", "HTML_CACHE_HIT");
       hit.headers.set("X-Film-Bluesia-HTML-Cache-Version", cacheVersion);
-      cacheEvent("HTML_CACHE_HIT", { type: "html", url: cacheRequest.url });
+      if (import.meta.env.DEV) {
+        cacheEvent("HTML_CACHE_HIT", { type: "html", url: cacheRequest.url });
+      }
       setCacheBypassRefresh(false);
       return hit;
     }
@@ -157,6 +164,13 @@ export const onRequest = defineMiddleware(async (context, next) => {
 
   const policy = publicHtmlPolicy(context.url.pathname);
   if (policy) {
+    if (isMoviePlaybackVariantUrl(context.url)) {
+      applyNoStoreHeaders(response);
+      response.headers.set("X-Film-Bluesia-Cache", "HTML_CACHE_BYPASS_PLAYBACK_VARIANT");
+      response.headers.set("X-Film-Bluesia-HTML-Cache-Version", cacheVersion);
+      return response;
+    }
+
     const movieCacheClass = response.headers.get("X-Film-Bluesia-Movie-Cache-Class");
     const finalPolicy = movieCacheClass === "full"
       ? PUBLIC_HTML_POLICIES.movieLong
@@ -164,7 +178,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
         ? PUBLIC_HTML_POLICIES.movieShort
         : policy;
     response.headers.delete("X-Film-Bluesia-Movie-Cache-Class");
-    applyHtmlCacheHeaders(response, finalPolicy);
+    applyHtmlCacheStorageHeaders(response, finalPolicy);
     response.headers.set("X-Film-Bluesia-Cache", bypassRefresh ? "HTML_CACHE_BYPASS_REFRESH" : "HTML_CACHE_MISS");
     response.headers.set("X-Film-Bluesia-HTML-Cache-Version", cacheVersion);
 
@@ -172,6 +186,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
       await caches.default.put(cacheRequest, response.clone());
       cacheEvent("HTML_CACHE_WRITE", { type: "html", url: cacheRequest.url, ttlSeconds: finalPolicy.sharedMaxAge });
     }
+    applyNoStoreHeaders(response);
   } else if (isExplicitlyPrivateHtml(context.url.pathname) || !context.url.pathname.startsWith("/api/")) {
     applyNoStoreHeaders(response);
   }

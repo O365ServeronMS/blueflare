@@ -1,14 +1,5 @@
 node_modules/
-.astro/
-.astro-build-verify*/
-.vite-cache/
-.vite-cache-build/
-.vite-cache-build-codex/
-.vite-cache-codex-build/
-.vite-cache-verify/
-.wrangler-config/
-.wrangler-cache/
-.wrangler/
+.next/
 out/
 dist/
 build/
@@ -45,3 +36,13 @@ docs/assets/
 # Local assistant notes
 claude.md
 CLAUDE.md
+
+# Local Blueflare signed-image cache
+backend/data/images/
+
+# Claude Code local state and worktrees (multi-GB if left untracked)
+.claude/
+.codex/
+
+# Astro content-collection cache (legacy stack)
+.astro/

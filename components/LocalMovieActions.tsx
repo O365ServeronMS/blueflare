@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useSyncExternalStore } from "react";
-import { Check, Clock3, Heart, Plus } from "lucide-react";
+import { Check, Clock3, Heart } from "lucide-react";
 import type { MovieCard } from "@/lib/types";
 
 const FAV_KEY = "film.bluesia.net:favorites";
@@ -71,11 +71,11 @@ export function useLocalMovies(key: "favorites" | "history") {
   return { items, setItems: (next: StoredMovie[]) => write(storageKey, next) };
 }
 
-export function MovieActions({ movie }: { movie: MovieCard }) {
+export function useFavoriteToggle(movie: MovieCard) {
   const favorites = useStoredMovies(FAV_KEY, LEGACY_FAV_KEY);
   const isFavorite = useMemo(() => favorites.some((item) => item.slug === movie.slug), [favorites, movie.slug]);
 
-  const toggleFavorite = () => {
+  const toggle = () => {
     const current = read(FAV_KEY, LEGACY_FAV_KEY);
     const next = current.some((item) => item.slug === movie.slug)
       ? current.filter((item) => item.slug !== movie.slug)
@@ -83,15 +83,30 @@ export function MovieActions({ movie }: { movie: MovieCard }) {
     write(FAV_KEY, next);
   };
 
+  return { isFavorite, toggle };
+}
+
+export function MovieActions({ movie }: { movie: MovieCard }) {
+  const { isFavorite, toggle: toggleFavorite } = useFavoriteToggle(movie);
+
   return (
-    <div className="grid grid-cols-2 gap-3">
-      <button onClick={toggleFavorite} className="flex min-h-12 items-center justify-center gap-2 rounded-lg border border-white/15 bg-smoke px-4 py-3 text-body font-bold text-snow transition-colors hover:border-white/30 hover:bg-white/5">
-        {isFavorite ? <Check className="h-5 w-5 text-signal-blue" /> : <Heart className="h-5 w-5" />}
-        {isFavorite ? "Đã lưu" : "Yêu thích"}
+    <div className="flex flex-wrap gap-2">
+      <button
+        onClick={toggleFavorite}
+        className="bf-secondary-cta bf-cta-compact"
+        aria-pressed={isFavorite}
+        aria-label={isFavorite ? "Bỏ khỏi danh sách của tôi" : "Thêm vào danh sách của tôi"}
+      >
+        {isFavorite ? <Check className="h-5 w-5" aria-hidden="true" /> : <Heart className="h-5 w-5" aria-hidden="true" />}
+        <span className="bf-cta-label">{isFavorite ? "Đã lưu" : "Danh sách của tôi"}</span>
       </button>
-      <button onClick={() => addHistory(movie)} className="flex min-h-12 items-center justify-center gap-2 rounded-lg border border-white/15 bg-smoke px-4 py-3 text-body font-bold text-snow transition-colors hover:border-white/30 hover:bg-white/5">
-        <Clock3 className="h-5 w-5" />
-        Lưu lịch sử
+      <button
+        onClick={() => addHistory(movie)}
+        className="bf-secondary-cta bf-cta-compact"
+        aria-label="Lưu lịch sử"
+      >
+        <Clock3 className="h-5 w-5" aria-hidden="true" />
+        <span className="bf-cta-label">Lưu lịch sử</span>
       </button>
     </div>
   );
@@ -99,12 +114,13 @@ export function MovieActions({ movie }: { movie: MovieCard }) {
 
 export function EmptyState({ title, description }: { title: string; description: string }) {
   return (
-    <div className="mx-4 mt-8 rounded-3xl border border-dashed border-white/15 bg-white/5 p-8 text-center">
-      <div className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-full bg-gold/15 text-gold">
-        <Plus className="h-7 w-7" />
+    <section className="bf-page-gutter flex min-h-[55vh] items-center py-20">
+      <div className="max-w-lg">
+        <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-netflix-red">Thư viện cá nhân</p>
+        <h2 className="mt-3 text-[32px] font-black tracking-tight text-white sm:text-[42px]">{title}</h2>
+        <p className="mt-4 text-[14px] leading-6 text-silver">{description}</p>
+        <a href="/" className="mt-6 inline-flex min-h-11 items-center rounded bg-white px-5 py-2.5 text-[13px] font-bold text-black">Khám phá phim</a>
       </div>
-      <h2 className="text-xl font-black">{title}</h2>
-      <p className="mt-2 text-sm text-zinc-400">{description}</p>
-    </div>
+    </section>
   );
 }

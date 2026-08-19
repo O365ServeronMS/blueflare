@@ -24,11 +24,10 @@
 
 ## 2026-06-18 Unified Movie Detail And Playback Page
 
-- **Decision**: The primary flow is List/Home -> `/movie/[slug]`. Movie metadata, episode selection, and playback live on the same page; new UI links must not navigate users to `/watch/[slug]`.
+- **Decision**: The only movie flow is List/Home -> `/movie/[slug]`. Movie metadata, episode selection, and playback live on the same page.
 - **Playback gate**: The `Xem phim` action reveals the selected player without autoplay. Embed playback keeps a second explicit Play interaction before the iframe is created. Direct HLS playback renders controls without an autoplay attribute.
 - **Source priority**: Desktop and Android prefer the iframe/embed source. iOS prefers direct native HLS. When embed is unavailable or HLS is explicitly requested, MSE-capable non-iOS browsers use the light hls.js build loaded through a dynamic import; iOS still attempts native HLS before any library path.
 - **Episodes**: Episode links update `/movie/[slug]` with `server`, `ep`, and `play=1`, preserve `returnTo`, and replace same-page episode history so browser Back returns to the source list instead of older episode selections.
-- **Legacy compatibility**: Existing `/watch/[slug]` URLs redirect to the equivalent `/movie/[slug]` player state. The redirect preserves playback selection and safe list context.
 - **Runtime boundary**: Video remains browser-to-upstream. Do not proxy, cache, download, or re-chunk iframe/HLS media through Cloudflare.
 
 ## 2026-06-16 Shared Image Cache Invariant
@@ -145,8 +144,14 @@
 - OPhim metadata normalization is centralized in `lib/ophim.ts`; prefer extending `normalizeCard()` and shared types instead of duplicating shape logic in UI.
 - Shared movie/source types belong in `lib/types.ts`.
 - Display-specific formatting belongs in `lib/utils.ts` or components, not in API route handlers.
-- VSEmbed fallback construction belongs in `lib/vsembed.ts`.
 - Need verification: no D1 binding is evident in `wrangler.jsonc`; do not assume active D1 storage without checking current config.
+
+### TMDB poster fallback is a guess, and must stay quarantined from identity
+
+- Providers sometimes supply no artwork at all (NguonC returns its bare domain as `thumb_url`). Such rows also carry no `tmdb_id`/`imdb_id`, so the verified-by-id pipeline cannot reach them; `refreshTmdbImageFallbacks()` guesses identity from `original_title` instead.
+- These rows have no year, so title equality is the only evidence available. Accept only an unambiguous exact-title match that has a poster; decline ambiguous and near-miss results. A wrong poster is worse than the placeholder.
+- Never write a search-derived match into `movies.tmdb_id`. Identity resolution reads that column, so a bad guess could merge two unrelated titles. The matched id belongs in `tmdb_image_fallback_id`, which identity never reads.
+- Only rows with no provider artwork are eligible, so a borrowed poster can never displace a real one. Every borrowed poster is reversible by selecting `tmdb_image_fallback_status='matched'`.
 
 ## UI
 
@@ -178,10 +183,10 @@
 
 ## Bottom Nav Source Tab Must Persist Across Child Pages
 
-- Navigation policy: category context for `/movie` and `/watch` pages should be carried by `returnTo=<encoded path+search>`, not hash fragments. Hash fragments are unavailable during Astro/server/static render. Bottom nav active state should use pathname plus `returnTo` and optional movie category fallback. Do not change Cloudflare/cache/video logic for nav active-state fixes.
+- Navigation policy: category context for `/movie` pages should be carried by `returnTo=<encoded path+search>`, not hash fragments. Hash fragments are unavailable during Astro/server/static render. Bottom nav active state should use pathname plus `returnTo` and optional movie category fallback. Do not change Cloudflare/cache/video logic for nav active-state fixes.
 - The legacy `from` and hash fallback exists only for old cached links after client load. New generated child links must use `returnTo`.
 
-- Unified movie pages are child pages of the source tab/category; legacy `/watch` redirects preserve that same context.
+- Unified movie pages are child pages of the source tab/category.
 - Opening a movie from a bottom-nav tab must keep that tab active while detail, player, and episode states are shown.
 - Active tab must not be derived only from the current pathname because `/movie/...` is a child route.
 - Do not default direct movie pages to `Trang chủ` when source context is unknown; unknown direct child URLs should have no forced source tab.
@@ -196,14 +201,6 @@
 - Default HLS buffer target should remain 60 seconds. Aggressive mode may target 180 seconds with a 300-second max cap only on good connections; 5-minute buffering is not a universal default.
 - Embed playback uses `IframePlayerFacade.tsx`; unified source selection logic is in `src/pages/movie/[slug].astro` and `components/MoviePlayer.tsx`.
 - Preserve mobile/embed fallback behavior unless the task targets player selection.
-
-## Vidsrc Playback Must Remain Isolated From OPhim Player Changes
-
-- OPhim playback may use hls.js plus native video fallback for direct m3u8 streams.
-- Vidsrc playback/API/embed flow must not be modified unless explicitly requested.
-- Do not remove dependencies used by Vidsrc.
-- Do not route Vidsrc through the OPhim HLS player.
-- Any future player optimization must check source/provider separation first.
 
 ## SEO And Public Files
 

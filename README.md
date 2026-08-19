@@ -1,94 +1,104 @@
-# FilmBluesia
+# 🎬 FilmBluesia
 
-A Vietnamese movie streaming catalog at **[film.bluesia.net](https://film.bluesia.net)** — browse, search, and watch movies with a fast, mobile-first interface.
+Vietnamese movie streaming, done fast 🚀 — browse, search, and watch at [phim.bluesia.net](https://phim.bluesia.net).
 
----
+## ✨ What it does
 
-## What it does
+- 🔍 Browse & search a canonical VN catalog merged by the Blueflare backend
+- 📱 Stream via device-aware embeds or native HLS — mobile-first, always
+- ⭐ Remember favorites & watch history right in `localStorage`
+- ⚡ Server-rendered on our own VPS, Cloudflare just does TLS/CDN duty
 
-- **Browse & search** Vietnamese movie metadata served by the **`catalog-api`** service (which proxies OPhim and enriches it with TMDB)
-- **Stream** via embedded players or direct HLS playback, device-aware (iOS vs Android/Desktop)
-- **Remember** your favorites and watch history, stored locally in your browser
-- **Load fast** — the site is prerendered static HTML on Cloudflare's edge; posters come pre-signed from a shared image CDN
+## 🏗️ Architecture
 
----
+Next.js 16 App Router, self-hosted — no Astro, no Workers, no edge magic. Runs in the `frontend` Docker service on `127.0.0.1:3100`, Caddy proxies it to the world.
 
-## Architecture in one line
+Same repo, same house: `backend/` owns provider sync, PostgreSQL, Valkey caching, and signed images at `img.bluesia.net`. Server Components talk to the API over the Docker network; browsers own playback + local state.
 
-The frontend is **static assets only** — no server, no Cloudflare Worker, no SSR. Everything that needs CPU (proxying OPhim, TMDB enrichment, HMAC-signing images, caching) runs on a separate **VPS `catalog-api`** at `img.bluesia.net/api/*`. The React islands fetch those payloads **client-side** in the browser.
-
----
-
-## Stack (for the curious)
+## 🧰 Stack
 
 | What | How |
 |---|---|
-| Pages & routing | [Astro 7](https://astro.build) — `output: "static"`, prerendered HTML (no SSR) |
-| Interactive bits | React 19 (islands only) |
-| Styling | Tailwind CSS 4 |
-| Hosting | Cloudflare **static assets** (no Worker, no KV) |
-| Catalog data · metadata · images | VPS `catalog-api` at `img.bluesia.net/api/*` (client-side fetch) |
-| Taxonomy lists | `ophim1.com/v1/api/{the-loai,quoc-gia}` (client-side) |
-| Images | `img.bluesia.net` — pre-signed by `catalog-api` (frontend never signs) |
-| Video | hls.js (direct HLS) + Vidsrc/VSEmbed embed |
-| User state | browser `localStorage` (favorites / history) |
+| 🖥️ Pages | Next.js 16 App Router + React Server Components |
+| ⚛️ Interactivity | React 19, client components only where needed |
+| 🎨 Styling | Tailwind CSS 4 |
+| 🐳 Runtime | Node 24 standalone container |
+| 🌐 Edge | Caddy + Cloudflare (plain proxy/CDN, no Worker) |
+| 🎞️ Catalog/images | Blueflare API + `img.bluesia.net` |
+| 📡 Providers | NguonC primary, KKPhim fills the gaps |
+| 🗄️ Data/cache | PostgreSQL + Valkey + Next render cache |
+| 🖼️ Images | Pre-signed `m`/`d` variants only |
+| ▶️ Video | hls.js light (lazy) + provider embeds |
 
----
-
-## Run it locally
+## 🏃 Run locally
 
 ```bash
 npm install
-npm run dev        # → http://localhost:4321
+npm run dev        # http://localhost:3000
 ```
 
 ```bash
-npm run build      # production build → dist/ (static assets, no _worker.js)
-npm run preview    # build + serve via Wrangler (mirrors the Cloudflare static host)
+npm run build      # production build
+npm run start      # serve the standalone build
 ```
 
-> `catalog-api` allowlists `localhost` and every `*.bluesia.net` origin, so catalog data loads fine in `dev`/`preview`.
-
----
-
-## Deploy
-
-Static assets, zero-Worker:
+Want the full stack? 🐳
 
 ```bash
-git push origin main   # Cloudflare auto-deploys the static assets
+cp backend/.env.example /opt/docker/stacks/blueflare/.env   # rồi điền secret
+cd /opt/docker/stacks/blueflare && docker compose up -d --build
 ```
 
-…or deploy manually when you mean it:
+## 🚢 Deploy on the VPS
+
+Codebase và runtime nằm ở hai chỗ (xem [ADR-001](docs/adr/ADR-001-tach-stack-runtime-khoi-codebase.md)):
+
+| | Đường dẫn | Nội dung |
+|---|---|---|
+| Codebase | `/home/ubuntu/blueflare` | repo này — nguồn duy nhất của mọi thứ trong git |
+| Runtime | `/opt/docker/stacks/blueflare` | `compose.yml`, `.env`, `deploy/`, `data/images/` |
+
+Compose build thẳng từ codebase qua `BLUEFLARE_SRC` (mặc định `/home/ubuntu/blueflare`),
+nên deploy code mới là hai bước:
 
 ```bash
-npm run deploy         # astro build + wrangler deploy
+git pull
+cd /opt/docker/stacks/blueflare && docker compose up -d --build frontend
+curl -fsS http://127.0.0.1:3100/healthz
 ```
 
-Production must run on a `*.bluesia.net` host for `catalog-api` CORS to apply.
-
----
-
-## Project layout
-
-```
-src/pages/       # Routes: /, /list/[type], /detail (movie shell), /search, /favorites, /history, /settings
-components/      # UI: MovieCard, HeroSlider, MoviePlayer, BottomNav, MovieDetailIsland, …
-lib/             # Logic: catalog-api client, image URLs, types, playback, navigation
-public/          # _redirects (/movie/* → /detail shell), _headers, static assets
-docs/            # Architecture notes (start with DECISIONS.md)
-```
-
-> `/movie/<slug>` has no per-slug page — it's an unbounded route. `public/_redirects` rewrites `/movie/*` to the static `/detail/` shell (HTTP 200), and `MovieDetailIsland` reads the slug from the URL and fetches detail client-side.
-
----
-
-## For developers
-
-Full architectural decisions, image-URL rules, and anti-regression guidelines live in [`docs/DECISIONS.md`](docs/DECISIONS.md) and [`CLAUDE.md`](CLAUDE.md). Read them before touching image URLs, navigation, or playback.
-
-The only automated check is the build:
+Nếu sửa `compose.yml` hay script trong `deploy/`, bản chuẩn nằm trong repo — đồng bộ sang
+stack rồi mới áp dụng:
 
 ```bash
-npm run build    # must pass after every change
+/home/ubuntu/blueflare/deploy/sync-stack.sh --dry-run   # xem trước
+/home/ubuntu/blueflare/deploy/sync-stack.sh
+```
+
+Đổi cấu hình mà không rebuild: `cd /opt/docker/stacks/blueflare && ./deploy/apply-env.sh`
+(script validate `.env` theo `.env.example` rồi tạo lại container từ image sẵn có).
+
+⚠️ Đừng bao giờ chạy `docker compose down -v` — cờ `-v` xóa named volume, tức là mất
+toàn bộ Postgres. Backup: `./deploy/backup-postgres.sh`.
+
+Then reload Caddy per [`backend/README.md`](backend/README.md). ✅
+
+## 🗂️ Project layout
+
+```
+src/app/           # App Router pages, routes, loading/error states
+components/        # Shared UI — cards, nav, pagination, playback
+lib/               # Catalog helpers (browser + cached server-side)
+public/            # Favicon, manifest, robots, sitemaps
+backend/           # VPS origin: API, worker, PostgreSQL, Valkey, images
+Dockerfile.frontend# Production standalone image
+docs/              # Architecture, cache, pagination, migration notes
+```
+
+🧭 Category context rides in `returnTo=<encoded path+search>` — page 2/3/etc. stays addressable and reload-safe.
+
+## ✅ The gate
+
+```bash
+npm run build
 ```

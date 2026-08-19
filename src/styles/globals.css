@@ -1,245 +1,355 @@
 @import "tailwindcss";
 
 @theme {
-  /* Colors */
-  --color-obsidian: #000000;
-  --color-smoke: #050409;
-  --color-ash-mist: #b8b6bb;
-  --color-iron-veil: #89868e;
-  --color-faded-print: #999999;
-  --color-snow: #ffffff;
-  --color-eclipse-indigo: #0e0a17;
-  --color-signal-blue: #3d6a99;
-  --color-glacier-beam: #71b8f2;
-
-  /* Typography */
-  --font-max-sans: 'Max Sans', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-sans: var(--font-max-sans);
-
-  /* Typography — Scale */
-  --text-caption: 10px;
-  --leading-caption: 1.6;
-  --tracking-caption: 0.83px;
-  --text-body: 14px;
-  --leading-body: 1.25;
-  --text-body-lg: 16px;
-  --leading-body-lg: 1.2;
-  --text-subheading: 18px;
-  --leading-subheading: 1.23;
+  --color-netflix-red: #e4312a;
+  --color-feature-card-gradient: #1d153f;
+  --color-deep-space: #000000;
+  --color-graphite: #2d2d2d;
+  --color-charcoal: #414141;
+  --color-slate: #5a5a5a;
+  --color-ash: #808080;
+  --color-silver: #b3b3b3;
+  --color-chalk-white: #ffffff;
+  --color-luxury-gold: #d4af37;
+  --font-sans: var(--font-inter), Inter, Roboto, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --text-caption: 13px;
+  --leading-caption: 1.5;
+  --text-body: 16px;
+  --leading-body: 1.5;
+  --text-subheading: 20px;
+  --leading-subheading: 1.25;
   --text-heading-sm: 24px;
-  --leading-heading-sm: 1.11;
-  --text-heading: 28px;
-  --leading-heading: 1.1;
-  --text-heading-lg: 35px;
-  --leading-heading-lg: 1;
-  --text-display: 56px;
-  --leading-display: 0.8;
-
-  /* Spacing */
-  --spacing-4: 4px;
-  --spacing-8: 8px;
-  --spacing-12: 12px;
-  --spacing-16: 16px;
-  --spacing-20: 20px;
-  --spacing-24: 24px;
-  --spacing-28: 28px;
-  --spacing-32: 32px;
-  --spacing-48: 48px;
-  --spacing-56: 56px;
-  --spacing-96: 96px;
-
-  /* Border Radius */
-  --radius-md: 4.5px;
+  --leading-heading-sm: 1.2;
+  --text-heading: 56px;
+  --leading-heading: 1.17;
+  --text-display: 100px;
+  --leading-display: 1;
+  --radius-sm: 2px;
   --radius-lg: 8px;
-  --radius-full: 100px;
+  --radius-2xl: 16px;
 }
 
 :root {
   color-scheme: dark;
-  --bottom-nav-height: 64px;
+  --bf-bg: #000000;
+  --bf-surface: #2d2d2d;
+  --bf-surface-strong: #414141;
+  --bf-border: #5a5a5a;
+  --bf-text-primary: #ffffff;
+  --bf-text-secondary: #b3b3b3;
+  --bf-text-tertiary: #808080;
+  --bf-accent: #e4312a;
+  --bf-page-gutter: clamp(16px, 4vw, 72px);
+  --bf-nav-height: 64px;
+  --bf-motion-fast: 160ms;
+  --bf-motion-media: 220ms;
+  --bf-space-4: 4px;
+  --bf-space-8: 8px;
+  --bf-space-12: 12px;
+  --bf-space-16: 16px;
+  --bf-space-24: 24px;
+  --bf-space-32: 32px;
+  --bf-space-36: 36px;
+  --bf-space-64: 64px;
+  --bf-space-100: 100px;
+  --bf-space-128: 128px;
+  --bf-space-148: 148px;
 }
 
-* {
-  box-sizing: border-box;
-}
+* { box-sizing: border-box; }
 
 html {
-  scroll-behavior: smooth;
-  background: var(--color-obsidian);
-  -webkit-text-size-adjust: 100%;
-  text-size-adjust: 100%;
+  background: var(--bf-bg);
+  color: var(--bf-text-primary);
   overflow-x: clip;
+  scroll-behavior: smooth;
+  text-size-adjust: 100%;
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
   min-height: 100vh;
   margin: 0;
-  background: var(--color-obsidian);
-  color: var(--color-snow);
   overflow-x: clip;
+  background: var(--bf-bg);
+  color: var(--bf-text-primary);
+  font-family: var(--font-inter), Inter, Roboto, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
-button, input, select, textarea {
-  font: inherit;
-}
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+/* Posters/backdrops render at their real, full color — no filter is ever
+   applied to img[data-movie-poster]. */
+
+/* Trending rank numeral — the "Netflix Top 10" glossy embossed numeral, seated
+   in the poster's bottom-left corner: a grey-to-black gradient fill clipped to
+   the glyph with a crisp white outline, rather than a flat silhouette.
+   Sized against the poster frame (container query) so it stays proportional at
+   every breakpoint instead of tracking the viewport. */
+.bf-poster-frame { container-type: inline-size; }
+
+.bf-rank {
+  display: block;
+  opacity: 0.47;
+  font-size: 64px; /* fallback where container queries are unavailable */
+  font-size: 40cqw;
+  font-weight: 900;
+  line-height: 0.78;
+  letter-spacing: -0.04em;
+  background: linear-gradient(180deg, #8a8a8a 0%, #1a1a1a 58%, #000000 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-stroke: 3px #fff;
+  -webkit-text-stroke: 1.8cqw #fff;
+  paint-order: stroke fill;
 }
 
-::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
-  border-radius: 999px;
+a { text-decoration: none; }
+button, input, select, textarea { font: inherit; }
+button, a { -webkit-tap-highlight-color: transparent; }
+::selection { background: var(--bf-accent); color: #fff; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { border-radius: 999px; background: rgba(255, 255, 255, 0.18); }
+:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+.bf-search-input:focus-visible { outline: none; }
+
+.bf-page-gutter { padding-inline: var(--bf-page-gutter); }
+.bf-content-width { width: 100%; max-width: 1920px; margin-inline: auto; }
+.bf-nav-row { height: var(--bf-nav-height); }
+
+.bf-nav-surface { background: linear-gradient(180deg, rgba(0, 0, 0, 0.92), rgba(0, 0, 0, 0)); }
+.bf-nav-surface[data-scrolled="true"],
+.bf-nav-surface[data-open="true"] { background: rgba(0, 0, 0, 0.96); }
+
+.bf-hero-overlay {
+  background:
+    linear-gradient(90deg, #000 0%, rgba(0, 0, 0, 0.88) 24%, rgba(0, 0, 0, 0.42) 52%, rgba(0, 0, 0, 0.08) 76%),
+    linear-gradient(180deg, rgba(0, 0, 0, 0.46) 0%, transparent 28%, rgba(0, 0, 0, 0.08) 58%, #000 100%);
 }
 
-.safe-bottom {
-  padding-bottom: calc(var(--bottom-nav-height) + env(safe-area-inset-bottom));
+.bf-detail-overlay {
+  background:
+    linear-gradient(90deg, #000 0%, rgba(0, 0, 0, 0.88) 30%, rgba(0, 0, 0, 0.18) 72%),
+    linear-gradient(180deg, rgba(0, 0, 0, 0.24), transparent 38%, #000 100%);
 }
 
-@media (orientation: landscape) and (max-height: 560px) {
-  :root {
-    --bottom-nav-height: 44px;
-  }
+/* Standard Play CTA — the single button style used everywhere a Play/Phát
+   action appears (hero, detail page, mobile hero row): flat brand red, no
+   gradient. */
+.bf-play-cta,
+.bf-secondary-cta,
+.bf-icon-cta {
+  display: inline-flex;
+  min-height: 3rem;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border-radius: 4px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transition: background var(--bf-motion-fast) ease, transform var(--bf-motion-fast) ease;
+}
 
-  .watch-header {
+.bf-play-cta,
+.bf-secondary-cta {
+  padding: 0.75rem 1rem;
+}
+
+.bf-icon-cta {
+  width: 3rem;
+  flex: none;
+  padding: 0;
+}
+
+@media (min-width: 768px) {
+  .bf-play-cta,
+  .bf-secondary-cta,
+  .bf-icon-cta { font-size: 14px; }
+  .bf-play-cta { padding: 0.75rem 1.75rem; }
+  .bf-secondary-cta { padding: 0.75rem 1.25rem; }
+}
+
+.bf-play-cta {
+  background: var(--color-netflix-red);
+  color: #fff;
+}
+
+.bf-secondary-cta,
+.bf-icon-cta {
+  background: color-mix(in srgb, var(--color-charcoal) 80%, transparent);
+  color: var(--color-chalk-white);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .bf-play-cta:hover { background: #ff5c50; }
+  .bf-secondary-cta:hover,
+  .bf-icon-cta:hover { background: var(--color-charcoal); }
+}
+
+.bf-play-cta:active,
+.bf-secondary-cta:active,
+.bf-icon-cta:active { transform: translateY(1px); }
+
+.bf-play-cta:focus-visible,
+.bf-secondary-cta:focus-visible,
+.bf-icon-cta:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .bf-play-cta,
+  .bf-secondary-cta,
+  .bf-icon-cta { transition: none; }
+  .bf-play-cta:active,
+  .bf-secondary-cta:active,
+  .bf-icon-cta:active { transform: none; }
+}
+
+/* Secondary CTA that collapses to an icon-only square on phones. */
+.bf-cta-compact {
+  width: 3rem;
+  flex: none;
+  padding: 0;
+  gap: 0;
+}
+
+.bf-cta-compact .bf-cta-label { display: none; }
+
+@media (min-width: 768px) {
+  .bf-cta-compact {
+    width: auto;
+    padding: 0.75rem 1.25rem;
     gap: 0.5rem;
-    padding-block: 0.375rem;
   }
-
-  .watch-header-action {
-    height: 2.25rem;
-    width: 2.25rem;
-  }
-
-  .watch-header-content,
-  .watch-header-copy {
-    display: flex;
-    min-width: 0;
-    align-items: baseline;
-    gap: 0.6rem;
-  }
-
-  .watch-header-eyebrow {
-    display: none;
-  }
-
-  .watch-header-title {
-    font-size: 0.875rem;
-    line-height: 1.25rem;
-  }
-
-  .watch-header-meta {
-    flex-shrink: 0;
-    font-size: 0.6875rem;
-  }
-
-  .bottom-nav {
-    padding-bottom: calc(2px + env(safe-area-inset-bottom));
-    padding-top: 2px;
-  }
-
-  .bottom-nav-grid {
-    height: 40px;
-  }
-
-  .bottom-nav-item {
-    min-height: 40px;
-    padding-block: 0;
-  }
-
-  .bottom-nav-icon {
-    height: 1.25rem;
-    margin-bottom: 0;
-    width: 1.25rem;
-  }
-
-  .bottom-nav-label {
-    display: none;
-  }
+  .bf-cta-compact .bf-cta-label { display: inline; }
 }
 
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
+.bf-media-card {
+  position: relative;
+  isolation: isolate;
+  transform-origin: center;
+  transition: transform var(--bf-motion-media) ease, opacity var(--bf-motion-fast) ease;
+  content-visibility: auto;
 }
 
-.no-scrollbar {
-  -ms-overflow-style: none;
-  scrollbar-width: none;
+@media (hover: hover) and (pointer: fine) {
+  .bf-media-card:hover,
+  .bf-media-card:focus-within { z-index: 20; transform: scale(1.045); }
 }
+
+.bf-tag {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 3px 10px;
+  border-radius: 4px;
+  line-height: 1.5;
+}
+.bf-tag-accent { background: var(--color-netflix-red); color: #fff; }
+.bf-tag-outline { border: 1px solid var(--color-netflix-red); color: var(--color-netflix-red); background: transparent; }
+.bf-tag-outline[aria-current="true"] { background: var(--color-netflix-red); color: #fff; }
+
+.bf-card-vignette { background: linear-gradient(180deg, transparent 44%, rgba(0, 0, 0, 0.86) 100%); }
+.bf-rail-track { scrollbar-width: none; scroll-padding-inline: var(--bf-page-gutter); }
+.bf-rail-track::-webkit-scrollbar,
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { scrollbar-width: none; }
 
 .line-clamp-1, .line-clamp-2, .line-clamp-3 {
-  overflow: hidden;
   display: -webkit-box;
+  overflow: hidden;
   -webkit-box-orient: vertical;
 }
-
 .line-clamp-1 { -webkit-line-clamp: 1; }
 .line-clamp-2 { -webkit-line-clamp: 2; }
 .line-clamp-3 { -webkit-line-clamp: 3; }
 
-.movie-synopsis-copy {
-  margin: 0;
-}
-
+.movie-synopsis { --bf-synopsis-lines: 2; }
+.movie-synopsis-copy { margin: 0; }
 .movie-synopsis:not(.is-expanded) .movie-synopsis-copy {
   display: -webkit-box;
   overflow: hidden;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: var(--bf-synopsis-lines);
 }
+.movie-synopsis-icon { transition: transform var(--bf-motion-fast) ease; }
+.movie-synopsis.is-expanded .movie-synopsis-icon { transform: rotate(180deg); }
 
-.movie-synopsis-icon {
-  transition: transform 160ms ease;
+@keyframes bf-reveal {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
 }
+.bf-reveal { animation: bf-reveal 420ms ease both; }
 
-.movie-synopsis.is-expanded .movie-synopsis-icon {
-  transform: rotate(180deg);
-}
-
-@keyframes fadeIn {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
+@media (max-width: 767px) {
+  :root { --bf-nav-height: 56px; }
+  .bf-hero-overlay {
+    background:
+      linear-gradient(180deg, rgba(0, 0, 0, 0.32) 0%, transparent 24%, rgba(0, 0, 0, 0.18) 48%, #000 100%),
+      linear-gradient(90deg, rgba(0, 0, 0, 0.76), rgba(0, 0, 0, 0.08));
   }
 }
 
-.hero-cinematic-overlay {
-  background:
-    linear-gradient(180deg, rgba(0, 0, 0, 0.5) 0%, transparent 26%, rgba(0, 0, 0, 0.18) 48%, #000 100%),
-    linear-gradient(90deg, rgba(0, 0, 0, 0.9) 0%, rgba(0, 0, 0, 0.5) 48%, transparent 82%);
-}
+/* Short landscape phones: vertical space is the scarce resource, so the nav
+   band shrinks to the 44px tap-target floor, stops painting a solid bar over
+   the artwork, and the heroes stop being taller than the viewport. */
+@media (orientation: landscape) and (max-height: 560px) {
+  :root { --bf-nav-height: 44px; }
 
-@keyframes heroReveal {
-  from { opacity: 0.35; transform: scale(1.025); }
-  to { opacity: 1; transform: scale(1); }
-}
+  .watch-header { padding-block: 6px; }
+  .watch-header-copy { display: flex; align-items: baseline; gap: 8px; }
 
-@keyframes playerPlayPulse {
-  0%, 100% {
-    opacity: 0.88;
-    box-shadow: 0 0 0 0 rgba(61, 106, 153, 0.28);
+  .bf-nav-surface { background: linear-gradient(180deg, rgba(0, 0, 0, 0.68), rgba(0, 0, 0, 0)); }
+
+  .bf-hero-shell {
+    height: 100svh;
+    min-height: 320px;
+    max-height: none;
   }
-  50% {
-    opacity: 1;
-    box-shadow: 0 0 0 12px rgba(61, 106, 153, 0.08);
-  }
-}
 
-.player-play-pulse {
-  animation: playerPlayPulse 2.4s ease-in-out infinite;
+  /* Landscape phones are ~740-930px wide, so the sm:/md: type scale would
+     otherwise apply full desktop typography inside a 360px-tall viewport and
+     push the Play CTA below the fold. The hero shrinks to its content instead
+     of forcing a viewport-height block, and the top padding clears the
+     floating back button so the two never collide. */
+  .bf-detail-shell {
+    min-height: 0;
+    padding-top: calc(var(--bf-nav-height) + 0.5rem);
+    padding-bottom: 1rem;
+  }
+
+  /* Only the inner content column carries the page gutter. The back button is
+     absolutely positioned against the padding box, so it stays at the gutter
+     while the text column moves right — landscape trades plentiful horizontal
+     space for the scarce vertical kind instead of stacking the two. */
+  .bf-detail-shell.bf-page-gutter { padding-left: calc(var(--bf-page-gutter) + 3.5rem); }
+
+  .bf-detail-shell [data-nav-back] { top: calc(var(--bf-nav-height) + 0.5rem); }
+
+  .bf-detail-shell h1 {
+    font-size: 28px;
+    margin-top: 0.25rem;
+  }
+
+  /* Nothing is removed to make the fold — the synopsis just collapses to one
+     line and the gaps tighten. "Xem thêm" still expands it in place. */
+  .bf-detail-shell .movie-synopsis {
+    /* ExpandableSynopsis sets this custom property inline, so a breakpoint
+       override has to outrank the style attribute. */
+    --bf-synopsis-lines: 1 !important;
+    margin-top: 0.5rem;
+  }
+
+  .bf-detail-shell .bf-hero-actions { margin-top: 0.75rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hero-cinematic * {
-    animation-duration: 0.01ms !important;
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
     scroll-behavior: auto !important;
-  }
-
-  .player-play-pulse {
-    animation: none;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

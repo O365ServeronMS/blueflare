@@ -28,7 +28,7 @@ function cleanFilter(value: string | string[] | undefined) {
 export async function generateMetadata({ params }: { params: Params }): Promise<Metadata> {
   const { type } = await params;
   const title = typeTitles[type] || "Danh sách phim";
-  return { title: `${title} — Bluesia Cinema`, description: `Khám phá ${title.toLowerCase()} trên Bluesia Cinema.` };
+  return { title: `${title} — Blueflare`, description: `Khám phá ${title.toLowerCase()} trên Blueflare.` };
 }
 
 export default async function ListPage({ params, searchParams }: { params: Params; searchParams: SearchParams }) {
@@ -44,7 +44,15 @@ export default async function ListPage({ params, searchParams }: { params: Param
   if (page > 1) currentSearch.set("page", String(page));
   const data = await getListServer(type, page, { country, category });
   const returnTo = createReturnToPath(`/list/${type}`, currentSearch.toString()) || `/list/${type}`;
-  const title = [typeTitles[type] || data.title, country, category].filter(Boolean).join(" · ");
+  // The heading names the catalog and nothing else. An active filter is a
+  // separate, removable control — folding it into the h1 with a middle dot
+  // turned the title into a breadcrumb, and printed the raw slug at that.
+  const activeFilter = country || category;
+  // Khi có bộ lọc, `data.title` là tên bộ lọc chứ không phải tên danh mục, nên
+  // tiêu đề phải lấy từ typeTitles trước và chỉ rơi về data.title khi không lọc.
+  const heading = typeTitles[type] || (activeFilter ? "Danh sách phim" : data.title);
+  const activeFilterLabel = activeFilter ? (data.title || activeFilter) : "";
+  const gridLabel = activeFilter ? `${heading}, lọc theo ${activeFilterLabel}` : heading;
 
   function listHref(nextPage: number, nextCountry = country, nextCategory = category) {
     const filters = new URLSearchParams();
@@ -57,15 +65,20 @@ export default async function ListPage({ params, searchParams }: { params: Param
   return (
     <div className="bf-content-width pb-10 pt-24 md:pt-28">
       <header className="bf-page-gutter">
-        <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-silver">Khám phá Blueflare</p>
-        <h1 className="mt-2 text-[32px] font-black tracking-tight text-chalk-white sm:text-[44px]">{title}</h1>
+        <h1 className="text-[32px] font-black tracking-tight text-chalk-white sm:text-[44px]">{heading}</h1>
+        {activeFilter ? (
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <span className="bf-tag bf-tag-outline" aria-current="true">{activeFilterLabel}</span>
+            <a href={listHref(1, "", "")} className="text-caption font-bold text-chalk-white transition-colors hover:text-netflix-red">Xóa bộ lọc</a>
+          </div>
+        ) : null}
       </header>
 
-      <section className="bf-page-gutter mt-7 grid grid-cols-2 gap-x-3 gap-y-7 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7" aria-label={title}>
+      <section className="bf-page-gutter mt-7 grid grid-cols-2 gap-x-3 gap-y-7 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7" aria-label={gridLabel}>
         {data.items.map((movie) => <MovieCard key={movie.slug} movie={movie} headingLevel={2} navSourceKey={type} returnTo={returnTo} />)}
       </section>
 
-      {!data.items.length ? <p className="bf-page-gutter mt-12 text-[15px] text-silver">Chưa có dữ liệu cho danh mục này.</p> : null}
+      {!data.items.length ? <p className="bf-page-gutter mt-12 text-body text-silver">Chưa có dữ liệu cho danh mục này.</p> : null}
       <Pagination currentPage={Math.min(data.page || page, data.totalPages || page)} totalPages={data.totalPages} buildUrl={(nextPage) => listHref(nextPage)} />
     </div>
   );

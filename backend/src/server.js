@@ -1,11 +1,19 @@
 import { timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
-import { cacheVersion, closeCache, getOrBuild } from './cache.js';
+import {
+  cacheVersion,
+  closeCache,
+  getOrBuild,
+  readWorkerHeartbeat,
+  redisHealth
+} from './cache.js';
 import { config } from './config.js';
 import { closeDatabase, migrate, postgresHealth } from './db.js';
+import { formatSweepStats, sweepImageCache } from './imageCacheSweep.js';
 import { serveSignedImage } from './images.js';
 import { providerHealth } from './repository.js';
 import { metricsSnapshot, observeCache, observeRequest } from './observability.js';
+import { assessWorkerHeartbeat } from './workerHealth.js';
 import {
   buildCountry,
   buildGenre,
@@ -16,7 +24,6 @@ import {
   buildSearch,
   buildTaxonomy
 } from './viewmodels.js';
-import { redisHealth } from './cache.js';
 
 function page(value) {
   const parsed = Number(value);
@@ -93,17 +100,39 @@ function validMetricsToken(request) {
   return expected.length > 0 && expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
+function publicWorkerHeartbeat(heartbeat) {
+  if (!heartbeat) return null;
+  return {
+    status: heartbeat.status,
+    updated_at: heartbeat.updated_at,
+    last_cycle_started_at: heartbeat.last_cycle_started_at,
+    last_success_at: heartbeat.last_success_at,
+    last_cycle_duration_ms: heartbeat.last_cycle_duration_ms,
+    failure_streak: heartbeat.failure_streak,
+    stage: heartbeat.stage
+  };
+}
+
 async function healthPayload() {
-  const [postgres, valkey, providers, version] = await Promise.all([
+  const [postgres, valkey, providers, version, heartbeat] = await Promise.all([
     postgresHealth().catch((error) => ({ ok: false, error: error.message })),
     redisHealth().catch((error) => ({ ok: false, error: error.message })),
     providerHealth().catch(() => []),
-    cacheVersion()
+    cacheVersion(),
+    readWorkerHeartbeat()
   ]);
+  const worker = {
+    heartbeat: publicWorkerHeartbeat(heartbeat),
+    ...assessWorkerHeartbeat(
+      heartbeat,
+      config.workerHeartbeatTtlSeconds * 1000
+    )
+  };
   return {
-    status: postgres.ok && valkey.ok ? 'ok' : 'degraded',
+    status: postgres.ok && valkey.ok && worker.ok ? 'ok' : 'degraded',
     postgres,
     valkey,
+    worker,
     cacheVersion: version,
     providers,
     timestamp: new Date().toISOString()
@@ -296,6 +325,38 @@ const server = http.createServer((request, response) => {
 server.listen(config.port, '0.0.0.0', () => {
   console.log('[api] listening on 0.0.0.0:' + config.port);
 });
+
+/**
+ * Keep the disposable image cache under its ceiling.
+ *
+ * Chained timeouts rather than an interval, so a slow sweep can never overlap
+ * itself, and unref'd so the caretaker never holds the process open during a
+ * shutdown.
+ */
+function scheduleImageCacheSweep() {
+  if (!config.imageCacheSweepIntervalMs) return;
+
+  async function run() {
+    try {
+      const stats = await sweepImageCache(config.imageCacheDir, {
+        maxBytes: config.imageCacheMaxBytes,
+        targetPercent: config.imageCacheEvictTargetPercent,
+        minAgeMs: config.imageCacheEvictMinAgeMs,
+        tmpMaxAgeMs: config.imageCacheTmpMaxAgeMs
+      });
+      const line = '[api] image cache sweep ' + formatSweepStats(stats);
+      if (stats.evicted || stats.tmpRemoved) console.warn(line);
+      else console.log(line);
+    } catch (error) {
+      console.warn('[api] image cache sweep failed', error.message);
+    }
+    setTimeout(run, config.imageCacheSweepIntervalMs).unref();
+  }
+
+  setTimeout(run, config.imageCacheSweepStartDelayMs).unref();
+}
+
+scheduleImageCacheSweep();
 
 async function shutdown(signal) {
   console.log('[api] received ' + signal + ', shutting down');

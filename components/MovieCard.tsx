@@ -2,6 +2,7 @@ import { Play } from "lucide-react";
 import type { MovieCard as MovieCardType } from "@/lib/types";
 import { hrefWithReturnTo } from "@/lib/navigation";
 import { getDisplayRating } from "@/lib/utils";
+import { ScoreBadges } from "@/components/ScoreBadges";
 
 const LOCAL_IMAGE_PLACEHOLDER = "/image-placeholder.svg";
 
@@ -69,16 +70,17 @@ export function MovieCard({
             data-fallback-src={fallbackUrl || undefined}
             data-original-src={primaryUrl || undefined}
             data-placeholder-src={LOCAL_IMAGE_PLACEHOLDER}
-            className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+            className="h-full w-full object-cover"
           />
           <span className="bf-card-vignette absolute inset-0 opacity-80 transition-opacity group-hover:opacity-100" aria-hidden="true" />
           <div className="absolute inset-x-0 bottom-0 flex items-end justify-between gap-3 p-3">
             <div className="min-w-0">
-              <Title className="line-clamp-1 text-[14px] font-bold leading-tight text-chalk-white sm:text-[15px]">{movie.name}</Title>
-              <p className="mt-1 flex items-center gap-2 text-[11px] text-silver">
+              <Title className="line-clamp-1 text-body font-bold leading-tight text-chalk-white">{movie.name}</Title>
+              <p className="mt-1 flex items-center gap-2 text-micro text-silver">
+                <ScoreBadges movie={movie} className="!text-micro" reserveSpace={false} />
                 {movie.year ? <span>{movie.year}</span> : null}
                 {status ? <span>{status}</span> : null}
-                {displayRating ? <span>{displayRating.score.toFixed(1)}</span> : null}
+                {displayRating ? <span className="font-bold text-luxury-gold">{displayRating.score.toFixed(1)}</span> : null}
               </p>
             </div>
             <span className="hidden h-9 w-9 shrink-0 place-items-center rounded-full bg-netflix-red text-chalk-white transition group-hover:grid group-focus-visible:grid">
@@ -106,23 +108,19 @@ export function MovieCard({
             data-fallback-src={fallbackUrl || undefined}
             data-original-src={primaryUrl || undefined}
             data-placeholder-src={LOCAL_IMAGE_PLACEHOLDER}
-            className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.025]"
+            className="h-full w-full object-cover"
           />
-          <span className="absolute inset-0 bg-black/0 transition-colors group-hover:bg-black/15" aria-hidden="true" />
           {rank ? (
             <span className="bf-rank pointer-events-none absolute bottom-0 left-1 z-10" aria-hidden="true">{rank}</span>
           ) : null}
-          {status ? (
-            <span className="bf-tag bf-tag-accent absolute left-2 top-2">{status}</span>
-          ) : null}
-          {displayRating ? (
-            <span className="bf-tag bf-tag-accent absolute right-2 top-2">{displayRating.score.toFixed(1)}</span>
-          ) : null}
         </div>
-        <Title className={compact ? "mt-2 line-clamp-1 text-[13px] font-medium text-chalk-white" : "mt-2.5 line-clamp-1 text-[14px] font-medium text-chalk-white sm:text-[15px]"}>{movie.name}</Title>
-        {!compact ? (
-          <p className="mt-1 line-clamp-1 text-[12px] text-silver">{[movie.year, movie.country].filter(Boolean).join(" · ")}</p>
-        ) : null}
+        <Title className={compact ? "mt-2 line-clamp-1 text-control font-medium text-chalk-white" : "mt-2 line-clamp-1 text-body font-medium text-chalk-white"}>{movie.name}</Title>
+        <p className="bf-card-meta">
+          <ScoreBadges movie={movie} className="!text-caption" reserveSpace={false} />
+          {displayRating ? <span className="font-bold text-luxury-gold">{displayRating.score.toFixed(1)}</span> : null}
+          {status ? <span>{status}</span> : null}
+          {movie.year ? <span>{movie.year}</span> : null}
+        </p>
       </article>
     </a>
   );

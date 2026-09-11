@@ -4,6 +4,7 @@ import {
   getDisplayRatings,
   getDisplayRating,
   ratingLabel,
+  getScoreBadges,
   normalizeEpisodeName,
 } from "./utils";
 
@@ -163,5 +164,44 @@ describe("normalizeEpisodeName (legacy utils version)", () => {
 
   test("returns indexed fallback for undefined", () => {
     expect(normalizeEpisodeName(undefined, 2)).toBe("Tập 3");
+  });
+});
+
+describe("getScoreBadges", () => {
+  test("reads both Rotten Tomatoes percentages from MDBList fields", () => {
+    expect(getScoreBadges({ tomatometer: 92, audienceScore: 79 })).toEqual({
+      tomato: { score: 92, fresh: true },
+      popcorn: { score: 79 },
+    });
+  });
+
+  test("marks a tomatometer below 60 as rotten", () => {
+    expect(getScoreBadges({ tomatometer: 59 }).tomato).toEqual({ score: 59, fresh: false });
+    expect(getScoreBadges({ tomatometer: 60 }).tomato).toEqual({ score: 60, fresh: true });
+  });
+
+  test("keeps either MDBList score independently optional", () => {
+    expect(getScoreBadges({ audienceScore: 65 })).toEqual({
+      tomato: undefined,
+      popcorn: { score: 65 },
+    });
+  });
+
+  test("omits both badges when neither source has a score", () => {
+    expect(getScoreBadges({})).toEqual({ tomato: undefined, popcorn: undefined });
+  });
+
+  test("does not use TMDB as a popcorn fallback", () => {
+    expect(getScoreBadges({ tmdbRating: 8.25 }).popcorn).toBeUndefined();
+    expect(getScoreBadges({ tmdb: { vote_average: 8.25 } }).popcorn).toBeUndefined();
+  });
+
+  test("accepts zero and rejects out-of-range percentages", () => {
+    expect(getScoreBadges({ tomatometer: 0, audienceScore: 0 })).toEqual({
+      tomato: { score: 0, fresh: false },
+      popcorn: { score: 0 },
+    });
+    expect(getScoreBadges({ tomatometer: 850 }).tomato).toBeUndefined();
+    expect(getScoreBadges({ audienceScore: 101 }).popcorn).toBeUndefined();
   });
 });

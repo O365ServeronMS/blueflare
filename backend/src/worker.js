@@ -1,7 +1,14 @@
 import { createHash } from 'node:crypto';
-import { closeCache, getOrBuild, invalidateResponseKeys } from './cache.js';
+import {
+  closeCache,
+  getOrBuild,
+  invalidateResponseKeys,
+  writeWorkerHeartbeat
+} from './cache.js';
 import { config } from './config.js';
+import { mapLimit } from './concurrency.js';
 import { closeDatabase, migrate } from './db.js';
+import { revalidateFrontend } from './frontendRevalidation.js';
 import { normalizeKkphim, normalizeNguonc } from './normalize.js';
 import { KkphimProvider } from './providers/KkphimProvider.js';
 import { NguoncProvider } from './providers/NguoncProvider.js';
@@ -10,6 +17,8 @@ import {
   getHeroTrendingRefreshState,
   listTmdbImageCandidates,
   listTmdbImageFallbackCandidates,
+  listTmdbLookupCandidates,
+  recordTmdbLookup,
   recordTmdbImageFailure,
   recordTmdbImageFallback,
   recordTmdbImageFallbackMiss,
@@ -23,52 +32,30 @@ import {
   saveCrawlCheckpoint,
   upsertCanonical,
   withHeroTrendingRefreshLock,
-  getMovieInvalidationDimensions
+  getMovieInvalidationDimensions,
+  getMdblistBackfillCursor,
+  saveMdblistBackfillCursor
 } from './repository.js';
-import { fetchTrendingMovieIds, fetchVerifiedTmdbImages, searchTmdbImagesByTitle } from './tmdb.js';
-import { buildHome } from './viewmodels.js';
-
-async function revalidateFrontend(tags) {
-  if (!config.frontendRevalidateSecret || !tags.length) return;
-  try {
-    const response = await fetch(config.frontendRevalidateUrl, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-blueflare-revalidate': config.frontendRevalidateSecret
-      },
-      body: JSON.stringify({ tags }),
-      signal: AbortSignal.timeout(config.revalidateTimeoutMs)
-    });
-    if (!response.ok) console.warn('[worker] frontend revalidation failed status=' + response.status);
-  } catch (error) {
-    console.warn('[worker] frontend revalidation unavailable', error.message);
-  }
-}
+import { formatPrewarmStats, prewarmImages } from './prewarm.js';
+import { backfillMdblistRatings, formatMdblistStats, syncMdblistRatings } from './mdblistRatingsSync.js';
+import {
+  fetchTrendingMovieIds,
+  fetchVerifiedTmdbImages,
+  searchTmdbIdByTitle,
+  searchTmdbImagesByTitle
+} from './tmdb.js';
+import { buildHome, buildList } from './viewmodels.js';
+import { runWorkerLoop } from './workerLoop.js';
 
 const providers = [new NguoncProvider(), new KkphimProvider()];
 let stopping = false;
 let lastBackfillRunAt = 0;
+let lastMdblistBackfillRunAt = 0;
+let mdblistBackfillResetDone = false;
 
 function providersFor(names) {
   const allow = new Set(names.map((name) => String(name).toLowerCase()));
   return providers.filter((provider) => allow.has(provider.name.toLowerCase()));
-}
-
-async function mapLimit(items, limit, callback) {
-  const results = new Array(items.length);
-  let cursor = 0;
-  async function runner() {
-    while (cursor < items.length) {
-      const index = cursor;
-      cursor += 1;
-      results[index] = await callback(items[index], index);
-    }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, () => runner())
-  );
-  return results;
 }
 
 function summaryFallback(provider, item) {
@@ -326,6 +313,76 @@ async function refreshTmdbImageFallbacks() {
   return results.filter(Boolean).map((movie) => movie.canonical_slug);
 }
 
+/**
+ * Give rows with no tmdb_id and no imdb_id a guessed TMDB id, so the MDBList
+ * passes have something to look a rating up by.
+ *
+ * Writes only `tmdb_lookup_id`, never `tmdb_id`: the same unambiguous
+ * exact-title rule as the artwork fallback still lets a wrong title through
+ * occasionally, and that must cost one row a wrong score rather than merge two
+ * unrelated titles. Returns nothing, because no visitor-visible field changed —
+ * the score arrives later, on the MDBList pass, which does its own invalidation.
+ */
+async function refreshTmdbLookups() {
+  if (!config.tmdbEnabled || !config.tmdbLookupEnabled || !config.tmdbApiKey) return;
+  const candidates = await listTmdbLookupCandidates();
+  if (!candidates.length) return;
+
+  const counts = { matched: 0, unmatched: 0, ambiguous: 0, error: 0 };
+  await mapLimit(candidates, config.tmdbLookupConcurrency, async (movie) => {
+    try {
+      const { tmdbId, status } = await searchTmdbIdByTitle({
+        title: movie.original_title,
+        mediaType: movie.media_type,
+        year: movie.year
+      });
+      const settled = status === 'matched' && tmdbId ? 'matched' : status;
+      counts[settled] = (counts[settled] || 0) + 1;
+      await recordTmdbLookup(movie.id, settled, tmdbId);
+    } catch (error) {
+      counts.error += 1;
+      await recordTmdbLookup(movie.id, 'error').catch(() => {});
+    }
+  });
+
+  console.log('[worker] tmdb lookup checked=' + candidates.length +
+    ' matched=' + counts.matched + ' unmatched=' + counts.unmatched +
+    ' ambiguous=' + counts.ambiguous + ' error=' + counts.error);
+}
+
+/**
+ * Warm the image cache for the catalog surfaces users land on first.
+ *
+ * The payloads come from the same viewmodels the API serves, so the prewarmer
+ * asks for exactly the asset URLs the next visitor will request - no second
+ * copy of the thumb/poster precedence rules to drift out of sync. Reading them
+ * through `getOrBuild` also leaves the list responses warm in Valkey.
+ */
+async function prewarmHotImages() {
+  if (!config.imagePrewarmEnabled) return;
+  const payloads = [];
+  try {
+    payloads.push((await getOrBuild('home', buildHome, { ttl: config.responseCacheTtlSeconds })).data);
+    for (const type of config.invalidateListTypes) {
+      for (let currentPage = 1; currentPage <= config.imagePrewarmPageDepth; currentPage += 1) {
+        const key = 'list:' + type + ':' + currentPage;
+        const result = await getOrBuild(key, () => buildList(type, currentPage), {
+          ttl: config.responseCacheTtlSeconds
+        });
+        payloads.push(result.data);
+      }
+    }
+  } catch (error) {
+    console.warn('[worker] image prewarm could not read catalog payloads', error.message);
+    return;
+  }
+
+  const stats = await prewarmImages(payloads);
+  const line = '[worker] image prewarm ' + formatPrewarmStats(stats);
+  if (stats.declined || stats.failed) console.warn(line);
+  else console.log(line);
+}
+
 async function syncCycle() {
   const headResults = [];
   if (config.syncEnabled) {
@@ -353,65 +410,195 @@ async function syncCycle() {
     ...tmdbFallbackSlugs
   ])];
   if (changedSlugs.length > 0) {
-    const changedMovies = await getMovieInvalidationDimensions(changedSlugs).catch((error) => {
-      console.warn("[worker] taxonomy invalidation lookup failed", error.message);
-      return [];
-    });
-    const keys = ['home'];
-    for (const type of config.invalidateListTypes) {
-      for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) keys.push('list:' + type + ':' + currentPage);
-    }
-    for (const movieSlug of changedSlugs) keys.push('movie:' + movieSlug);
-    for (const movie of changedMovies) {
-      for (const field of [movie.genres, movie.countries]) {
-        for (const item of Array.isArray(field) ? field : []) {
-          const slug = String(item?.slug || "").trim().toLowerCase();
-          if (!slug) continue;
-          const prefix = field === movie.genres ? 'genre:' : 'country:';
-          for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) keys.push(prefix + slug + ':' + currentPage);
-        }
-      }
-    }
-    await invalidateResponseKeys(keys);
-    const tags = ['home', 'list'];
-    for (const type of config.invalidateListTypes) tags.push('list:' + type);
-    for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) tags.push('page:' + currentPage);
-    tags.push(...changedSlugs.map((movieSlug) => 'movie:' + movieSlug));
-    for (const movie of changedMovies) {
-      for (const field of [movie.genres, movie.countries]) {
-        for (const item of Array.isArray(field) ? field : []) {
-          const slug = String(item?.slug || "").trim().toLowerCase();
-          if (!slug) continue;
-          tags.push((field === movie.genres ? 'category:' : 'country:') + slug);
-        }
-      }
-    }
-    await revalidateFrontend([...new Set(tags)]);
-    await getOrBuild('home', buildHome, { ttl: config.responseCacheTtlSeconds });
+    await invalidateForSlugs(changedSlugs);
     console.log('[worker] resource invalidation changed=' + changedSlugs.length + ' home precomputed');
   } else {
     console.warn('[worker] no canonical changes; existing cache remains active');
   }
+
+  const ratingChangedSlugs = [];
+  if (!stopping) ratingChangedSlugs.push(...await refreshMdblistRatings());
+  if (!stopping) await refreshTmdbLookups();
+  if (!stopping) ratingChangedSlugs.push(...await refreshMdblistBackfill());
+  if (ratingChangedSlugs.length) {
+    await invalidateForSlugs([...new Set(ratingChangedSlugs)]).catch((error) => {
+      console.warn('[worker] rating invalidation failed', error.message);
+    });
+  }
+  if (!stopping) await prewarmHotImages();
 }
 
-await migrate();
+/**
+ * Drop every cached response and render tag a set of changed movies can appear
+ * in, then rebuild the home payload.
+ *
+ * Shared by provider sync and both rating passes so there is one
+ * definition of that fan-out. Note the key set is intentionally not keyed by
+ * which slugs changed: list, genre and country pages are paginated windows over
+ * the whole catalog, so a single changed row can move any of them.
+ */
+async function invalidateForSlugs(changedSlugs) {
+  const changedMovies = await getMovieInvalidationDimensions(changedSlugs).catch((error) => {
+    console.warn("[worker] taxonomy invalidation lookup failed", error.message);
+    return [];
+  });
+  const keys = ['home'];
+  for (const type of config.invalidateListTypes) {
+    for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) keys.push('list:' + type + ':' + currentPage);
+  }
+  for (const movieSlug of changedSlugs) keys.push('movie:' + movieSlug);
+  for (const movie of changedMovies) {
+    for (const field of [movie.genres, movie.countries]) {
+      for (const item of Array.isArray(field) ? field : []) {
+        const slug = String(item?.slug || "").trim().toLowerCase();
+        if (!slug) continue;
+        const prefix = field === movie.genres ? 'genre:' : 'country:';
+        for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) keys.push(prefix + slug + ':' + currentPage);
+      }
+    }
+  }
+  await invalidateResponseKeys(keys);
+  const tags = ['home', 'list'];
+  for (const type of config.invalidateListTypes) tags.push('list:' + type);
+  for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) tags.push('page:' + currentPage);
+  tags.push(...changedSlugs.map((movieSlug) => 'movie:' + movieSlug));
+  for (const movie of changedMovies) {
+    for (const field of [movie.genres, movie.countries]) {
+      for (const item of Array.isArray(field) ? field : []) {
+        const slug = String(item?.slug || "").trim().toLowerCase();
+        if (!slug) continue;
+        tags.push((field === movie.genres ? 'category:' : 'country:') + slug);
+      }
+    }
+  }
+  await revalidateFrontend([...new Set(tags)]);
+  await getOrBuild('home', buildHome, { ttl: config.responseCacheTtlSeconds });
+}
 
+/**
+ * Attach MDBList critic/audience scores to the approved visible surfaces.
+ *
+ * Reads the same viewmodels the API serves, exactly like `prewarmHotImages()`
+ * below, so there is no second copy of "what is on the home page" to drift.
+ * Runs before the prewarm pass because it invalidates the list payloads the
+ * prewarmer then re-reads, which leaves the prewarmer warming the newest data.
+ */
+async function refreshMdblistRatings() {
+  if (!config.mdblistEnabled || !config.mdblistApiKeys.length) return [];
+
+  const sources = [];
+  try {
+    for (const bucket of config.mdblistRatingTypes) {
+      if (bucket === 'trending') {
+        const home = await getOrBuild('home', buildHome, { ttl: config.responseCacheTtlSeconds });
+        sources.push({ bucket, payload: home.data });
+        continue;
+      }
+      for (let currentPage = 1; currentPage <= config.mdblistPageDepth; currentPage += 1) {
+        const key = 'list:' + bucket + ':' + currentPage;
+        const result = await getOrBuild(key, () => buildList(bucket, currentPage), {
+          ttl: config.responseCacheTtlSeconds
+        });
+        sources.push({ bucket, payload: result.data });
+      }
+    }
+  } catch (error) {
+    console.warn('[worker] mdblist ratings could not read catalog payloads', error.message);
+    return [];
+  }
+
+  let stats;
+  try {
+    stats = await syncMdblistRatings(sources);
+  } catch (error) {
+    console.error('[worker] mdblist ratings pass failed', error);
+    return [];
+  }
+
+  const line = '[worker] mdblist ratings ' + formatMdblistStats(stats);
+  if (stats.declined || Object.keys(stats.errors).length) console.warn(line);
+  else console.log(line);
+  return stats.changedSlugs;
+}
+
+/**
+ * Walk the whole catalog for MDBList scores, one budget-limited slice per run,
+ * resuming from a persisted id cursor. The walk wraps rather than retiring, so
+ * rows that only became eligible after the cursor passed them still get picked
+ * up; a lap with nothing due costs one query and no API call.
+ * MDBLIST_BACKFILL_RESET=true forces it back to the start once per process.
+ */
+async function refreshMdblistBackfill() {
+  if (!config.mdblistBackfillEnabled || !config.mdblistApiKeys.length) return [];
+  if (Date.now() - lastMdblistBackfillRunAt < config.mdblistBackfillIntervalMs) return [];
+  lastMdblistBackfillRunAt = Date.now();
+
+  if (config.mdblistBackfillReset && !mdblistBackfillResetDone) {
+    await saveMdblistBackfillCursor({ reset: true }).catch(() => {});
+    mdblistBackfillResetDone = true;
+    console.log('[worker] mdblist backfill checkpoint reset');
+  }
+
+  let checkpoint;
+  try {
+    checkpoint = await getMdblistBackfillCursor();
+  } catch (error) {
+    console.warn('[worker] mdblist backfill checkpoint unavailable', error.message);
+    return [];
+  }
+  let stats;
+  try {
+    stats = await backfillMdblistRatings({ cursor: checkpoint.cursor });
+  } catch (error) {
+    console.error('[worker] mdblist backfill pass failed', error);
+    return [];
+  }
+
+  if (stats.cursor) {
+    await saveMdblistBackfillCursor({
+      cursor: stats.cursor.next
+    }).catch((error) => console.warn('[worker] mdblist backfill cursor save failed', error.message));
+  }
+
+  const line = '[worker] mdblist backfill ' + formatMdblistStats(stats);
+  if (stats.declined || Object.keys(stats.errors).length) console.warn(line);
+  else console.log(line);
+  return stats.changedSlugs;
+}
+
+const stopController = new AbortController();
 function stop(signal) {
   console.log('[worker] received ' + signal + ', stopping after current operation');
   stopping = true;
+  stopController.abort();
 }
 
 process.on('SIGTERM', () => stop('SIGTERM'));
 process.on('SIGINT', () => stop('SIGINT'));
 
-while (!stopping) {
-  const started = Date.now();
-  await refreshHeroTrendingIfDue();
-  if (!stopping) await syncCycle();
-  const elapsed = Date.now() - started;
-  const delay = Math.max(1000, config.syncIntervalMs - elapsed);
-  if (stopping) break;
-  await new Promise((resolve) => setTimeout(resolve, delay));
+try {
+  await runWorkerLoop({
+    initialize: migrate,
+    runCycle: async () => {
+      await refreshHeroTrendingIfDue();
+      if (!stopping) await syncCycle();
+    },
+    writeHeartbeat: writeWorkerHeartbeat,
+    intervalMs: config.syncIntervalMs,
+    // A cycle that outlives the heartbeat TTL is already reported as a dead
+    // worker by /api/health, so treat it as one: exit and let Compose restart.
+    cycleTimeoutMs: config.workerHeartbeatTtlSeconds * 1000,
+    signal: stopController.signal
+  });
+} catch (error) {
+  console.error('[worker] fatal worker failure', error);
+  process.exitCode = 1;
+} finally {
+  // A timed-out cycle can still hold a pooled client or a wedged Valkey socket,
+  // which would stall a graceful close forever. Bound it, then exit.
+  await Promise.race([
+    Promise.allSettled([closeCache(), closeDatabase()]),
+    new Promise((resolve) => setTimeout(resolve, 5000).unref())
+  ]);
+  process.exit();
 }
-
-await Promise.allSettled([closeCache(), closeDatabase()]);

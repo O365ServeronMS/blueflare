@@ -2,28 +2,25 @@
 
 @theme {
   --color-netflix-red: #e4312a;
-  --color-feature-card-gradient: #1d153f;
   --color-deep-space: #000000;
   --color-graphite: #2d2d2d;
   --color-charcoal: #414141;
-  --color-slate: #5a5a5a;
   --color-ash: #808080;
   --color-silver: #b3b3b3;
   --color-chalk-white: #ffffff;
   --color-luxury-gold: #d4af37;
-  --font-sans: var(--font-inter), Inter, Roboto, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --text-caption: 13px;
-  --leading-caption: 1.5;
-  --text-body: 16px;
-  --leading-body: 1.5;
-  --text-subheading: 20px;
-  --leading-subheading: 1.25;
-  --text-heading-sm: 24px;
-  --leading-heading-sm: 1.2;
-  --text-heading: 56px;
-  --leading-heading: 1.17;
-  --text-display: 100px;
-  --leading-display: 1;
+  --font-sans: var(--font-bf), "Be Vietnam Pro", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  /* Thang chữ đặt tên theo vai trò, không theo cỡ, để đổi giá trị mà không phải
+     đụng call site. Cố ý không đè lên text-xs/sm/base của Tailwind. Tầng display
+     (32-64px) không nằm ở đây: nó chỉ có hai vai trò và được viết thẳng trong
+     lớp của thẻ tiêu đề. */
+  --text-micro: 11px;
+  --text-caption: 12px;
+  --text-control: 13px;
+  --text-body: 15px;
+  --text-subheading: 17px;
+  --text-heading-sm: 20px;
+  --text-heading: 24px;
   --radius-sm: 2px;
   --radius-lg: 8px;
   --radius-2xl: 16px;
@@ -73,7 +70,7 @@ body {
   overflow-x: clip;
   background: var(--bf-bg);
   color: var(--bf-text-primary);
-  font-family: var(--font-inter), Inter, Roboto, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: var(--font-bf), "Be Vietnam Pro", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
 /* Posters/backdrops render at their real, full color — no filter is ever
@@ -111,6 +108,10 @@ button, a { -webkit-tap-highlight-color: transparent; }
 ::-webkit-scrollbar-thumb { border-radius: 999px; background: rgba(255, 255, 255, 0.18); }
 :focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
 .bf-search-input:focus-visible { outline: none; }
+/* The hero shell is tabbable for its arrow-key handler, and it clips its own
+   backdrop, so the ring is drawn inside the box rather than offset outward
+   where `overflow: hidden` would cut it off. */
+.bf-hero-shell:focus-visible { outline: 2px solid #fff; outline-offset: -4px; }
 
 .bf-page-gutter { padding-inline: var(--bf-page-gutter); }
 .bf-content-width { width: 100%; max-width: 1920px; margin-inline: auto; }
@@ -144,7 +145,7 @@ button, a { -webkit-tap-highlight-color: transparent; }
   justify-content: center;
   gap: 0.5rem;
   border-radius: 4px;
-  font-size: 13px;
+  font-size: var(--text-control);
   font-weight: 700;
   letter-spacing: 0.01em;
   white-space: nowrap;
@@ -165,7 +166,7 @@ button, a { -webkit-tap-highlight-color: transparent; }
 @media (min-width: 768px) {
   .bf-play-cta,
   .bf-secondary-cta,
-  .bf-icon-cta { font-size: 14px; }
+  .bf-icon-cta { font-size: var(--text-body); }
   .bf-play-cta { padding: 0.75rem 1.75rem; }
   .bf-secondary-cta { padding: 0.75rem 1.25rem; }
 }
@@ -229,6 +230,9 @@ button, a { -webkit-tap-highlight-color: transparent; }
   transform-origin: center;
   transition: transform var(--bf-motion-media) ease, opacity var(--bf-motion-fast) ease;
   content-visibility: auto;
+  /* Thiếu dòng này thì nội dung bị bỏ qua render được tính chiều cao 0 và thanh
+     cuộn giật khi cuộn nhanh qua rail. 300px xấp xỉ chiều cao một thẻ poster. */
+  contain-intrinsic-size: auto 300px;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -239,7 +243,7 @@ button, a { -webkit-tap-highlight-color: transparent; }
 .bf-tag {
   display: inline-flex;
   align-items: center;
-  font-size: 11px;
+  font-size: var(--text-micro);
   font-weight: 700;
   letter-spacing: 0.02em;
   padding: 3px 10px;
@@ -247,8 +251,43 @@ button, a { -webkit-tap-highlight-color: transparent; }
   line-height: 1.5;
 }
 .bf-tag-accent { background: var(--color-netflix-red); color: #fff; }
+/* Ink, not white: #d4af37 against #fff is ~2.0:1 and fails AA outright, while
+   against near-black it clears 8:1. */
+.bf-tag-gold { background: var(--color-luxury-gold); color: #100c02; }
+
+/* Hàng phần trăm 🍅/🍿. Chiều cao được giữ vô điều kiện khi hàng này đứng riêng
+   (hero, thẻ landscape). Ở thẻ poster nó nằm lồng trong `.bf-card-meta`, và
+   chính `.bf-card-meta` mới là thứ giữ cho lưới không xô. */
+.bf-score-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 18px;
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1;
+  color: var(--color-chalk-white);
+}
+.bf-score { display: inline-flex; align-items: center; gap: 4px; }
+.bf-score-icon { width: 15px; height: 15px; flex: none; }
 .bf-tag-outline { border: 1px solid var(--color-netflix-red); color: var(--color-netflix-red); background: transparent; }
 .bf-tag-outline[aria-current="true"] { background: var(--color-netflix-red); color: #fff; }
+
+/* Dòng meta duy nhất dưới tiêu đề thẻ poster. Chiều cao giữ vô điều kiện: phần
+   lớn phim không có điểm phê bình, nên dòng co lại sẽ xô cả lưới ở đúng những
+   thẻ có điểm. */
+.bf-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 18px;
+  margin-top: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: var(--text-caption);
+  line-height: 1;
+  color: var(--color-silver);
+}
 
 .bf-card-vignette { background: linear-gradient(180deg, transparent 44%, rgba(0, 0, 0, 0.86) 100%); }
 .bf-rail-track { scrollbar-width: none; scroll-padding-inline: var(--bf-page-gutter); }
@@ -276,11 +315,25 @@ button, a { -webkit-tap-highlight-color: transparent; }
 .movie-synopsis-icon { transition: transform var(--bf-motion-fast) ease; }
 .movie-synopsis.is-expanded .movie-synopsis-icon { transform: rotate(180deg); }
 
-@keyframes bf-reveal {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
+/* Hai lớp ảnh chồng nhau cho hero. `:only-child` giữ khung hình đầu tiên hiện
+   ngay ở opacity 1 — nếu để nó fade vào thì LCP bị tính trễ đúng bằng thời
+   lượng transition. */
+.bf-hero-layer {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  width: 100%;
+  object-fit: cover;
+  object-position: center;
+  opacity: 0;
+  transition: opacity 600ms ease;
 }
-.bf-reveal { animation: bf-reveal 420ms ease both; }
+.bf-hero-layer.is-active { opacity: 1; }
+.bf-hero-layer:only-child { opacity: 1; transition: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .bf-hero-layer { transition: none; }
+}
 
 @media (max-width: 767px) {
   :root { --bf-nav-height: 56px; }
@@ -312,9 +365,16 @@ button, a { -webkit-tap-highlight-color: transparent; }
      otherwise apply full desktop typography inside a 360px-tall viewport and
      push the Play CTA below the fold. The hero shrinks to its content instead
      of forcing a viewport-height block, and the top padding clears the
-     floating back button so the two never collide. */
-  .bf-detail-shell {
-    min-height: 0;
+     floating back button so the two never collide.
+
+     The shell and its content column are nested, so only the min-height reset
+     belongs to both. The padding belongs to the content column alone —
+     applying it to both stacked the same padding twice in the one breakpoint
+     that has no vertical room to spare. */
+  .bf-detail-shell,
+  .bf-detail-content { min-height: 0; }
+
+  .bf-detail-content {
     padding-top: calc(var(--bf-nav-height) + 0.5rem);
     padding-bottom: 1rem;
   }
@@ -323,7 +383,7 @@ button, a { -webkit-tap-highlight-color: transparent; }
      absolutely positioned against the padding box, so it stays at the gutter
      while the text column moves right — landscape trades plentiful horizontal
      space for the scarce vertical kind instead of stacking the two. */
-  .bf-detail-shell.bf-page-gutter { padding-left: calc(var(--bf-page-gutter) + 3.5rem); }
+  .bf-detail-content.bf-page-gutter { padding-left: calc(var(--bf-page-gutter) + 3.5rem); }
 
   .bf-detail-shell [data-nav-back] { top: calc(var(--bf-nav-height) + 0.5rem); }
 

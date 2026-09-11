@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { usePathname } from "next/navigation";
 import { Clock3, Heart, Menu, Search, Settings, X } from "lucide-react";
 import { SearchSuggest } from "@/components/SearchSuggest";
 import { BlueflareIcon } from "@/components/logo/BlueflareIcon";
@@ -23,16 +24,17 @@ const utilityItems = [
 ];
 
 type GlobalNavProps = {
-  initialPathname?: string;
-  initialSearch?: string;
   featureSearch?: boolean;
   featureLocalLibrary?: boolean;
 };
 
-export function GlobalNav({ initialPathname = "/", initialSearch = "", featureSearch = true, featureLocalLibrary = true }: GlobalNavProps) {
-  const [pathname, setPathname] = useState(initialPathname);
-  const [search, setSearch] = useState(initialSearch);
-  const [scrolled, setScrolled] = useState(initialPathname !== "/");
+export function GlobalNav({ featureSearch = true, featureLocalLibrary = true }: GlobalNavProps) {
+  const pathname = usePathname();
+  // Populated client-side only, after hydration — used solely to infer the
+  // active tab on /movie/* detail pages from ?returnTo=. Empty on first
+  // paint means no tab lights up rather than the wrong one flashing.
+  const [search, setSearch] = useState("");
+  const [scrolled, setScrolled] = useState(pathname !== "/");
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const activeKey = getActiveNavKey(pathname, search);
@@ -42,7 +44,6 @@ export function GlobalNav({ initialPathname = "/", initialSearch = "", featureSe
 
   useEffect(() => {
     function syncLocation() {
-      setPathname(window.location.pathname);
       setSearch(window.location.search);
       setScrolled(window.scrollY > 28 || window.location.pathname !== "/");
     }
@@ -51,14 +52,12 @@ export function GlobalNav({ initialPathname = "/", initialSearch = "", featureSe
     }
     syncLocation();
     window.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("popstate", syncLocation);
     window.addEventListener("pageshow", syncLocation);
     return () => {
       window.removeEventListener("scroll", onScroll);
-      window.removeEventListener("popstate", syncLocation);
       window.removeEventListener("pageshow", syncLocation);
     };
-  }, []);
+  }, [pathname]);
 
   useEffect(() => {
     if (!menuOpen && !searchOpen) return;
@@ -96,7 +95,7 @@ export function GlobalNav({ initialPathname = "/", initialSearch = "", featureSe
               href={item.href}
               aria-current={activeKey === item.key ? "page" : undefined}
               className={cn(
-                "relative py-5 text-[13px] font-medium text-silver transition-colors hover:text-chalk-white",
+                "relative py-5 text-control font-medium text-silver transition-colors hover:text-chalk-white",
                 activeKey === item.key && "text-chalk-white after:absolute after:inset-x-0 after:bottom-3 after:h-0.5 after:bg-netflix-red"
               )}
             >
@@ -159,7 +158,7 @@ export function GlobalNav({ initialPathname = "/", initialSearch = "", featureSe
                 onClick={closePanels}
                 aria-current={activeKey === item.key ? "page" : undefined}
                 className={cn(
-                  "border-b border-white/10 py-3.5 text-[15px] font-medium text-silver",
+                  "border-b border-white/10 py-3.5 text-body font-medium text-silver",
                   activeKey === item.key && "text-chalk-white"
                 )}
               >
@@ -171,7 +170,7 @@ export function GlobalNav({ initialPathname = "/", initialSearch = "", featureSe
             {visibleUtilityItems.map((item) => {
               const Icon = item.icon;
               return (
-                <a key={item.href} href={item.href} onClick={closePanels} className="flex min-h-11 items-center justify-center gap-2 rounded px-2 text-[12px] font-medium text-silver hover:bg-graphite hover:text-chalk-white">
+                <a key={item.href} href={item.href} onClick={closePanels} className="flex min-h-11 items-center justify-center gap-2 rounded px-2 text-caption font-medium text-silver hover:bg-graphite hover:text-chalk-white">
                   <Icon className="h-4 w-4" />
                   {item.label}
                 </a>

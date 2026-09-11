@@ -17,6 +17,7 @@ function boolean(name, fallback = false) {
 }
 
 const nodeEnv = process.env.NODE_ENV || 'development';
+const syncIntervalMs = integer('SYNC_INTERVAL_MS', 15 * 60 * 1000, 1000);
 const imageSigningSecret = process.env.IMAGE_SIGNING_SECRET || (
   nodeEnv === 'production' ? '' : 'blueflare-local-development-signing-secret'
 );
@@ -53,10 +54,80 @@ export const config = Object.freeze({
   tmdbImageFallbackLimit: integer('TMDB_IMAGE_FALLBACK_LIMIT', 16, 1),
   tmdbImageFallbackConcurrency: integer('TMDB_IMAGE_FALLBACK_CONCURRENCY', 2, 1),
   tmdbImageFallbackRetryMs: integer('TMDB_IMAGE_FALLBACK_RETRY_MS', 7 * 24 * 60 * 60 * 1000, 60 * 1000),
+  // Guesses a TMDB id from the title for rows with no tmdb_id and no imdb_id,
+  // purely as an MDBList lookup key. TMDB has no hard daily cap, so this can run
+  // far wider than the image fallback beside it.
+  tmdbLookupEnabled: boolean('TMDB_LOOKUP_ENABLED', true),
+  tmdbLookupLimit: integer('TMDB_LOOKUP_LIMIT', 500, 1),
+  tmdbLookupConcurrency: integer('TMDB_LOOKUP_CONCURRENCY', 4, 1),
+  tmdbLookupRetryMs: integer('TMDB_LOOKUP_RETRY_MS', 30 * 24 * 60 * 60 * 1000, 60 * 1000),
+
+  // MDBList supplies both Rotten Tomatoes critic and audience percentages shown
+  // on cards. Gated by the key list being non-empty, like TMDB above.
+  mdblistEnabled: boolean('MDBLIST_ENABLED', false),
+  mdblistApiKeys: [...new Set([
+    String(process.env.MDBLIST_API_KEY || '').trim(),
+    ...csv('MDBLIST_API_KEYS')
+  ].filter(Boolean))],
+  mdblistBaseUrl: String(process.env.MDBLIST_BASE_URL || 'https://api.mdblist.com').replace(/\/$/, ''),
+  mdblistRequestTimeoutMs: integer('MDBLIST_REQUEST_TIMEOUT_MS', 5000, 1000),
+  mdblistRatingTypes: csv('MDBLIST_RATING_TYPES', 'trending,phim-le,phim-bo'),
+  mdblistPageDepth: integer('MDBLIST_PAGE_DEPTH', 2, 1),
+  // Free accounts accept 10 ids in one rating request; supporter accounts can
+  // raise this manually as far as the documented maximum of 100.
+  mdblistIdsPerRequest: Math.min(100, integer('MDBLIST_IDS_PER_REQUEST', 10, 1)),
+  // The API quota is counted per HTTP request and resets at 00:00 UTC.
+  mdblistDailyBudget: integer('MDBLIST_DAILY_BUDGET', 1000, 0),
+  mdblistBudgetReserve: integer('MDBLIST_BUDGET_RESERVE', 50, 0),
+  mdblistBatchLimit: integer('MDBLIST_BATCH_LIMIT', 60, 1),
+  mdblistConcurrency: integer('MDBLIST_CONCURRENCY', 2, 1),
+  mdblistRefreshMs: integer('MDBLIST_REFRESH_MS', 30 * 24 * 60 * 60 * 1000, 60 * 1000),
+  mdblistMissRetryMs: integer('MDBLIST_MISS_RETRY_MS', 90 * 24 * 60 * 60 * 1000, 60 * 1000),
+  mdblistErrorRetryMs: integer('MDBLIST_ERROR_RETRY_MS', 60 * 60 * 1000, 60 * 1000),
+  // Full-catalog backfill: walks the movies table by id cursor to reach rows the
+  // demand-driven pass never sees. On by default; reset re-walks from the start.
+  mdblistBackfillEnabled: boolean('MDBLIST_BACKFILL_ENABLED', true),
+  mdblistBackfillBatchLimit: integer('MDBLIST_BACKFILL_BATCH_LIMIT', 300, 1),
+  // Must stay below SYNC_INTERVAL_MS. The pass runs a few seconds into each
+  // cycle, after the demand-driven pass, so an interval equal to the cycle
+  // period makes consecutive runs land ~893s apart and silently skip a cycle.
+  mdblistBackfillIntervalMs: integer('MDBLIST_BACKFILL_INTERVAL_MS', Math.floor(syncIntervalMs / 2), 60 * 1000),
+  mdblistBackfillReset: boolean('MDBLIST_BACKFILL_RESET', false),
+
   redisUrl: process.env.REDIS_URL || 'redis://valkey:6379',
   imageSigningSecret,
   imageCacheDir: process.env.IMAGE_CACHE_DIR || '/data/images',
   imageAllowedHosts: csv('IMAGE_ALLOWED_HOSTS', 'phim.nguonc.com,phimimg.com,phimapi.com,image.tmdb.org'),
+  // Image prewarming: the worker asks the API to build the cache entries the
+  // home/list viewmodels are about to serve, so the first visitor after a sync
+  // does not pay the upstream fetch + sharp transcode. Reached over the Docker
+  // network; never a public URL.
+  imageOriginUrl: String(process.env.IMAGE_ORIGIN_URL || 'http://api:3200').replace(/\/$/, ''),
+  imagePrewarmEnabled: boolean('IMAGE_PREWARM_ENABLED', true),
+  // 0 warms the home viewmodel only; each extra level adds one page of every
+  // INVALIDATE_LIST_TYPES list.
+  imagePrewarmPageDepth: integer('IMAGE_PREWARM_PAGE_DEPTH', 1, 0),
+  imagePrewarmLimit: integer('IMAGE_PREWARM_LIMIT', 400, 1),
+  imagePrewarmConcurrency: integer('IMAGE_PREWARM_CONCURRENCY', 4, 1),
+  imagePrewarmTimeoutMs: integer('IMAGE_PREWARM_TIMEOUT_MS', 20000, 1000),
+  imagePrewarmRetries: integer('IMAGE_PREWARM_RETRIES', 2, 0),
+  imagePrewarmRetryBaseMs: integer('IMAGE_PREWARM_RETRY_BASE_MS', 500, 50),
+  // Hard floor on free space; the cache has no evictor, so prewarming stands
+  // down rather than being the thing that fills the disk.
+  imagePrewarmMinFreeBytes: integer('IMAGE_PREWARM_MIN_FREE_BYTES', 2 * 1024 * 1024 * 1024, 0),
+
+  // Image cache caretaker (api). The cache is disposable and had no ceiling at
+  // all; these bound it. Eviction lives in the api because the api is the only
+  // process that writes /data/images.
+  // 0 disables eviction (the orphan-.tmp pass still runs); 0 interval disables
+  // the sweep entirely.
+  imageCacheMaxBytes: integer('IMAGE_CACHE_MAX_BYTES', 8 * 1024 * 1024 * 1024, 0),
+  imageCacheEvictTargetPercent: Math.min(99, integer('IMAGE_CACHE_EVICT_TARGET_PERCENT', 90, 10)),
+  // Never evict something read this recently: it may be streaming right now.
+  imageCacheEvictMinAgeMs: integer('IMAGE_CACHE_EVICT_MIN_AGE_MS', 60 * 60 * 1000, 60 * 1000),
+  imageCacheTmpMaxAgeMs: integer('IMAGE_CACHE_TMP_MAX_AGE_MS', 60 * 60 * 1000, 60 * 1000),
+  imageCacheSweepIntervalMs: integer('IMAGE_CACHE_SWEEP_INTERVAL_MS', 60 * 60 * 1000, 0),
+  imageCacheSweepStartDelayMs: integer('IMAGE_CACHE_SWEEP_START_DELAY_MS', 60 * 1000, 1000),
   nguoncBaseUrl: String(process.env.NGUONC_BASE_URL || 'https://phim.nguonc.com').replace(/\/$/, ''),
   kkphimBaseUrl: String(process.env.KKPHIM_BASE_URL || 'https://phimapi.com').replace(/\/$/, ''),
   // Head sync: scans the newest N pages of each provider every cycle.
@@ -64,7 +135,11 @@ export const config = Object.freeze({
   syncProviders: csv('SYNC_PROVIDERS', 'nguonc,kkphim'),
   syncPagesPerRun: integer('SYNC_PAGES_PER_RUN', 3, 1),
   syncConcurrency: integer('SYNC_CONCURRENCY', 4, 1),
-  syncIntervalMs: integer('SYNC_INTERVAL_MS', 15 * 60 * 1000, 1000),
+  syncIntervalMs,
+  // The worker refreshes this lease at cycle start and completion. Two sync
+  // intervals plus a small allowance distinguishes a slow cycle from a dead
+  // worker without another hand-tuned deployment knob.
+  workerHeartbeatTtlSeconds: Math.max(60, Math.ceil(((syncIntervalMs * 2) + (5 * 60 * 1000)) / 1000)),
   // Backfill: walks older pages behind a persisted checkpoint. Runs on its own
   // cadence (backfillIntervalMs) independent of the head-sync interval above.
   backfillEnabled: boolean('BACKFILL_ENABLED', true),

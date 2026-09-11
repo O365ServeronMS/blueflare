@@ -5,7 +5,7 @@ import { getHomeServer } from "@/lib/catalog-server";
 import { readFrontendFeatures } from "@/lib/features";
 
 export const metadata = {
-  title: "Bluesia Cinema — Xem phim online",
+  title: "Blueflare — Xem phim online",
   description: "Khám phá phim lẻ, phim bộ, TV Shows và hoạt hình trên Blueflare."
 };
 
@@ -30,6 +30,7 @@ export default async function HomePage() {
             spotlight
             ranked
             itemLimit={heroItems.length}
+            slideDurationMs={features.railSlideDurationMs}
           />
         ) : null}
         {home.sections.map((section, index) => (
@@ -40,7 +41,13 @@ export default async function HomePage() {
             items={section.items}
             returnTo="/"
             spotlight={index === 0 && !heroItems.length}
-            itemLimit={section.href === "/list/phim-moi-cap-nhat" ? 24 : features.homeSectionLimit}
+            // Chỉ rail đầu nằm trong tầm nhìn ban đầu. Rail sau cắt còn 12: người
+            // cuộn tới cuối rail sẽ bấm tiêu đề để mở trang danh mục đầy đủ, nên
+            // thẻ thứ 13 trở đi gần như không được nhìn tới mà vẫn tốn HTML.
+            itemLimit={index === 0
+              ? (section.href === "/list/phim-moi-cap-nhat" ? 24 : features.homeSectionLimit)
+              : 12}
+            slideDurationMs={features.railSlideDurationMs}
           />
         ))}
       </div>

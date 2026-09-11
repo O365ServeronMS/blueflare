@@ -1,20 +1,18 @@
 import { pool } from './db.js';
 import { config } from './config.js';
 import {
+  normalizeAllowedImageSourceUrl,
+  sanitizeMovieImageSources
+} from './imageSourcePolicy.js';
+import {
   isControlledFuzzyMatch,
   normalizeTitle,
   slugify
 } from './identity.js';
 
 async function ensureImageAsset(client, sourceUrl) {
-  let normalized = sourceUrl ? String(sourceUrl).trim() : '';
+  const normalized = normalizeAllowedImageSourceUrl(sourceUrl);
   if (!normalized) return null;
-  const parsed = new URL(normalized);
-  if (parsed.protocol !== 'https:' || !config.imageAllowedHosts.some((allowed) => (
-    parsed.hostname === allowed || parsed.hostname.endsWith('.' + allowed)
-  ))) throw new Error('Image source host is not allowed');
-  parsed.hash = '';
-  normalized = parsed.toString();
   const result = await client.query(
     'INSERT INTO image_assets (source_url) VALUES ($1) ' +
     'ON CONFLICT (source_url) DO UPDATE SET updated_at=now() RETURNING id',
@@ -343,6 +341,16 @@ export async function upsertCanonical(incoming) {
   if (!incoming.providerMovieId || !incoming.providerSlug) {
     throw new Error('Provider movie identity is incomplete');
   }
+  const sanitizedImages = sanitizeMovieImageSources(incoming);
+  incoming = sanitizedImages.movie;
+  for (const rejected of sanitizedImages.rejected) {
+    console.warn(
+      '[repository] dropped untrusted image source provider=' + incoming.provider +
+      ' slug=' + incoming.providerSlug +
+      ' field=' + rejected.field +
+      ' host=' + rejected.host
+    );
+  }
 
   const client = await pool.connect();
   try {
@@ -468,6 +476,37 @@ export async function listTmdbImageFallbackCandidates(limit = config.tmdbImageFa
   return result.rows;
 }
 
+/**
+ * Rows with no tmdb_id and no imdb_id, which therefore need an id guessed from
+ * their title before MDBList can be asked for a rating. A 'matched' row is
+ * never revisited; the rest are retried on the configured cadence.
+ */
+export async function listTmdbLookupCandidates(limit = config.tmdbLookupLimit) {
+  const result = await pool.query(
+    'SELECT id, canonical_slug, original_title, title, media_type, year FROM movies ' +
+    "WHERE catalog_state = 'ready' AND tmdb_id IS NULL AND imdb_id IS NULL " +
+    "AND original_title IS NOT NULL AND original_title <> '' " +
+    'AND (tmdb_lookup_checked_at IS NULL ' +
+    "  OR (tmdb_lookup_status <> 'matched' " +
+    "      AND tmdb_lookup_checked_at < now() - ($1::bigint * interval '1 millisecond'))) " +
+    'ORDER BY tmdb_lookup_checked_at NULLS FIRST, updated_at ASC LIMIT $2',
+    [config.tmdbLookupRetryMs, Math.max(1, Math.floor(limit))]
+  );
+  return result.rows;
+}
+
+/**
+ * Record the guess. `updated_at` is left alone on purpose: nothing a visitor
+ * can see changed yet, so this must not look like a content change.
+ */
+export async function recordTmdbLookup(movieId, status, tmdbId = null) {
+  const allowed = ['matched', 'unmatched', 'ambiguous', 'error'].includes(status) ? status : 'error';
+  await pool.query(
+    'UPDATE movies SET tmdb_lookup_status=$2, tmdb_lookup_id=$3, tmdb_lookup_checked_at=now() WHERE id=$1',
+    [movieId, allowed, allowed === 'matched' ? tmdbId : null]
+  );
+}
+
 export async function recordTmdbImageFallback(movieId, match) {
   const client = await pool.connect();
   try {
@@ -500,6 +539,171 @@ export async function recordTmdbImageFallbackMiss(movieId, status) {
     [movieId, allowed]
   );
   return result.rows[0] || null;
+}
+
+function utcDay() {
+  return "(now() AT TIME ZONE 'utc')::date";
+}
+
+/** Visible catalog rows that are new or due for an MDBList re-check. */
+export async function listMdblistRatingCandidates(slugs = [], limit = config.mdblistBatchLimit) {
+  const ordered = [...new Set(slugs.filter(Boolean).map(String))];
+  if (!ordered.length) return [];
+  const result = await pool.query(
+    'SELECT id, canonical_slug, media_type, tmdb_id, tmdb_media_type, imdb_id, ' +
+    'tmdb_lookup_id, mdblist_status, mdblist_tomatoes, mdblist_audience FROM movies ' +
+    "WHERE canonical_slug = ANY($1::text[]) AND catalog_state = 'ready' " +
+    'AND (mdblist_checked_at IS NULL ' +
+    "  OR (mdblist_status = 'matched' AND mdblist_checked_at < now() - ($2::bigint * interval '1 millisecond')) " +
+    "  OR (mdblist_status IN ('unmatched', 'no-id') AND mdblist_checked_at < now() - ($3::bigint * interval '1 millisecond')) " +
+    "  OR (mdblist_status IN ('partial', 'error') AND mdblist_checked_at < now() - ($4::bigint * interval '1 millisecond'))) " +
+    'ORDER BY array_position($1::text[], canonical_slug) LIMIT $5',
+    [
+      ordered,
+      config.mdblistRefreshMs,
+      config.mdblistMissRetryMs,
+      config.mdblistErrorRetryMs,
+      Math.max(1, Math.floor(limit))
+    ]
+  );
+  return result.rows;
+}
+
+/**
+ * Catalog walk for the MDBList backfill: ordered by `id` past a cursor, only
+ * ready rows that carry a tmdb/imdb id and are new or due for a re-check.
+ * Independent of the visible surfaces so it can reach the deep catalog.
+ */
+export async function listMdblistBackfillCandidates(cursor = '', limit = config.mdblistBackfillBatchLimit) {
+  const after = String(cursor || '').trim();
+  const result = await pool.query(
+    'SELECT id, canonical_slug, media_type, tmdb_id, tmdb_media_type, imdb_id, ' +
+    'tmdb_lookup_id, mdblist_status, mdblist_tomatoes, mdblist_audience FROM movies ' +
+    "WHERE catalog_state = 'ready' " +
+    'AND (tmdb_id IS NOT NULL OR imdb_id IS NOT NULL OR tmdb_lookup_id IS NOT NULL) ' +
+    'AND ($1 = \'\' OR id > $1::uuid) ' +
+    'AND (mdblist_checked_at IS NULL ' +
+    "  OR (mdblist_status = 'matched' AND mdblist_checked_at < now() - ($2::bigint * interval '1 millisecond')) " +
+    "  OR (mdblist_status IN ('unmatched', 'no-id') AND mdblist_checked_at < now() - ($3::bigint * interval '1 millisecond')) " +
+    "  OR (mdblist_status IN ('partial', 'error') AND mdblist_checked_at < now() - ($4::bigint * interval '1 millisecond'))) " +
+    'ORDER BY id LIMIT $5',
+    [
+      after,
+      config.mdblistRefreshMs,
+      config.mdblistMissRetryMs,
+      config.mdblistErrorRetryMs,
+      Math.max(1, Math.floor(limit))
+    ]
+  );
+  return result.rows;
+}
+
+/** Read the MDBList backfill checkpoint, creating an empty one on first run. */
+export async function getMdblistBackfillCursor() {
+  const result = await pool.query(
+    "INSERT INTO crawl_checkpoints (provider, lane, next_page, next_cursor) VALUES ('mdblist','backfill',1,NULL) " +
+    'ON CONFLICT (provider, lane) DO UPDATE SET provider = EXCLUDED.provider ' +
+    'RETURNING next_cursor, completed_at',
+    []
+  );
+  const row = result.rows[0] || {};
+  return { cursor: row.next_cursor || '', completed: Boolean(row.completed_at) };
+}
+
+/**
+ * Advance (or reset) the MDBList backfill checkpoint.
+ *
+ * `completed_at` is always cleared: the walk wraps instead of retiring, so a
+ * value left over from the older terminating version must not park it forever.
+ */
+export async function saveMdblistBackfillCursor({ cursor, reset = false } = {}) {
+  if (reset) {
+    await pool.query(
+      "UPDATE crawl_checkpoints SET next_cursor=NULL, completed_at=NULL, last_error=NULL, updated_at=now() " +
+      "WHERE provider='mdblist' AND lane='backfill'"
+    );
+    return;
+  }
+  await pool.query(
+    'UPDATE crawl_checkpoints SET next_cursor=$1, completed_at=NULL, last_success_at=now(), updated_at=now() ' +
+    "WHERE provider='mdblist' AND lane='backfill'",
+    [cursor || null]
+  );
+}
+
+/**
+ * Persist whichever MDBList sources completed. A failed source leaves its old
+ * score untouched, while a successful response with no rating clears it.
+ */
+export async function recordMdblistResult(movieId, result) {
+  const allowed = ['matched', 'partial', 'unmatched', 'error'].includes(result?.status)
+    ? result.status : 'error';
+  const updated = await pool.query(
+    'UPDATE movies SET mdblist_status=$2, ' +
+    'mdblist_tomatoes=CASE WHEN $3 THEN $4 ELSE mdblist_tomatoes END, ' +
+    'mdblist_audience=CASE WHEN $5 THEN $6 ELSE mdblist_audience END, ' +
+    'mdblist_checked_at=now(), ' +
+    'updated_at=CASE WHEN $7 THEN now() ELSE updated_at END ' +
+    'WHERE id=$1 RETURNING canonical_slug',
+    [
+      movieId,
+      allowed,
+      Boolean(result?.tomatoesAttempted),
+      result?.tomatoes ?? null,
+      Boolean(result?.audienceAttempted),
+      result?.audience ?? null,
+      Boolean(result?.changed)
+    ]
+  );
+  return updated.rows[0] || null;
+}
+
+export async function recordMdblistMiss(movieId, status = 'no-id') {
+  const allowed = status === 'no-id' ? status : 'error';
+  const result = await pool.query(
+    'UPDATE movies SET mdblist_status=$2, mdblist_checked_at=now() ' +
+    'WHERE id=$1 RETURNING canonical_slug',
+    [movieId, allowed]
+  );
+  return result.rows[0] || null;
+}
+
+/** Claim one or more MDBList HTTP requests from this key's UTC-day budget. */
+export async function reserveMdblistBudget(keyId, requested) {
+  const key = String(keyId || '').trim();
+  const want = Math.max(0, Math.floor(requested));
+  const ceiling = Math.max(0, config.mdblistDailyBudget - config.mdblistBudgetReserve);
+  if (!key || !want || !ceiling) return { granted: 0, used: 0, ceiling };
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      'INSERT INTO mdblist_budget (day, key_id, used) VALUES (' + utcDay() + ', $1, 0) ' +
+      'ON CONFLICT (day, key_id) DO NOTHING',
+      [key]
+    );
+    const locked = await client.query(
+      'SELECT used FROM mdblist_budget WHERE day = ' + utcDay() + ' AND key_id = $1 FOR UPDATE',
+      [key]
+    );
+    const used = Number(locked.rows[0]?.used ?? 0);
+    const granted = Math.max(0, Math.min(want, ceiling - used));
+    if (granted > 0) {
+      await client.query(
+        'UPDATE mdblist_budget SET used=used+$2, updated_at=now() ' +
+        'WHERE day = ' + utcDay() + ' AND key_id=$1',
+        [key, granted]
+      );
+    }
+    await client.query('COMMIT');
+    return { granted, used: used + granted, ceiling };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function getMovieInvalidationDimensions(slugs = []) {
@@ -601,7 +805,7 @@ export async function listCanonical(options = {}) {
     addListFilter(
       filters,
       values,
-      "genres @> jsonb_build_array(jsonb_build_object('slug', ?))",
+      "genres @> jsonb_build_array(jsonb_build_object('slug', ?::text))",
       options.genre
     );
   }
@@ -609,7 +813,7 @@ export async function listCanonical(options = {}) {
     addListFilter(
       filters,
       values,
-      "countries @> jsonb_build_array(jsonb_build_object('slug', ?))",
+      "countries @> jsonb_build_array(jsonb_build_object('slug', ?::text))",
       options.country
     );
   }
@@ -798,7 +1002,7 @@ export async function recommendations(mediaType, tmdbId, limit = 16) {
   let genreFilter = '';
   if (genre) {
     values.push(genre);
-    genreFilter = " AND genres @> jsonb_build_array(jsonb_build_object('slug', $3))";
+    genreFilter = " AND genres @> jsonb_build_array(jsonb_build_object('slug', $3::text))";
   }
   values.push(limit);
   const result = await pool.query(
@@ -817,6 +1021,21 @@ export async function taxonomy(field) {
     'GROUP BY item->>\'slug\' ORDER BY name'
   );
   return result.rows;
+}
+
+/**
+ * Tên hiển thị của một slug taxonomy. Trả lại chính slug nếu không tra được,
+ * để trang danh sách luôn có gì đó để hiện thay vì rỗng.
+ */
+export async function taxonomyName(field, slug) {
+  if (!['genres', 'countries'].includes(field)) throw new Error('Invalid taxonomy field');
+  if (!slug) return '';
+  const result = await pool.query(
+    "SELECT item->>'name' AS name FROM movies, jsonb_array_elements(" + field + ') item ' +
+    "WHERE item->>'slug' = $1::text LIMIT 1",
+    [slug]
+  );
+  return result.rows[0]?.name || slug;
 }
 
 export async function providerHealth() {

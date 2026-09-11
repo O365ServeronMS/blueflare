@@ -11,22 +11,30 @@ phim.bluesia.net. The runtime path is:
         -> Valkey final-response cache
         -> canonical catalog in PostgreSQL
 
-Provider traffic is never on a browser request path:
+Provider and rating-enrichment traffic is never on a browser request path:
 
     NguonC (primary) ----\
                           -> sync worker -> canonical movies -> ViewModels
     KKPhim (fallback) ---/
+
+    MDBList (tomatoes + audience) -> worker -> dedicated movie score columns
 
 Video bytes are never proxied. The API returns provider embed/HLS metadata and
 the browser connects to the selected provider.
 
 ## Services
 
-- api: HTTP API, response cache, signed image variants, health endpoint.
-- worker: provider sync, normalization, deterministic deduplication, health
-  tracking, and home ViewModel precomputation.
+- api: HTTP API, response cache, image cache origin and its hourly sweep, health endpoint.
+- worker: provider sync, normalization, deterministic deduplication, MDBList
+  rating enrichment, health tracking, home ViewModel precomputation, and image
+  cache prewarming.
 - postgres: canonical movies and provider provenance.
 - valkey: final JSON responses and cache-version invalidation.
+- image-cache-init: one-shot `mkdir`+`chown` of the image cache directory. It
+  exits 0 and stays exited; `api` waits for that completion because it runs as
+  uid 1000 and cannot write a root-owned bind mount.
+- backup: scheduled dump to an S3-compatible store. Exits 0 and stays exited
+  when `BACKUP_ENABLED=false`.
 
 The API is published only on 127.0.0.1:3200. Caddy is the public TLS boundary.
 
@@ -34,7 +42,7 @@ The API is published only on 127.0.0.1:3200. Caddy is the public TLS boundary.
 
 Create the runtime environment:
 
-    cd /opt/docker/stacks/blueflare/backend
+    cd /opt/stacks/blueflare
     cp .env.example .env
 
 Replace POSTGRES_PASSWORD and IMAGE_SIGNING_SECRET with independent random
@@ -42,9 +50,9 @@ values. DATABASE_URL must contain the same PostgreSQL password.
 
 Validate and start:
 
-    sudo docker compose --env-file .env -f compose.yml config
-    sudo docker compose --env-file .env -f compose.yml up -d --build
-    sudo docker compose --env-file .env -f compose.yml ps
+    docker compose --env-file .env -f compose.yml config
+    docker compose --env-file .env -f compose.yml up -d --build
+    docker compose --env-file .env -f compose.yml ps
     curl -fsS http://127.0.0.1:3200/api/health
 
 The worker imports the configured number of newest pages immediately, starting
@@ -65,35 +73,89 @@ because it was inserted today.
 PostgreSQL stores canonical metadata, provider provenance, streams, and image
 source URLs only. It does not store image bytes or raw provider payloads. The
 runtime image cache is a disposable SSD cache at
-`/opt/docker/data/blueflare/images` and is mounted at `/data/images` in the API
-and worker containers. Existing flat cache files remain readable; new files are
-sharded by hash prefix. The two image variants remain `m` (480 x 720, q75) and
-`d` (1280 x 720, q75).
+`/opt/stacks/blueflare/data/images`. The API mounts it read-write at
+`/data/images`; the worker mounts the same path read-only, because prewarming
+only needs to see which entries already exist. Existing flat cache files remain
+readable; new files are sharded by hash prefix. The two image variants remain
+`m` (480 x 720, q75) and `d` (1280 x 720, q75).
 
-Create a compact PostgreSQL backup with:
+Two background jobs keep that cache healthy. The worker prewarms it: after each
+sync cycle it reads the same home/list viewmodels the API serves, and asks the
+API over the Docker network for any referenced asset not on disk yet, so the
+first visitor does not pay the upstream fetch and transcode. The API sweeps it:
+hourly it removes orphan `.tmp` files and, only once the cache is over
+`IMAGE_CACHE_MAX_BYTES`, evicts least-recently-read entries back under the
+target. Eviction lives in the API because the API is the only writer of this
+directory.
 
-    /opt/docker/stacks/blueflare/deploy/backup-postgres.sh
+A remote storage backend for the *image cache itself* is still future work. If
+one is added, keep its object keys aligned with the local cache identity,
+`images/v2/{variant}/{hash-prefix}/{sha256}.webp`, and do not change the public
+`img.bluesia.net/i/{m|d}/…` URL contract.
 
-The script creates a custom-format `pg_dump`, verifies it with `pg_restore
---list`, and deliberately excludes the regenerable image cache. Schedule it
-outside the request path and retain backups according to the VPS backup policy.
+## Backup and restore
 
-R2 and Backblaze B2 are future storage backends. Keep their object keys aligned
-with the local cache identity: `images/v2/{variant}/{hash-prefix}/{sha256}.webp`.
-Do not change the public `img.bluesia.net/i/{m|d}/…` URL contract when adding a
-remote backend.
+The `backup` service takes a scheduled offsite backup: `pg_dump -Fc`, verified
+with `pg_restore --list` before it counts as a backup, uploaded to an
+S3-compatible object store, then pruned on both ends (`BACKUP_KEEP_LOCAL` for
+fast local restores, `BACKUP_KEEP_REMOTE` for the actual backup). It is off
+unless `BACKUP_ENABLED=true`, and sits at `Exited (0)` when off rather than
+restart-looping. The image cache is deliberately excluded: it rebuilds itself
+from `image_assets` and the worker prewarms it.
+
+The target is any S3-compatible store, so changing provider is an env change
+rather than a code change — `BACKUP_S3_*` in `.env.example` lists the endpoint
+and region for R2, Backblaze B2, Wasabi, AWS S3 and MinIO.
+
+For a backup outside the schedule:
+
+    /opt/stacks/blueflare/deploy/backup-postgres.sh
+
+### Rebuilding this VPS from nothing
+
+The repository carries everything except secrets and data:
+
+1. Clone the repository and run `deploy/bootstrap-vps.sh`. It regenerates
+   `POSTGRES_PASSWORD`, `IMAGE_SIGNING_SECRET`, `FRONTEND_REVALIDATE_SECRET`
+   and `METRICS_TOKEN`. `TMDB_API_KEY` is the one value it cannot regenerate,
+   so that key has to be kept somewhere off the machine.
+2. Fill in the `BACKUP_S3_*` credentials and download the newest object under
+   `s3://<bucket>/postgres/`.
+3. Bring up PostgreSQL alone, then restore into it:
+
+        pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists <dump>
+
+4. Start the rest of the stack and check `/api/health`, `/healthz`, and one
+   list and one detail page.
+
+Skipping the restore is not a shortcut: the site comes up empty and the worker
+re-crawls the providers from scratch, which takes weeks and silently loses
+every title the providers have dropped in the meantime.
 
 ## Caddy
 
-Append deploy/img.bluesia.net.caddy to /etc/caddy/Caddyfile, format, validate,
-and reload:
+The host `/etc/caddy/Caddyfile` is the only place these two site blocks live;
+the repository does not carry `.caddy` files. `deploy/bootstrap-vps.sh` appends
+both blocks once (marker-guarded, then `caddy fmt`/`validate`/`reload`), so on a
+fresh VPS there is nothing to do by hand. To edit or re-add one later, edit the
+Caddyfile directly, then format, validate, and reload:
 
-	# Run once; do not append a duplicate block on later deployments.
-	cd /opt/docker/stacks/blueflare
-	sudo tee -a /etc/caddy/Caddyfile < backend/deploy/img.bluesia.net.caddy
     sudo caddy fmt --overwrite /etc/caddy/Caddyfile
     sudo caddy validate --config /etc/caddy/Caddyfile
     sudo systemctl reload caddy
+
+Access logs are intentionally omitted from both blocks: a file-log block needs a
+writable `/var/log/caddy` owned by the `caddy` user, which turns reload into a
+two-step sudo dance and once caused a silent reload failure. `journalctl -u
+caddy` is enough for this single-VPS setup.
+
+The image site block is just a proxy to the API port:
+
+    img.bluesia.net {
+        encode zstd gzip
+
+        reverse_proxy 127.0.0.1:3200
+    }
 
 Caddy obtains and serves the origin certificate for img.bluesia.net. Once the
 route is active, Cloudflare Full (strict) can reach the origin without 525.
@@ -111,20 +173,42 @@ to that port; no static directory or rewrite file is used.
 
 Build and restart only the frontend service during a release:
 
-    cd /opt/docker/stacks/blueflare/backend
-    sudo docker compose --env-file .env -f compose.yml up -d --build frontend
-    sudo docker compose --env-file .env -f compose.yml ps frontend
+    cd /opt/stacks/blueflare
+    docker compose --env-file .env -f compose.yml up -d --build frontend
+    docker compose --env-file .env -f compose.yml ps frontend
     curl -fsS http://127.0.0.1:3100/healthz
 
 The Next route `/movie/<slug>` is direct and server-rendered. List and search
 page parameters remain part of the URL, including page 2/3/etc. The internal
 render-cache invalidation endpoint is reachable only from the Docker network
 and requires `FRONTEND_REVALIDATE_SECRET`; Caddy returns 404 for the public
-hostname path.
+hostname path. The worker splits large invalidation sets into sequential
+32-tag requests, and the frontend hard-expires those tags before serving the
+next matching request.
 
-Install `deploy/phim.bluesia.net.caddy` in `/etc/caddy/Caddyfile`, then format,
-validate, and reload Caddy using the same host procedure as the image site.
-Verify after reload:
+Its site block adds the security headers and the 404 for the internal
+revalidation path:
+
+    phim.bluesia.net {
+        encode zstd gzip
+
+        header {
+            -Server
+            X-Content-Type-Options "nosniff"
+            Referrer-Policy "strict-origin-when-cross-origin"
+            X-Frame-Options "DENY"
+        }
+
+        @internal_revalidate path /api/internal/revalidate
+        handle @internal_revalidate {
+            respond 404
+        }
+
+        reverse_proxy 127.0.0.1:3100
+    }
+
+Format, validate, and reload Caddy using the same host procedure as the image
+site. Verify after reload:
 
     curl -fsSI https://phim.bluesia.net/
     curl -fsSI 'https://phim.bluesia.net/list/phim-le?page=2'
@@ -183,9 +267,9 @@ availability, raw metadata, streams, and success timestamps.
 
 ## Verification
 
-    cd /opt/docker/stacks/blueflare/backend
+    cd /opt/stacks/blueflare
     npm test
-    sudo docker compose --env-file .env -f compose.yml logs --tail=100 worker
+    docker compose --env-file .env -f compose.yml logs --tail=100 worker
     curl -fsS http://127.0.0.1:3200/api/home-data
     curl -fsS http://127.0.0.1:3200/api/list?type=phim-le&page=1
 
@@ -196,21 +280,42 @@ Provider documentation verified during implementation:
 
 Representative response fixtures are stored under test/fixtures.
 
-## PostgreSQL 17 -> 18 cutover
+## PostgreSQL container upgrades
 
-Run this as a maintenance operation after testing the exact images on a copy of the backup. The former PostgreSQL 17 volume is removed only after all cutover checks pass; the dump remains the rollback source.
+`POSTGRES_MOUNT` is the parent directory, not `.../data`, because PostgreSQL
+18+ keeps `PGDATA` one level below it at `/var/lib/postgresql/<major>/docker`.
+`POSTGRES_VOLUME` is the physical Docker volume name; Compose always mounts it
+through the logical `postgres-data` volume. An upgrade can therefore restore
+into a new physical volume and leave the prior one untouched for rollback.
 
-1. Record the baseline: `/api/health`, row counts, migration names, database size, and Valkey health. Pull `postgres:18.6-alpine` and `valkey/valkey:9.1.1-alpine` before the window.
-2. Stop the worker so no catalog writes occur during the dump. Create and validate a custom-format dump using `deploy/backup-postgres.sh`.
-3. Start PostgreSQL 18 on the new `postgres18-data` volume. Restore the dump, then verify schema, row counts, indexes, and a scratch API smoke test.
-4. Stop the API, point the API and worker at PostgreSQL 18, and start the API alone. Require a healthy `/api/health` and successful home, list, detail, and search requests before starting the worker.
-5. Run one worker sync cycle and inspect logs for migration, constraint, pool, or serialization errors. Keep the old volume for the rollback window.
+Run a major upgrade, or a base-OS change such as Alpine/musl to Trixie/glibc,
+as a dump-and-restore maintenance operation. Even when the PostgreSQL major
+does not change, the latter changes libc collation behavior, so do not mount an
+Alpine data directory directly into the Trixie image when the database uses a
+libc locale.
 
-Rollback is restore-based after the old volume is removed: stop API/worker, set `POSTGRES_IMAGE=postgres:17.11-alpine`, `POSTGRES_VOLUME=postgres-data`, and `POSTGRES_MOUNT=/var/lib/postgresql/data`, start only PostgreSQL 17, restore the retained custom-format dump into the fresh volume, then start API/worker. Do not roll back after accepting new writes without first deciding how to reconcile those writes.
+1. Record `/api/health`, row counts, migration names, database size and Valkey
+   health. Pull and rehearse the exact target images against a copy of a dump.
+2. Stop API and worker, create a final verified dump with
+   `deploy/backup-postgres.sh`, and record its checksum.
+3. Set `POSTGRES_VOLUME` to a new physical name, start the target image, then
+   restore the dump. Verify schema, row counts, indexes and API smoke tests.
+4. Start API and worker, run one sync cycle, then inspect migration,
+   constraint, pool and serialization errors. Keep the previous volume until a
+   successful post-cutover backup and observation window have completed.
 
-## Valkey 8 -> 9 cutover
+To roll back before accepting new writes, point `POSTGRES_IMAGE` and
+`POSTGRES_VOLUME` back at the previous pair and recreate PostgreSQL, API and
+worker. Do not delete the old volume during the upgrade window.
 
-Valkey is a rebuildable response cache, but AOF is retained for stale-response availability. The Compose default caps it at `512mb` so `allkeys-lru` has an effective bound. Upgrade Valkey separately from PostgreSQL, verify AOF load, `PING`, key count, and API cache hit/miss behavior, then observe logs and memory for at least 15 minutes. If the existing AOF cannot be loaded, preserve the old volume and start Valkey 9 on a fresh cache volume; the API will repopulate it from PostgreSQL.
+## Valkey upgrades
+
+Valkey is a rebuildable response cache, but AOF is retained for stale-response
+availability. The Compose default caps it at `512mb` so `allkeys-lru` has an
+effective bound. Upgrade Valkey separately from PostgreSQL, verify AOF load,
+`PING`, key count and API cache hit/miss behavior, then observe logs and memory
+for at least 15 minutes. If the existing AOF cannot be loaded, start Valkey on
+an empty cache volume; the API will repopulate it from PostgreSQL.
 
 ## PgBouncer decision
 

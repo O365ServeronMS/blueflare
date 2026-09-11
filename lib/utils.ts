@@ -35,6 +35,17 @@ function normalizedRating(value?: number | string | null) {
   return Number.isFinite(rating) && rating > 0 ? rating : undefined;
 }
 
+function normalizedPercentage(value?: number | string | null) {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === "string") {
+    const clean = value.trim();
+    if (!clean || clean.toLowerCase() === "n/a") return undefined;
+    value = clean;
+  }
+  const score = Number(value);
+  return Number.isFinite(score) && score >= 0 && score <= 100 ? score : undefined;
+}
+
 function formatRating(value: number) {
   return value.toFixed(1).replace(".0", "");
 }
@@ -76,6 +87,34 @@ export function getDisplayRating(movie: RatingSource) {
   return null;
 }
 
+/** Below this the Tomatometer is "rotten"; Rotten Tomatoes' own threshold. */
+const FRESH_THRESHOLD = 60;
+
+type ScoreSource = RatingSource & {
+  tomatometer?: number | string | null;
+  audienceScore?: number | string | null;
+};
+
+/**
+ * The two percentage badges shown above a card's title.
+ *
+ * Both values are Rotten Tomatoes percentages supplied by MDBList. They stay
+ * independently optional because either source may be missing for a title.
+ */
+export function getScoreBadges(movie: ScoreSource) {
+  const tomatometer = normalizedPercentage(movie.tomatometer);
+  const audience = normalizedPercentage(movie.audienceScore);
+
+  return {
+    tomato: tomatometer !== undefined
+      ? { score: Math.round(tomatometer), fresh: tomatometer >= FRESH_THRESHOLD }
+      : undefined,
+    popcorn: audience !== undefined
+      ? { score: Math.round(audience) }
+      : undefined
+  };
+}
+
 export function ratingLabel(movie: RatingSource) {
   return getDisplayRating(movie)?.text || "";
 }
@@ -85,4 +124,3 @@ export function normalizeEpisodeName(value?: string, index = 0) {
   if (!clean) return `Tập ${index + 1}`;
   return clean.toLowerCase().startsWith("tập") ? clean : `Tập ${clean}`;
 }
-

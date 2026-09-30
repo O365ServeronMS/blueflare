@@ -10,6 +10,8 @@ import { mapLimit } from './concurrency.js';
 import { closeDatabase, migrate } from './db.js';
 import { revalidateFrontend } from './frontendRevalidation.js';
 import { normalizeKkphim, normalizeNguonc } from './normalize.js';
+import { collectHeroTrending } from './heroTrending.js';
+import { unchangedSlugs } from './syncSkip.js';
 import { KkphimProvider } from './providers/KkphimProvider.js';
 import { NguoncProvider } from './providers/NguoncProvider.js';
 import {
@@ -18,7 +20,16 @@ import {
   listTmdbImageCandidates,
   listTmdbImageFallbackCandidates,
   listTmdbLookupCandidates,
+  listTmdbRecommendationCandidates,
+  listTmdbCreditCandidates,
+  listTmdbMatchCandidates,
+  correctGuessedLookupIds,
+  recordTmdbMatch,
+  recordTmdbMatchFailure,
   recordTmdbLookup,
+  recordTmdbRecommendations,
+  recordTmdbCredits,
+  recordTmdbCreditsFailure,
   recordTmdbImageFailure,
   recordTmdbImageFallback,
   recordTmdbImageFallbackMiss,
@@ -34,11 +45,25 @@ import {
   withHeroTrendingRefreshLock,
   getMovieInvalidationDimensions,
   getMdblistBackfillCursor,
-  saveMdblistBackfillCursor
+  saveMdblistBackfillCursor,
+  listStoredSourceStates,
+  healImageSourcesFromItems,
+  healImageSourcesFromAlternate,
+  loadImageHostHealth,
+  saveImageHostHealth,
+  sampleImageSourceUrls,
+  purgeDeadHostImages
 } from './repository.js';
 import { formatPrewarmStats, prewarmImages } from './prewarm.js';
+import { createLocalImageStore } from './imageStore.js';
+import { deadImageHosts, setLearnedDeadHosts } from './imageHostRegistry.js';
+import { probeUrl } from './imageHostHealth.js';
+import { runImageHostCheck } from './imageHostCheck.js';
+import { findCastVerifiedMatch } from './tmdbMatch.js';
 import { backfillMdblistRatings, formatMdblistStats, syncMdblistRatings } from './mdblistRatingsSync.js';
 import {
+  fetchTmdbCredits,
+  fetchTmdbRecommendations,
   fetchTrendingMovieIds,
   fetchVerifiedTmdbImages,
   searchTmdbIdByTitle,
@@ -83,9 +108,17 @@ async function syncPage(provider, page) {
   const items = provider.listItems(list.data);
   let imported = 0;
   let failed = 0;
+  let skipped = 0;
   const changedSlugs = [];
+  const stored = await listStoredSourceStates(provider.name, items.map((item) => item.slug));
+  const unchanged = unchangedSlugs(items, stored);
+  const hasGoodSource = new Set(stored.map((row) => row.provider_slug));
 
   await mapLimit(items, config.syncConcurrency, async (item) => {
+    if (unchanged.has(item.slug)) {
+      skipped += 1;
+      return;
+    }
     let normalized;
     try {
       const detail = await provider.detail(item.slug);
@@ -96,6 +129,8 @@ async function syncPage(provider, page) {
         '[worker] ' + provider.name + ' detail failed for ' + item.slug,
         error.message
       );
+      // Fallback tóm tắt không có stream: không được ghi đè nguồn đã có dữ liệu tốt.
+      if (hasGoodSource.has(item.slug)) return;
       normalized = summaryFallback(provider, item);
     }
     try {
@@ -114,6 +149,7 @@ async function syncPage(provider, page) {
   return {
     imported,
     failed,
+    skipped,
     status: list.status,
     itemCount: items.length,
     pageHash: pageHash(items),
@@ -125,6 +161,7 @@ async function syncPage(provider, page) {
 async function syncHead(provider) {
   let imported = 0;
   let failed = 0;
+  let skipped = 0;
   let status = 200;
   const changedSlugs = [];
   for (let page = 1; page <= config.syncPagesPerRun; page += 1) {
@@ -132,11 +169,12 @@ async function syncHead(provider) {
     const result = await syncPage(provider, page);
     imported += result.imported;
     failed += result.failed;
+    skipped += result.skipped;
     changedSlugs.push(...result.changedSlugs);
     status = result.status;
     if (!result.itemCount) break;
   }
-  return { imported, failed, status, changedSlugs };
+  return { imported, failed, skipped, status, changedSlugs };
 }
 
 async function syncBackfill(provider) {
@@ -190,6 +228,7 @@ async function syncProvider(provider) {
     await recordProviderSuccess(provider.name, Date.now() - started, head.status, head.failed);
     console.log(
       '[worker] ' + provider.name + ' head imported=' + head.imported +
+      ' skippedUnchanged=' + head.skipped +
       ' detailFailures=' + head.failed + ' durationMs=' + (Date.now() - started)
     );
     return head;
@@ -234,8 +273,13 @@ async function refreshHeroTrendingIfDue() {
       let candidateIds = [];
       let matches = [];
       try {
-        candidateIds = await fetchTrendingMovieIds();
-        matches = await resolveTrendingMovieCandidates(candidateIds, config.heroTrendingLimit);
+        ({ candidateIds, matches } = await collectHeroTrending({
+          fetchIds: (options) => fetchTrendingMovieIds(options),
+          resolve: resolveTrendingMovieCandidates,
+          limit: config.heroTrendingLimit,
+          pages: config.heroTrendingCandidatePages,
+          maxPages: config.heroTrendingMaxCandidatePages
+        }));
         if (matches.length !== config.heroTrendingLimit) {
           throw new Error('TMDB Trending matched ' + matches.length + ' of ' + config.heroTrendingLimit + ' playable catalog movies');
         }
@@ -256,6 +300,93 @@ async function refreshHeroTrendingIfDue() {
   } catch (error) {
     console.warn('[worker] hero trending refresh failed', error.message);
   }
+}
+
+/**
+ * Daily: probe each allowlisted image host with a few real stored URLs, drop hosts
+ * that stay dead from the effective allowlist, and clear their links from movies.
+ * Purging waits for image-heal to finish so heal can still swap in fresh URLs first.
+ */
+async function checkImageHosts() {
+  if (!config.imageHostCheckEnabled || stopping) return [];
+  const heal = await getCrawlCheckpoint('nguonc', 'image-heal', 1);
+  const store = createLocalImageStore(config.imageCacheDir);
+  const result = await runImageHostCheck({
+    hosts: config.imageAllowedHosts,
+    settings: {
+      intervalMs: config.imageHostCheckIntervalMs,
+      samples: config.imageHostCheckSamples,
+      deadAfter: config.imageHostDeadAfterChecks,
+      purgeAllowed: !config.imageHealEnabled || Boolean(heal.completed_at)
+    },
+    deps: {
+      loadHealth: loadImageHostHealth,
+      saveHealth: saveImageHostHealth,
+      sampleUrls: sampleImageSourceUrls,
+      probe: (url) => probeUrl(url, { timeoutMs: config.requestTimeoutMs }),
+      setDead: setLearnedDeadHosts,
+      deadHosts: deadImageHosts,
+      purge: (hosts) => purgeDeadHostImages(hosts, async (variant, id) => Boolean(await store.find(variant, id)), config.imageHostPurgeLimit)
+    }
+  });
+  if (!result) return [];
+  console.log('[worker] image host check probed=' + result.probed + ' dead=' + (result.dead.join(',') || '-') +
+    ' verdicts=' + JSON.stringify(result.verdicts) + ' purged=' + result.changedSlugs.length + ' assetsDeleted=' + result.assetsDeleted);
+  return result.changedSlugs;
+}
+
+/**
+ * One-off repair for artwork whose provider CDN moved: walk the NguonC list
+ * pages (they already carry the live image URLs, so no detail fetches) and
+ * replace only broken image URLs. Position lives in crawl_checkpoints lane
+ * 'image-heal'; delete that row to run it again. Once the walk is complete,
+ * rows still broken borrow the image another provider source stored.
+ */
+async function healImageSources() {
+  if (!config.imageHealEnabled || stopping) return [];
+  const provider = providers.find((candidate) => candidate.name === 'nguonc');
+  if (!provider) return [];
+
+  const changed = [];
+  let checkpoint = await getCrawlCheckpoint(provider.name, 'image-heal', 1);
+  let pages = 0;
+  if (!checkpoint.completed_at) {
+    let page = checkpoint.next_page;
+    try {
+      while (pages < config.imageHealPagesPerRun && !stopping) {
+        const list = await provider.list('phim-moi-cap-nhat', page);
+        const items = provider.listItems(list.data);
+        changed.push(...await healImageSourcesFromItems(provider.name, items));
+        pages += 1;
+        const total = totalPages(list.data);
+        const completed = !items.length || Boolean(total && page >= total);
+        page += 1;
+        await saveCrawlCheckpoint(provider.name, 'image-heal', {
+          nextPage: page,
+          totalPages: total,
+          completed
+        });
+        if (completed) {
+          checkpoint = { completed_at: new Date() };
+          break;
+        }
+      }
+    } catch (error) {
+      await recordCrawlCheckpointFailure(provider.name, 'image-heal', error).catch(() => {});
+      console.warn('[worker] image heal page ' + page + ' failed', error.message);
+    }
+  }
+
+  let alternate = 0;
+  if (checkpoint.completed_at && !stopping) {
+    const healed = await healImageSourcesFromAlternate();
+    alternate = healed.length;
+    changed.push(...healed);
+  }
+  if (pages || alternate) {
+    console.log('[worker] image heal pages=' + pages + ' changed=' + changed.length + ' fromAlternate=' + alternate);
+  }
+  return [...new Set(changed)];
 }
 
 async function refreshTmdbImages() {
@@ -351,6 +482,125 @@ async function refreshTmdbLookups() {
 }
 
 /**
+ * Fetch TMDB recommendation/similar id lists for the detail-page rail.
+ *
+ * Runs after the lookup pass because that pass is what gives most rows an id
+ * to fetch for. Returns nothing: the rail is matched to the catalog at read
+ * time and its response carries its own TTL, so nothing here needs purging.
+ */
+async function refreshTmdbRecommendations() {
+  if (!config.tmdbEnabled || !config.tmdbRecommendationsEnabled || !config.tmdbApiKey) return;
+  const candidates = await listTmdbRecommendationCandidates();
+  if (!candidates.length) return;
+
+  const counts = { ok: 0, empty: 0, not_found: 0, error: 0 };
+  await mapLimit(candidates, config.tmdbRecommendationsConcurrency, async (candidate) => {
+    const mediaType = candidate.media_type;
+    const tmdbId = Number(candidate.tmdb_id);
+    try {
+      const lists = await fetchTmdbRecommendations({ mediaType, tmdbId });
+      const status = lists.recommended.length || lists.similar.length ? 'ok' : 'empty';
+      counts[status] += 1;
+      await recordTmdbRecommendations(mediaType, tmdbId, status, lists);
+    } catch (error) {
+      const status = error.status === 404 ? 'not_found' : 'error';
+      counts[status] += 1;
+      await recordTmdbRecommendations(mediaType, tmdbId, status, null, error.message).catch(() => {});
+    }
+  });
+
+  console.log('[worker] tmdb recommendations checked=' + candidates.length +
+    ' ok=' + counts.ok + ' empty=' + counts.empty +
+    ' not_found=' + counts.not_found + ' error=' + counts.error);
+}
+
+/**
+ * Cast-verify a TMDB identity for rows the provider gave no tmdb_id.
+ *
+ * Writes tmdb_match_* only, never tmdb_id (see migration 019). On a verified
+ * match the credits the matcher already fetched are stored right away so the
+ * cast strip needs no second TMDB call; if that write fails the credits pass
+ * picks the identity up later. Returns slugs of newly verified rows, whose
+ * detail payload just gained a cast strip.
+ */
+async function refreshTmdbMatches() {
+  if (!config.tmdbEnabled || !config.tmdbMatchEnabled || !config.tmdbApiKey) return [];
+  const candidates = await listTmdbMatchCandidates();
+  if (!candidates.length) return [];
+
+  const counts = { verified: 0, none: 0, unverifiable: 0, error: 0 };
+  const changed = [];
+  await mapLimit(candidates, config.tmdbMatchConcurrency, async (movie) => {
+    try {
+      const verdict = await findCastVerifiedMatch({
+        original_title: movie.original_title,
+        media_type: movie.media_type,
+        year: movie.year,
+        actors: movie.actors
+      });
+      counts[verdict.status] += 1;
+      const row = await recordTmdbMatch(movie.id, verdict);
+      if (verdict.status === 'verified' && verdict.match) {
+        if (verdict.credits) {
+          const { mediaType, tmdbId } = verdict.match;
+          const status = verdict.credits.cast.length || verdict.credits.directors.length ? 'ok' : 'empty';
+          await recordTmdbCredits(mediaType, tmdbId, { ...verdict.credits, status }).catch((error) => {
+            console.warn('[worker] tmdb match credits write failed for ' + movie.canonical_slug, error.message);
+          });
+        }
+        if (row?.canonical_slug) changed.push(row.canonical_slug);
+      }
+    } catch (error) {
+      counts.error += 1;
+      console.warn('[worker] TMDB match failed for ' + movie.canonical_slug, error.message);
+      await recordTmdbMatchFailure(movie.id, error.message).catch(() => {});
+    }
+  });
+
+  console.log('[worker] tmdb match checked=' + candidates.length +
+    ' verified=' + counts.verified + ' none=' + counts.none +
+    ' unverifiable=' + counts.unverifiable + ' error=' + counts.error);
+  return changed;
+}
+
+/**
+ * Fetch TMDB cast/director credits for the detail-page cast strip and the
+ * person pages.
+ *
+ * Runs after the recommendations pass and uses the same shape. Returns nothing:
+ * the person pages join credits to the catalog at read time and carry their own
+ * TTL, and the detail payload picks the strip up on its existing movie:<slug>
+ * expiry — so nothing here needs purging. That also keeps the first backfill,
+ * which touches tens of thousands of people, from firing thousands of
+ * revalidation batches at the frontend.
+ */
+async function refreshTmdbCredits() {
+  if (!config.tmdbEnabled || !config.tmdbCreditsEnabled || !config.tmdbApiKey) return;
+  const candidates = await listTmdbCreditCandidates();
+  if (!candidates.length) return;
+
+  const counts = { ok: 0, empty: 0, not_found: 0, error: 0 };
+  await mapLimit(candidates, config.tmdbCreditsConcurrency, async (candidate) => {
+    const mediaType = candidate.media_type;
+    const tmdbId = Number(candidate.tmdb_id);
+    try {
+      const credits = await fetchTmdbCredits({ mediaType, tmdbId });
+      const status = credits.cast.length || credits.directors.length ? 'ok' : 'empty';
+      counts[status] += 1;
+      await recordTmdbCredits(mediaType, tmdbId, { ...credits, status });
+    } catch (error) {
+      const status = error.status === 404 ? 'not_found' : 'error';
+      counts[status] += 1;
+      await recordTmdbCreditsFailure(mediaType, tmdbId, status, error.message).catch(() => {});
+    }
+  });
+
+  console.log('[worker] tmdb credits checked=' + candidates.length +
+    ' ok=' + counts.ok + ' empty=' + counts.empty +
+    ' not_found=' + counts.not_found + ' error=' + counts.error);
+}
+
+/**
  * Warm the image cache for the catalog surfaces users land on first.
  *
  * The payloads come from the same viewmodels the API serves, so the prewarmer
@@ -398,6 +648,14 @@ async function syncCycle() {
     backfillResults = await runBackfillPass();
   }
 
+  const healedImageSlugs = await healImageSources().catch((error) => {
+    console.warn('[worker] image heal pass failed', error.message);
+    return [];
+  });
+  const purgedImageSlugs = await checkImageHosts().catch((error) => {
+    console.warn('[worker] image host check failed', error.message);
+    return [];
+  });
   const tmdbImageSlugs = await refreshTmdbImages();
   const tmdbFallbackSlugs = await refreshTmdbImageFallbacks().catch((error) => {
     console.warn('[worker] tmdb image fallback pass failed', error.message);
@@ -406,6 +664,8 @@ async function syncCycle() {
   const changedSlugs = [...new Set([
     ...headResults.flatMap((result) => result.changedSlugs),
     ...backfillResults.flatMap((result) => result.changedSlugs),
+    ...healedImageSlugs,
+    ...purgedImageSlugs,
     ...tmdbImageSlugs,
     ...tmdbFallbackSlugs
   ])];
@@ -419,6 +679,30 @@ async function syncCycle() {
   const ratingChangedSlugs = [];
   if (!stopping) ratingChangedSlugs.push(...await refreshMdblistRatings());
   if (!stopping) await refreshTmdbLookups();
+  if (!stopping) {
+    await refreshTmdbRecommendations().catch((error) => {
+      console.warn('[worker] tmdb recommendations pass failed', error.message);
+    });
+  }
+  if (!stopping) {
+    await refreshTmdbCredits().catch((error) => {
+      console.warn('[worker] tmdb credits pass failed', error.message);
+    });
+  }
+  if (!stopping) {
+    ratingChangedSlugs.push(...await refreshTmdbMatches().catch((error) => {
+      console.warn('[worker] tmdb match pass failed', error.message);
+      return [];
+    }));
+  }
+  if (!stopping && config.tmdbMatchEnabled) {
+    const corrected = await correctGuessedLookupIds().catch((error) => {
+      console.warn('[worker] tmdb lookup correction failed', error.message);
+      return [];
+    });
+    if (corrected.length) console.log('[worker] tmdb lookup corrected=' + corrected.length);
+    ratingChangedSlugs.push(...corrected);
+  }
   if (!stopping) ratingChangedSlugs.push(...await refreshMdblistBackfill());
   if (ratingChangedSlugs.length) {
     await invalidateForSlugs([...new Set(ratingChangedSlugs)]).catch((error) => {
@@ -447,6 +731,7 @@ async function invalidateForSlugs(changedSlugs) {
     for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) keys.push('list:' + type + ':' + currentPage);
   }
   for (const movieSlug of changedSlugs) keys.push('movie:' + movieSlug);
+  for (const movieSlug of changedSlugs) keys.push('recommendations:' + movieSlug);
   for (const movie of changedMovies) {
     for (const field of [movie.genres, movie.countries]) {
       for (const item of Array.isArray(field) ? field : []) {

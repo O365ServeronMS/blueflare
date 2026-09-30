@@ -38,6 +38,7 @@ export const config = Object.freeze({
   // keep the floor at 1 so the env value actually takes effect below 24.
   heroTrendingLimit: Math.min(24, integer('HERO_TRENDING_LIMIT', 24, 1)),
   heroTrendingCandidatePages: integer('HERO_TRENDING_CANDIDATE_PAGES', 3, 1),
+  heroTrendingMaxCandidatePages: integer('HERO_TRENDING_MAX_CANDIDATE_PAGES', 8, 1),
   heroTrendingRefreshMs: integer('HERO_TRENDING_REFRESH_MS', 60 * 60 * 1000, 60 * 1000),
   databaseUrl: process.env.DATABASE_URL || 'postgres://blueflare:blueflare@postgres:5432/blueflare',
   // Master switch for all TMDB calls (trending hero + image sync + image fallback).
@@ -61,6 +62,33 @@ export const config = Object.freeze({
   tmdbLookupLimit: integer('TMDB_LOOKUP_LIMIT', 500, 1),
   tmdbLookupConcurrency: integer('TMDB_LOOKUP_CONCURRENCY', 4, 1),
   tmdbLookupRetryMs: integer('TMDB_LOOKUP_RETRY_MS', 30 * 24 * 60 * 60 * 1000, 60 * 1000),
+
+  // TMDB recommendation/similar id lists for the detail-page rail. Keyed by
+  // TMDB identity, refreshed slowly: the lists barely move week to week.
+  tmdbRecommendationsEnabled: boolean('TMDB_RECOMMENDATIONS_ENABLED', true),
+  tmdbRecommendationsLimit: integer('TMDB_RECOMMENDATIONS_LIMIT', 300, 1),
+  tmdbRecommendationsConcurrency: integer('TMDB_RECOMMENDATIONS_CONCURRENCY', 3, 1),
+  tmdbRecommendationsRefreshMs: integer('TMDB_RECOMMENDATIONS_REFRESH_MS', 14 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
+  tmdbRecommendationsRetryMs: integer('TMDB_RECOMMENDATIONS_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
+
+  // TMDB cast/director credits, keyed by TMDB identity. Verified ids only:
+  // a wrong guess here prints the wrong actor on a movie page.
+  tmdbCreditsEnabled: boolean('TMDB_CREDITS_ENABLED', true),
+  tmdbCreditsLimit: integer('TMDB_CREDITS_LIMIT', 300, 1),
+  tmdbCreditsConcurrency: integer('TMDB_CREDITS_CONCURRENCY', 3, 1),
+  tmdbCreditsCastLimit: integer('TMDB_CREDITS_CAST_LIMIT', 12, 1),
+  tmdbCreditsRefreshMs: integer('TMDB_CREDITS_REFRESH_MS', 90 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
+  tmdbCreditsRetryMs: integer('TMDB_CREDITS_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
+
+  // Cast-verified TMDB identity for rows the provider gave no tmdb_id. Stored in
+  // tmdb_match_*, never in tmdb_id. Off by default: it costs ~7 TMDB calls per row.
+  tmdbMatchEnabled: boolean('TMDB_MATCH_ENABLED', false),
+  tmdbMatchLimit: integer('TMDB_MATCH_LIMIT', 60, 1),
+  tmdbMatchConcurrency: integer('TMDB_MATCH_CONCURRENCY', 2, 1),
+  tmdbMatchRefreshMs: integer('TMDB_MATCH_REFRESH_MS', 30 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
+  tmdbMatchRetryMs: integer('TMDB_MATCH_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
+  // Primary-country slugs left unmatched on purpose (cast names do not transliterate).
+  tmdbMatchSkipCountries: csv('TMDB_MATCH_SKIP_COUNTRIES', 'trung-quoc,hong-kong,nhat-ban,han-quoc,thai-lan'),
 
   // MDBList supplies both Rotten Tomatoes critic and audience percentages shown
   // on cards. Gated by the key list being non-empty, like TMDB above.
@@ -97,7 +125,18 @@ export const config = Object.freeze({
   redisUrl: process.env.REDIS_URL || 'redis://valkey:6379',
   imageSigningSecret,
   imageCacheDir: process.env.IMAGE_CACHE_DIR || '/data/images',
-  imageAllowedHosts: csv('IMAGE_ALLOWED_HOSTS', 'phim.nguonc.com,phimimg.com,phimapi.com,image.tmdb.org'),
+  imageAllowedHosts: csv('IMAGE_ALLOWED_HOSTS', 'phim.nguonc.com,img.nguonc.com,phimimg.com,phimapi.com,image.tmdb.org'),
+  // Host ảnh gốc đã ngừng phục vụ: URL trỏ vào đây coi như mất, được thay khi có nguồn khác.
+  imageDeadHosts: csv('IMAGE_DEAD_HOSTS', 'phim.nguonc.com'),
+  imageHealEnabled: boolean('IMAGE_HEAL_ENABLED', true),
+  imageHealPagesPerRun: integer('IMAGE_HEAL_PAGES_PER_RUN', 300, 1),
+  // Kiểm tra sống/chết của từng host trong allowlist mỗi ngày; host chết liên tiếp
+  // IMAGE_HOST_DEAD_AFTER_CHECKS lần thì bị loại khỏi allowlist hiệu lực và link của nó bị dọn.
+  imageHostCheckEnabled: boolean('IMAGE_HOST_CHECK_ENABLED', true),
+  imageHostCheckIntervalMs: integer('IMAGE_HOST_CHECK_INTERVAL_MS', 24 * 60 * 60 * 1000, 60 * 1000),
+  imageHostCheckSamples: integer('IMAGE_HOST_CHECK_SAMPLES', 8, 1),
+  imageHostDeadAfterChecks: integer('IMAGE_HOST_DEAD_AFTER_CHECKS', 3, 1),
+  imageHostPurgeLimit: integer('IMAGE_HOST_PURGE_LIMIT', 5000, 1),
   // Image prewarming: the worker asks the API to build the cache entries the
   // home/list viewmodels are about to serve, so the first visitor after a sync
   // does not pay the upstream fetch + sharp transcode. Reached over the Docker

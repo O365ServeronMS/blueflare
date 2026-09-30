@@ -1,4 +1,6 @@
 import { pool } from './db.js';
+import { planImageHeal } from './imageHeal.js';
+import { deadImageHosts } from './imageHostRegistry.js';
 import { config } from './config.js';
 import {
   normalizeAllowedImageSourceUrl,
@@ -7,8 +9,11 @@ import {
 import {
   isControlledFuzzyMatch,
   normalizeTitle,
+  reconcileSourceIdentity,
   slugify
 } from './identity.js';
+import { mergeRecommendationIds, recommendationSource, combineRecommendationRows, RECOMMENDATION_LIMIT } from './recommendations.js';
+import { personSlug } from './people.js';
 
 async function ensureImageAsset(client, sourceUrl) {
   const normalized = normalizeAllowedImageSourceUrl(sourceUrl);
@@ -355,6 +360,19 @@ export async function upsertCanonical(incoming) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const existingBySlug = (await client.query(
+      'SELECT provider_movie_id FROM movie_provider_sources WHERE provider=$1 AND provider_slug=$2 LIMIT 1',
+      [incoming.provider, incoming.providerSlug]
+    )).rows[0];
+    const reconciled = reconcileSourceIdentity(incoming, existingBySlug);
+    if (reconciled.rekeyFrom) {
+      await client.query(
+        'UPDATE movie_provider_sources SET provider_movie_id=$3, updated_at=now() ' +
+        'WHERE provider=$1 AND provider_movie_id=$2',
+        [incoming.provider, reconciled.rekeyFrom, reconciled.providerMovieId]
+      );
+    }
+    incoming = { ...incoming, providerMovieId: reconciled.providerMovieId };
     const sourceMovie = await findBySource(client, incoming);
     const strongIdentityMovie = await findStrongIdentity(client, incoming);
     const identity = tmdbIdentity(incoming);
@@ -412,6 +430,94 @@ export async function upsertCanonical(incoming) {
 
   }
 }
+async function applyHealedImages(movieId, plan) {
+  const thumbAssetId = plan.thumb ? await ensureImageAsset(pool, plan.thumb) : null;
+  const posterAssetId = plan.poster ? await ensureImageAsset(pool, plan.poster) : null;
+  await pool.query(
+    'UPDATE movies SET thumb_source_url=COALESCE($2, thumb_source_url), ' +
+    'thumb_asset_id=COALESCE($3, thumb_asset_id), ' +
+    'poster_source_url=COALESCE($4, poster_source_url), ' +
+    'poster_asset_id=COALESCE($5, poster_asset_id), updated_at=now() WHERE id=$1',
+    [movieId, plan.thumb, thumbAssetId, plan.poster, posterAssetId]
+  );
+}
+
+// Thay ảnh hỏng bằng URL ảnh mà chính provider đang phát ở trang danh sách.
+export async function healImageSourcesFromItems(provider, items) {
+  const wanted = new Map();
+  for (const item of items) {
+    const candidate = {
+      thumb: normalizeAllowedImageSourceUrl(item.thumb_url),
+      poster: normalizeAllowedImageSourceUrl(item.poster_url)
+    };
+    if (item.slug && (candidate.thumb || candidate.poster)) wanted.set(item.slug, candidate);
+  }
+  if (!wanted.size) return [];
+  const rows = await pool.query(
+    'SELECT m.id, m.canonical_slug, m.thumb_source_url, m.poster_source_url, s.provider_slug ' +
+    'FROM movie_provider_sources s JOIN movies m ON m.id = s.movie_id ' +
+    'WHERE s.provider=$1 AND s.provider_slug = ANY($2::text[])',
+    [provider, [...wanted.keys()]]
+  );
+  const changed = [];
+  for (const row of rows.rows) {
+    const plan = planImageHeal(row, wanted.get(row.provider_slug), deadImageHosts());
+    if (!plan) continue;
+    await applyHealedImages(row.id, plan);
+    changed.push(row.canonical_slug);
+  }
+  return changed;
+}
+
+// Dự phòng: dùng ảnh đã lưu trong metadata của nguồn khác cho phim còn ảnh hỏng.
+export async function healImageSourcesFromAlternate(batchSize = 1000) {
+  const changed = [];
+  let cursor = '00000000-0000-0000-0000-000000000000';
+  for (;;) {
+    const rows = await pool.query(
+      'SELECT DISTINCT ON (m.id) m.id, m.canonical_slug, m.thumb_source_url, m.poster_source_url, ' +
+      "s.metadata->>'thumb_source_url' AS alt_thumb, s.metadata->>'poster_source_url' AS alt_poster " +
+      'FROM movies m JOIN movie_provider_sources s ON s.movie_id = m.id AND s.availability ' +
+      "WHERE m.catalog_state='ready' AND m.id > $2 " +
+      "AND (m.thumb_source_url IS NULL OR m.thumb_source_url = '' " +
+      "OR split_part(split_part(m.thumb_source_url,'//',2),'/',1) = ANY($1::text[])) " +
+      "AND s.metadata->>'thumb_source_url' LIKE 'https://%' " +
+      "AND split_part(split_part(s.metadata->>'thumb_source_url','//',2),'/',1) <> ALL($1::text[]) " +
+      'ORDER BY m.id, s.priority DESC LIMIT $3',
+      [deadImageHosts(), cursor, batchSize]
+    );
+    if (!rows.rows.length) break;
+    for (const row of rows.rows) {
+      const plan = planImageHeal(row, {
+        thumb: normalizeAllowedImageSourceUrl(row.alt_thumb),
+        poster: normalizeAllowedImageSourceUrl(row.alt_poster)
+      }, deadImageHosts());
+      if (!plan) continue;
+      await applyHealedImages(row.id, plan);
+      changed.push(row.canonical_slug);
+    }
+    cursor = rows.rows[rows.rows.length - 1].id;
+  }
+  return changed;
+}
+
+export async function listStoredSourceStates(provider, slugs) {
+  if (!slugs.length) return [];
+  // Phim có ảnh hỏng không được coi là "không đổi": phải đi qua upsert đầy đủ để lấy lại URL ảnh.
+  const result = await pool.query(
+    'SELECT s.provider_slug, s.provider_updated_at, s.streams FROM movie_provider_sources s ' +
+    'JOIN movies m ON m.id = s.movie_id ' +
+    'WHERE s.provider=$1 AND s.provider_slug = ANY($2::text[]) AND s.availability ' +
+    'AND jsonb_array_length(s.streams) > 0 ' +
+    "AND m.thumb_source_url IS NOT NULL AND m.thumb_source_url <> '' " +
+    "AND split_part(split_part(m.thumb_source_url,'//',2),'/',1) <> ALL($3::text[]) " +
+    "AND (m.poster_source_url IS NULL OR m.poster_source_url = '' " +
+    "OR split_part(split_part(m.poster_source_url,'//',2),'/',1) <> ALL($3::text[]))",
+    [provider, slugs, deadImageHosts()]
+  );
+  return result.rows;
+}
+
 export async function listTmdbImageCandidates(limit = config.tmdbImageSyncLimit) {
   const result = await pool.query(
     "SELECT * FROM movies WHERE tmdb_identity_status IN ('pending', 'retry') AND tmdb_id IS NOT NULL " +
@@ -505,6 +611,334 @@ export async function recordTmdbLookup(movieId, status, tmdbId = null) {
     'UPDATE movies SET tmdb_lookup_status=$2, tmdb_lookup_id=$3, tmdb_lookup_checked_at=now() WHERE id=$1',
     [movieId, allowed, allowed === 'matched' ? tmdbId : null]
   );
+}
+
+/**
+ * TMDB identities whose recommendation lists are missing or due. Never-fetched
+ * identities go first, newest catalog rows first, so the pages visitors reach
+ * soonest get a rail soonest.
+ */
+export async function listTmdbRecommendationCandidates(limit = config.tmdbRecommendationsLimit) {
+  const result = await pool.query(
+    'WITH keys AS (' +
+    '  SELECT DISTINCT ON (k.media_type, k.tmdb_id) k.media_type, k.tmdb_id, m.catalog_sort_at FROM movies m ' +
+    '  CROSS JOIN LATERAL (SELECT ' +
+    "    CASE WHEN m.tmdb_id IS NOT NULL AND m.tmdb_media_type IN ('movie','tv') THEN m.tmdb_media_type ELSE m.media_type END AS media_type, " +
+    "    CASE WHEN m.tmdb_id IS NOT NULL AND m.tmdb_media_type IN ('movie','tv') THEN m.tmdb_id " +
+    '         ELSE COALESCE(m.tmdb_lookup_id::bigint, m.tmdb_image_fallback_id) END AS tmdb_id) k ' +
+    "  WHERE m.catalog_state='ready' AND k.tmdb_id IS NOT NULL AND k.media_type IN ('movie','tv') " +
+    '  ORDER BY k.media_type, k.tmdb_id, m.catalog_sort_at DESC NULLS LAST' +
+    ') ' +
+    'SELECT keys.media_type, keys.tmdb_id FROM keys ' +
+    'LEFT JOIN tmdb_recommendations r ON r.media_type=keys.media_type AND r.tmdb_id=keys.tmdb_id ' +
+    'WHERE r.tmdb_id IS NULL ' +
+    "  OR (r.status <> 'error' AND r.fetched_at < now() - ($1::bigint * interval '1 millisecond')) " +
+    "  OR (r.status = 'error' AND r.fetched_at < now() - ($2::bigint * interval '1 millisecond')) " +
+    'ORDER BY (r.tmdb_id IS NULL) DESC, keys.catalog_sort_at DESC NULLS LAST LIMIT $3',
+    [config.tmdbRecommendationsRefreshMs, config.tmdbRecommendationsRetryMs, Math.max(1, Math.floor(limit))]
+  );
+  return result.rows;
+}
+
+/**
+ * Record one fetch. A failed fetch keeps the ids from the last good one, so a
+ * TMDB outage degrades to a stale rail rather than an empty one.
+ */
+export async function recordTmdbRecommendations(mediaType, tmdbId, status, lists = null, message = null) {
+  if (status === 'error') {
+    await pool.query(
+      'INSERT INTO tmdb_recommendations (media_type, tmdb_id, status, last_error, fetched_at) ' +
+      "VALUES ($1,$2,'error',$3,now()) ON CONFLICT (media_type, tmdb_id) DO UPDATE SET " +
+      "status='error', last_error=EXCLUDED.last_error, fetched_at=now()",
+      [mediaType, tmdbId, String(message || 'unknown error').slice(0, 500)]
+    );
+    return;
+  }
+  const allowed = ['ok', 'empty', 'not_found'].includes(status) ? status : 'empty';
+  await pool.query(
+    'INSERT INTO tmdb_recommendations (media_type, tmdb_id, recommended_ids, similar_ids, status, last_error, fetched_at) ' +
+    'VALUES ($1,$2,$3::bigint[],$4::bigint[],$5,NULL,now()) ON CONFLICT (media_type, tmdb_id) DO UPDATE SET ' +
+    'recommended_ids=EXCLUDED.recommended_ids, similar_ids=EXCLUDED.similar_ids, ' +
+    'status=EXCLUDED.status, last_error=NULL, fetched_at=now()',
+    [mediaType, tmdbId, lists?.recommended || [], lists?.similar || [], allowed]
+  );
+}
+
+/**
+ * Verified TMDB identities whose credits are missing or due. Never-fetched
+ * identities go first, newest catalog rows first, so the pages visitors reach
+ * soonest get a cast strip soonest.
+ */
+export async function listTmdbCreditCandidates(limit = config.tmdbCreditsLimit) {
+  const result = await pool.query(
+    'WITH ids AS (' +
+    '  SELECT m.tmdb_media_type AS media_type, m.tmdb_id, m.catalog_sort_at FROM movies m ' +
+    "  WHERE m.catalog_state='ready' AND m.tmdb_id IS NOT NULL " +
+    "    AND m.tmdb_media_type IN ('movie','tv') " +
+    '  UNION ALL ' +
+    '  SELECT m.tmdb_match_media_type, m.tmdb_match_id, m.catalog_sort_at FROM movies m ' +
+    "  WHERE m.catalog_state='ready' AND m.tmdb_id IS NULL AND m.tmdb_match_status='verified' " +
+    "    AND m.tmdb_match_media_type IN ('movie','tv') AND m.tmdb_match_id > 0" +
+    '), keys AS (' +
+    '  SELECT DISTINCT ON (media_type, tmdb_id) media_type, tmdb_id, catalog_sort_at FROM ids ' +
+    '  ORDER BY media_type, tmdb_id, catalog_sort_at DESC NULLS LAST' +
+    ') ' +
+    'SELECT keys.media_type, keys.tmdb_id FROM keys ' +
+    'LEFT JOIN tmdb_credits_sync s ON s.media_type=keys.media_type AND s.tmdb_id=keys.tmdb_id ' +
+    'WHERE s.tmdb_id IS NULL ' +
+    "  OR (s.status <> 'error' AND s.fetched_at < now() - ($1::bigint * interval '1 millisecond')) " +
+    "  OR (s.status = 'error' AND s.fetched_at < now() - ($2::bigint * interval '1 millisecond')) " +
+    'ORDER BY (s.tmdb_id IS NULL) DESC, keys.catalog_sort_at DESC NULLS LAST LIMIT $3',
+    [config.tmdbCreditsRefreshMs, config.tmdbCreditsRetryMs, Math.max(1, Math.floor(limit))]
+  );
+  return result.rows;
+}
+
+/**
+ * One fetch's cast and directors for one TMDB identity, replacing whatever was
+ * stored before. Delete-then-insert so a person TMDB drops from the list also
+ * disappears from movie_credits.
+ */
+export async function recordTmdbCredits(mediaType, tmdbId, payload) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const entries = [
+      ...(payload?.cast || []).map((entry) => ({ ...entry, role: 'cast' })),
+      ...(payload?.directors || []).map((entry) => ({ ...entry, role: 'director' }))
+    ];
+
+    const rows = [];
+    for (const entry of entries) {
+      const slug = personSlug(entry.name, entry.tmdbPersonId);
+      if (!slug) continue;
+      const assetId = await ensureImageAsset(client, entry.profileSourceUrl);
+      const person = await client.query(
+        'INSERT INTO people (tmdb_person_id, name, slug, profile_asset_id, profile_source_url, updated_at) ' +
+        'VALUES ($1,$2,$3,$4,$5,now()) ON CONFLICT (tmdb_person_id) DO UPDATE SET ' +
+        'name=EXCLUDED.name, ' +
+        // A person TMDB later drops a photo for keeps the one already cached.
+        'profile_asset_id=COALESCE(EXCLUDED.profile_asset_id, people.profile_asset_id), ' +
+        'profile_source_url=COALESCE(EXCLUDED.profile_source_url, people.profile_source_url), ' +
+        'updated_at=now() RETURNING id',
+        [entry.tmdbPersonId, entry.name, slug, assetId, entry.profileSourceUrl]
+      );
+      rows.push({
+        personId: person.rows[0].id,
+        role: entry.role,
+        characterName: entry.characterName || null,
+        order: entry.order || 0
+      });
+    }
+
+    await client.query('DELETE FROM movie_credits WHERE media_type=$1 AND tmdb_id=$2', [mediaType, tmdbId]);
+    for (const row of rows) {
+      await client.query(
+        'INSERT INTO movie_credits (media_type, tmdb_id, person_id, role, character_name, ord) ' +
+        'VALUES ($1,$2,$3,$4,$5,$6)',
+        [mediaType, tmdbId, row.personId, row.role, row.characterName, row.order]
+      );
+    }
+
+    const allowed = payload?.status === 'ok' ? 'ok' : 'empty';
+    await client.query(
+      'INSERT INTO tmdb_credits_sync (media_type, tmdb_id, status, last_error, fetched_at) ' +
+      "VALUES ($1,$2,$3,NULL,now()) ON CONFLICT (media_type, tmdb_id) DO UPDATE SET " +
+      'status=EXCLUDED.status, last_error=NULL, fetched_at=now()',
+      [mediaType, tmdbId, allowed]
+    );
+
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Record a failed fetch. movie_credits rows from the last successful fetch are
+ * left untouched, so a TMDB outage degrades the cast strip to stale rather than
+ * empty — same as recordTmdbRecommendations's error branch.
+ */
+export async function recordTmdbCreditsFailure(mediaType, tmdbId, status, message) {
+  const allowed = status === 'not_found' ? 'not_found' : 'error';
+  await pool.query(
+    'INSERT INTO tmdb_credits_sync (media_type, tmdb_id, status, last_error, fetched_at) ' +
+    "VALUES ($1,$2,$3,$4,now()) ON CONFLICT (media_type, tmdb_id) DO UPDATE SET " +
+    'status=EXCLUDED.status, last_error=EXCLUDED.last_error, fetched_at=now()',
+    [mediaType, tmdbId, allowed, String(message || 'unknown error').slice(0, 500)]
+  );
+}
+
+/**
+ * Rows with no provider tmdb_id whose cast could corroborate a TMDB title.
+ * Never-checked rows first, newest first. 'verified' is final; 'none' and
+ * 'unverifiable' come back after the refresh window, 'error' after the retry one.
+ */
+export async function listTmdbMatchCandidates(limit = config.tmdbMatchLimit) {
+  const result = await pool.query(
+    'SELECT id, canonical_slug, original_title, media_type, year, actors FROM movies ' +
+    "WHERE catalog_state='ready' AND tmdb_id IS NULL " +
+    "  AND COALESCE(original_title,'') <> '' " +
+    "  AND jsonb_typeof(actors)='array' AND jsonb_array_length(actors) >= 2 " +
+    "  AND COALESCE(countries->0->>'slug','') <> ALL($1::text[]) " +
+    '  AND (tmdb_match_status IS NULL ' +
+    "    OR (tmdb_match_status IN ('none','unverifiable') " +
+    "        AND tmdb_match_checked_at < now() - ($2::bigint * interval '1 millisecond')) " +
+    "    OR (tmdb_match_status='error' " +
+    "        AND tmdb_match_checked_at < now() - ($3::bigint * interval '1 millisecond'))) " +
+    'ORDER BY (tmdb_match_status IS NULL) DESC, catalog_sort_at DESC NULLS LAST LIMIT $4',
+    [
+      config.tmdbMatchSkipCountries,
+      config.tmdbMatchRefreshMs,
+      config.tmdbMatchRetryMs,
+      Math.max(1, Math.floor(limit))
+    ]
+  );
+  return result.rows;
+}
+
+/**
+ * Store one verdict. Writes tmdb_match_* only: tmdb_id and tmdb_identity_status
+ * stay untouched so TMDB artwork can never replace catalog images through this.
+ */
+export async function recordTmdbMatch(movieId, verdict) {
+  const status = ['verified', 'none', 'unverifiable'].includes(verdict?.status) ? verdict.status : 'error';
+  const match = status === 'verified' ? verdict.match : null;
+  const updated = await pool.query(
+    'UPDATE movies SET tmdb_match_status=$2, tmdb_match_id=$3, tmdb_match_media_type=$4, ' +
+    'tmdb_match_evidence=$5::jsonb, tmdb_match_checked_at=now() ' +
+    'WHERE id=$1 RETURNING canonical_slug',
+    [
+      movieId,
+      status,
+      match?.tmdbId ?? null,
+      match?.mediaType ?? null,
+      verdict?.evidence == null ? null : JSON.stringify(verdict.evidence)
+    ]
+  );
+  return updated.rows[0] || null;
+}
+
+/** A failed lookup keeps any previous verified match; only the check time moves. */
+export async function recordTmdbMatchFailure(movieId, message) {
+  await pool.query(
+    "UPDATE movies SET tmdb_match_status=CASE WHEN tmdb_match_status='verified' THEN 'verified' ELSE 'error' END, " +
+    'tmdb_match_evidence=CASE WHEN tmdb_match_status=\'verified\' THEN tmdb_match_evidence ' +
+    'ELSE jsonb_build_object(\'error\', $2::text) END, ' +
+    'tmdb_match_checked_at=now() WHERE id=$1',
+    [movieId, String(message || 'unknown error').slice(0, 500)]
+  );
+}
+
+/**
+ * Overwrite a guessed tmdb_lookup_id that a cast-verified match contradicts.
+ *
+ * Only rows whose MDBList lookup actually used the guess (no tmdb_id, no
+ * imdb_id) lose their stored score and get re-queued: a wrong Rotten Tomatoes
+ * score is worse than none. Rows with an imdb_id keep their score because the
+ * guess never fed it. Non-conflicting rows are left alone to save MDBList budget.
+ * Bounded per call so a large first run spreads over several cycles.
+ */
+export async function correctGuessedLookupIds(limit = 200) {
+  const result = await pool.query(
+    'WITH todo AS (' +
+    '  SELECT id FROM movies ' +
+    "  WHERE catalog_state='ready' AND tmdb_id IS NULL AND tmdb_match_status='verified' " +
+    "    AND tmdb_lookup_status='matched' AND tmdb_lookup_id IS NOT NULL " +
+    '    AND tmdb_lookup_id::bigint <> tmdb_match_id ' +
+    "    AND (tmdb_match_media_type='movie') = (media_type='movie') " +
+    '  ORDER BY catalog_sort_at DESC NULLS LAST LIMIT $1' +
+    ') ' +
+    'UPDATE movies m SET tmdb_lookup_id=m.tmdb_match_id, ' +
+    "  mdblist_status=CASE WHEN COALESCE(m.imdb_id,'')='' THEN 'none' ELSE m.mdblist_status END, " +
+    "  mdblist_checked_at=CASE WHEN COALESCE(m.imdb_id,'')='' THEN NULL ELSE m.mdblist_checked_at END, " +
+    "  mdblist_tomatoes=CASE WHEN COALESCE(m.imdb_id,'')='' THEN NULL ELSE m.mdblist_tomatoes END, " +
+    "  mdblist_audience=CASE WHEN COALESCE(m.imdb_id,'')='' THEN NULL ELSE m.mdblist_audience END, " +
+    '  updated_at=now() ' +
+    'FROM todo WHERE m.id=todo.id RETURNING m.canonical_slug',
+    [Math.max(1, Math.floor(limit))]
+  );
+  return result.rows.map((row) => row.canonical_slug);
+}
+
+export async function findPersonBySlug(slug) {
+  const result = await pool.query('SELECT * FROM people WHERE slug=$1 LIMIT 1', [slug]);
+  return result.rows[0] || null;
+}
+
+export async function creditsForMovie(mediaType, tmdbId) {
+  const result = await pool.query(
+    'SELECT p.name, p.slug, p.profile_asset_id, c.role, c.character_name, c.ord ' +
+    'FROM movie_credits c JOIN people p ON p.id=c.person_id ' +
+    'WHERE c.media_type=$1 AND c.tmdb_id=$2 ' +
+    'ORDER BY c.role ASC, c.ord ASC',
+    [mediaType, tmdbId]
+  );
+  return result.rows;
+}
+
+/**
+ * Catalog rows credited to one person, one row per TMDB identity (a series
+ * resolves to its latest season) — the same DISTINCT ON shape
+ * rankedRecommendationRows uses, so a 6-season series doesn't repeat six times
+ * on the person page. imagePresent/playableSourceExists are declared later in
+ * this module but hoisted, same as elsewhere here.
+ */
+export async function listPersonMovies(personId, options = {}) {
+  const role = options.role === 'cast' || options.role === 'director' ? options.role : 'all';
+  const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
+  const limit = Math.min(64, Math.max(1, Number(options.limit) || 24));
+
+  const values = [personId];
+  let roleFilter = '';
+  if (role !== 'all') {
+    values.push(role);
+    roleFilter = ' AND c.role=$2';
+  }
+
+  // Two equijoins instead of one OR join so each keeps its index: provider
+  // identities (tmdb_id) and cast-verified matches on rows that have none.
+  const hits =
+    'WITH joined AS (' +
+    '  SELECT c.media_type AS credit_media_type, c.tmdb_id AS credit_tmdb_id, m.* FROM movie_credits c ' +
+    '  JOIN movies m ON m.tmdb_id=c.tmdb_id AND m.tmdb_media_type=c.media_type ' +
+    '  WHERE c.person_id=$1' + roleFilter +
+    "    AND m.catalog_state='ready' AND m.canonical_slug<>'' " +
+    '    AND ' + imagePresent('m') + ' AND ' + playableSourceExists('m') +
+    '  UNION ALL ' +
+    '  SELECT c.media_type, c.tmdb_id, m.* FROM movie_credits c ' +
+    "  JOIN movies m ON m.tmdb_match_status='verified' AND m.tmdb_id IS NULL " +
+    '    AND m.tmdb_match_id=c.tmdb_id AND m.tmdb_match_media_type=c.media_type ' +
+    '  WHERE c.person_id=$1' + roleFilter +
+    "    AND m.catalog_state='ready' AND m.canonical_slug<>'' " +
+    '    AND ' + imagePresent('m') + ' AND ' + playableSourceExists('m') +
+    '), hits AS (' +
+    '  SELECT DISTINCT ON (credit_media_type, credit_tmdb_id) * FROM joined ' +
+    '  ORDER BY credit_media_type, credit_tmdb_id, tmdb_season_number DESC NULLS LAST, ' +
+    '    catalog_sort_at DESC NULLS LAST' +
+    ') ';
+
+  const count = await pool.query(hits + 'SELECT count(*)::integer AS count FROM hits', values);
+  const totalItems = count.rows[0]?.count || 0;
+  const totalPages = Math.max(1, Math.ceil(totalItems / limit));
+  const page = Math.min(requestedPage, totalPages);
+
+  const pageValues = [...values, limit, (page - 1) * limit];
+  const rows = await pool.query(
+    hits + 'SELECT * FROM hits ORDER BY catalog_sort_at DESC NULLS LAST, year DESC NULLS LAST, canonical_slug ASC ' +
+    'LIMIT $' + (values.length + 1) + ' OFFSET $' + (values.length + 2),
+    pageValues
+  );
+  return {
+    rows: rows.rows,
+    page,
+    limit,
+    totalItems,
+    totalPages
+  };
 }
 
 export async function recordTmdbImageFallback(movieId, match) {
@@ -990,27 +1424,94 @@ export async function findMovie(slug) {
   return { movie, sources: sources.rows };
 }
 
-export async function recommendations(mediaType, tmdbId, limit = 16) {
-  const target = await pool.query(
-    "SELECT * FROM movies WHERE catalog_state='ready' AND tmdb_id=$1 AND media_type=$2 LIMIT 1",
-    [tmdbId, mediaType]
+const imagePresent = (alias) =>
+  'COALESCE(' + alias + '.tmdb_thumb_asset_id, ' + alias + '.thumb_asset_id, ' + alias + '.poster_asset_id) IS NOT NULL';
+
+/**
+ * Catalog rows matching a ranked TMDB id list, one row per TMDB id (a series
+ * resolves to its latest season), in TMDB's order. Matches through the two
+ * guessed-id columns only on rows without a verified tmdb_id, the same
+ * precedence `recommendationSource` uses.
+ */
+async function rankedRecommendationRows(ids, mediaType, sourceMovieId) {
+  if (!ids.length) return [];
+  const result = await pool.query(
+    'WITH ranked(tmdb_id, position) AS (SELECT * FROM unnest($1::bigint[]) WITH ORDINALITY), ' +
+    'hits AS (' +
+    '  SELECT m.*, ranked.position FROM ranked JOIN movies m ON m.tmdb_id=ranked.tmdb_id AND m.tmdb_media_type=$2 ' +
+    '  UNION ALL ' +
+    '  SELECT m.*, ranked.position FROM ranked JOIN movies m ON m.tmdb_lookup_id=ranked.tmdb_id AND m.tmdb_id IS NULL AND m.media_type=$2 ' +
+    '  UNION ALL ' +
+    '  SELECT m.*, ranked.position FROM ranked JOIN movies m ON m.tmdb_image_fallback_id=ranked.tmdb_id AND m.tmdb_id IS NULL AND m.media_type=$2' +
+    '), ' +
+    'best AS (' +
+    '  SELECT DISTINCT ON (hits.position) hits.* FROM hits ' +
+    "  WHERE hits.catalog_state='ready' AND hits.canonical_slug<>'' AND hits.id<>$3 " +
+    '  AND ' + imagePresent('hits') + ' AND ' + playableSourceExists('hits') +
+    '  ORDER BY hits.position, hits.tmdb_season_number DESC NULLS LAST, hits.catalog_sort_at DESC NULLS LAST' +
+    ') ' +
+    'SELECT * FROM best ORDER BY position LIMIT $4',
+    [ids, mediaType, sourceMovieId, RECOMMENDATION_LIMIT]
   );
-  if (!target.rowCount) return [];
-  const movie = target.rows[0];
-  const genre = movie.genres?.[0]?.slug;
-  const values = [movie.id, mediaType];
+  return result.rows;
+}
+
+/** Newest playable titles sharing the source's first genre and media family. */
+async function genreFillRows(movie, excludeIds, limit) {
+  const values = [movie.media_type, excludeIds, limit];
   let genreFilter = '';
+  const genre = movie.genres?.[0]?.slug;
   if (genre) {
     values.push(genre);
-    genreFilter = " AND genres @> jsonb_build_array(jsonb_build_object('slug', $3::text))";
+    genreFilter = " AND genres @> jsonb_build_array(jsonb_build_object('slug', $4::text))";
   }
-  values.push(limit);
+  let seriesFilter = '';
+  if (movie.tmdb_id) {
+    values.push(movie.tmdb_id);
+    seriesFilter = ' AND tmdb_id IS DISTINCT FROM $' + values.length + '::bigint';
+  }
   const result = await pool.query(
-    "SELECT * FROM movies WHERE catalog_state='ready' AND id<>$1 AND media_type=$2" + genreFilter +
-    ' ORDER BY catalog_sort_at DESC NULLS LAST LIMIT $' + values.length,
+    "SELECT * FROM movies WHERE catalog_state='ready' AND canonical_slug<>'' AND media_type=$1 " +
+    'AND NOT (id = ANY($2::uuid[]))' + genreFilter + seriesFilter +
+    ' AND ' + imagePresent('movies') +
+    // OFFSET 0 stops the planner flattening this into a hash semi-join over all
+    // sources (it misestimates the stream predicate ~600x); per-row checks let
+    // the sort index stop at the limit. 553 ms -> 4 ms measured.
+    ' AND EXISTS (SELECT 1 FROM movie_provider_sources source ' +
+    'WHERE source.movie_id=movies.id AND source.availability=true ' +
+    "AND jsonb_typeof(source.streams)='array' AND jsonb_array_length(source.streams)>0 OFFSET 0)" +
+    ' ORDER BY catalog_sort_at DESC NULLS LAST LIMIT $3',
     values
   );
   return result.rows;
+}
+
+export async function recommendationsForSlug(slug) {
+  const target = await pool.query(
+    "SELECT * FROM movies WHERE catalog_state='ready' AND canonical_slug=$1 LIMIT 1",
+    [slug]
+  );
+  const movie = target.rows[0];
+  if (!movie) return [];
+
+  let ranked = [];
+  const source = recommendationSource(movie);
+  if (source) {
+    const stored = await pool.query(
+      'SELECT recommended_ids, similar_ids FROM tmdb_recommendations WHERE media_type=$1 AND tmdb_id=$2',
+      [source.mediaType, source.tmdbId]
+    );
+    const lists = stored.rows[0];
+    if (lists) {
+      const ids = mergeRecommendationIds(lists.recommended_ids, lists.similar_ids, source.tmdbId);
+      ranked = await rankedRecommendationRows(ids, source.mediaType, movie.id);
+    }
+  }
+
+  const fill = ranked.length >= RECOMMENDATION_LIMIT
+    ? []
+    : await genreFillRows(movie, [movie.id, ...ranked.map((row) => row.id)], RECOMMENDATION_LIMIT - ranked.length);
+  return combineRecommendationRows(ranked, fill);
 }
 
 export async function taxonomy(field) {
@@ -1043,4 +1544,73 @@ export async function providerHealth() {
     'SELECT * FROM provider_health ORDER BY provider'
   );
   return result.rows;
+}
+
+export async function loadImageHostHealth() {
+  const result = await pool.query('SELECT * FROM image_host_health');
+  return result.rows;
+}
+
+export async function saveImageHostHealth(host, state, detail) {
+  await pool.query(
+    'INSERT INTO image_host_health (host, status, consecutive_failures, checked_at, last_ok_at, dead_since, last_detail) ' +
+    'VALUES ($1,$2,$3,now(),$4,$5,$6) ON CONFLICT (host) DO UPDATE SET status=EXCLUDED.status, ' +
+    'consecutive_failures=EXCLUDED.consecutive_failures, checked_at=now(), last_ok_at=EXCLUDED.last_ok_at, ' +
+    'dead_since=EXCLUDED.dead_since, last_detail=EXCLUDED.last_detail',
+    [host, state.status, state.consecutive_failures, state.last_ok_at, state.dead_since, detail]
+  );
+}
+
+export async function sampleImageSourceUrls(host, count) {
+  const result = await pool.query(
+    "SELECT source_url FROM image_assets WHERE split_part(split_part(source_url,'//',2),'/',1) = $1 " +
+    'ORDER BY random() LIMIT $2',
+    [host, count]
+  );
+  return result.rows.map((row) => row.source_url);
+}
+
+/**
+ * Gỡ link ảnh trỏ vào host đã chết khỏi movies. Ảnh nào còn file trong cache
+ * (isCached) thì giữ lại cho tới khi cache đào thải, vì nó vẫn đang hiển thị được.
+ * Asset không còn ai tham chiếu thì xoá luôn.
+ */
+export async function purgeDeadHostImages(deadHosts, isCached, limit) {
+  if (!deadHosts.length) return { slugs: [], assetsDeleted: 0 };
+  const hostSql = "split_part(split_part(%s,'//',2),'/',1) = ANY($1::text[])";
+  const slugs = new Set();
+  let cursor = '00000000-0000-0000-0000-000000000000';
+  while (slugs.size < limit) {
+    const rows = await pool.query(
+      'SELECT id, canonical_slug, thumb_source_url, thumb_asset_id, poster_source_url, poster_asset_id FROM movies ' +
+      'WHERE id > $2 AND (' + hostSql.replace('%s', 'thumb_source_url') + ' OR ' + hostSql.replace('%s', 'poster_source_url') + ') ' +
+      'ORDER BY id LIMIT 500',
+      [deadHosts, cursor]
+    );
+    if (!rows.rows.length) break;
+    for (const row of rows.rows) {
+      cursor = row.id;
+      const hostOfUrl = (url) => { try { return new URL(url).hostname; } catch { return ''; } };
+      const dead = (url) => url && deadHosts.some((host) => hostOfUrl(url) === host || hostOfUrl(url).endsWith('.' + host));
+      const dropThumb = dead(row.thumb_source_url) && !(row.thumb_asset_id && await isCached('m', row.thumb_asset_id));
+      const dropPoster = dead(row.poster_source_url) && !(row.poster_asset_id && await isCached('d', row.poster_asset_id));
+      if (!dropThumb && !dropPoster) continue;
+      await pool.query(
+        'UPDATE movies SET ' +
+        (dropThumb ? 'thumb_source_url=NULL, thumb_asset_id=NULL, ' : '') +
+        (dropPoster ? 'poster_source_url=NULL, poster_asset_id=NULL, ' : '') +
+        'updated_at=now() WHERE id=$1',
+        [row.id]
+      );
+      slugs.add(row.canonical_slug);
+    }
+  }
+  const deleted = await pool.query(
+    "DELETE FROM image_assets a WHERE split_part(split_part(a.source_url,'//',2),'/',1) = ANY($1::text[]) " +
+    'AND NOT EXISTS (SELECT 1 FROM movies m WHERE m.thumb_asset_id=a.id OR m.poster_asset_id=a.id ' +
+    'OR m.tmdb_thumb_asset_id=a.id OR m.tmdb_poster_asset_id=a.id) ' +
+    'AND NOT EXISTS (SELECT 1 FROM people p WHERE p.profile_asset_id=a.id)',
+    [deadHosts]
+  );
+  return { slugs: [...slugs], assetsDeleted: deleted.rowCount };
 }

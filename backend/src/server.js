@@ -11,7 +11,8 @@ import { config } from './config.js';
 import { closeDatabase, migrate, postgresHealth } from './db.js';
 import { formatSweepStats, sweepImageCache } from './imageCacheSweep.js';
 import { serveSignedImage } from './images.js';
-import { providerHealth } from './repository.js';
+import { setLearnedDeadHosts } from './imageHostRegistry.js';
+import { loadImageHostHealth, providerHealth } from './repository.js';
 import { metricsSnapshot, observeCache, observeRequest } from './observability.js';
 import { assessWorkerHeartbeat } from './workerHealth.js';
 import {
@@ -20,10 +21,12 @@ import {
   buildHome,
   buildList,
   buildMovie,
+  buildPerson,
   buildRecommendations,
   buildSearch,
   buildTaxonomy
 } from './viewmodels.js';
+import { normalizeCreditRole } from './people.js';
 
 function page(value) {
   const parsed = Number(value);
@@ -284,18 +287,39 @@ async function route(request, response) {
     return;
   }
 
-  const recommendationMatch = url.pathname.match(
-    /^\/api\/recommendation\/(movie|tv)\/(\d+)$/
-  );
+  const personMatch = url.pathname.match(/^\/api\/person\/([^/]+)$/);
+  if (personMatch) {
+    const slug = normalizeKeyPart(decodeURIComponent(personMatch[1]), 160);
+    const role = normalizeCreditRole(url.searchParams.get('role'));
+    const currentPage = page(url.searchParams.get('page'));
+    const result = await getOrBuild(
+      'person:' + slug + ':' + role + ':' + currentPage,
+      () => buildPerson(slug, currentPage, role),
+      { ttl: 3600 }
+    );
+    observeCache(result.cacheStatus);
+    if (!result.data) {
+      json(response, request, 404, { error: 'Person not found' }, {
+        'cache-control': 'public, max-age=30, stale-while-revalidate=60'
+      });
+      return;
+    }
+    json(response, request, 200, result.data, {
+      'cache-control': 'public, max-age=60, stale-while-revalidate=' + config.responseCacheStaleSeconds + ', stale-if-error=' + config.responseCacheStaleSeconds,
+      'x-blueflare-cache': result.cacheStatus
+    });
+    return;
+  }
+
+  const recommendationMatch = url.pathname.match(/^\/api\/recommendations\/([^/]+)$/);
   if (recommendationMatch) {
-    const mediaType = recommendationMatch[1];
-    const tmdbId = Number(recommendationMatch[2]);
+    const slug = decodeURIComponent(recommendationMatch[1]);
     await cachedJson(
       request,
       response,
-      'recommendation:' + mediaType + ':' + tmdbId,
-      () => buildRecommendations(mediaType, tmdbId),
-      900
+      'recommendations:' + slug,
+      () => buildRecommendations(slug),
+      3600
     );
     return;
   }
@@ -325,6 +349,19 @@ const server = http.createServer((request, response) => {
 server.listen(config.port, '0.0.0.0', () => {
   console.log('[api] listening on 0.0.0.0:' + config.port);
 });
+
+function scheduleImageHostRegistry() {
+  async function refresh() {
+    try {
+      const rows = await loadImageHostHealth();
+      setLearnedDeadHosts(rows.filter((row) => row.status === 'dead').map((row) => row.host));
+    } catch (error) {
+      console.warn('[api] image host registry refresh failed', error.message);
+    }
+  }
+  refresh();
+  setInterval(refresh, 5 * 60 * 1000).unref();
+}
 
 /**
  * Keep the disposable image cache under its ceiling.
@@ -356,6 +393,7 @@ function scheduleImageCacheSweep() {
   setTimeout(run, config.imageCacheSweepStartDelayMs).unref();
 }
 
+scheduleImageHostRegistry();
 scheduleImageCacheSweep();
 
 async function shutdown(signal) {

@@ -58,7 +58,7 @@ function imageSource(path, size, imageBaseUrl) {
   return baseUrl + '/' + size + path;
 }
 
-async function fetchTmdb(path, options = {}) {
+export async function fetchTmdb(path, options = {}) {
   const apiKey = String(options.apiKey ?? config.tmdbApiKey).trim();
   const baseUrl = String(options.baseUrl ?? config.tmdbBaseUrl).replace(/\/$/, '');
   const language = String(options.language ?? config.tmdbTrendingLanguage).trim();
@@ -80,7 +80,7 @@ async function fetchTmdb(path, options = {}) {
 
 const MOVIE_MEDIA_TYPES = new Set(['single', 'movie', 'phim-le']);
 
-function comparableTitle(value) {
+export function comparableTitle(value) {
   return String(value || '')
     .normalize('NFD')
     .replace(/[̀-ͯ]/g, '')
@@ -89,7 +89,7 @@ function comparableTitle(value) {
     .trim();
 }
 
-function releaseYear(result) {
+export function releaseYear(result) {
   const year = Number(String(result?.release_date || result?.first_air_date || '').slice(0, 4));
   return Number.isInteger(year) && year > 1800 ? year : null;
 }
@@ -262,4 +262,96 @@ export async function fetchVerifiedTmdbImages(identity, options = {}) {
     thumbSourceUrl: imageSource(season.poster_path, 'w500', options.imageBaseUrl),
     posterSourceUrl: imageSource(series.backdrop_path, 'w1280', options.imageBaseUrl)
   };
+}
+
+function resultIds(body) {
+  const ids = [];
+  const seen = new Set();
+  for (const result of Array.isArray(body?.results) ? body.results : []) {
+    const id = validMovieId(result?.id);
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+/**
+ * First page of TMDB's recommendations and similar lists for one identity.
+ * A 404 propagates with `error.status === 404` so the caller can record the
+ * identity as not found instead of retrying it like a transient failure —
+ * a guessed lookup id that TMDB no longer knows is the usual cause.
+ */
+export async function fetchTmdbRecommendations(identity, options = {}) {
+  const tmdbId = validMovieId(identity?.tmdbId);
+  const mediaType = validMediaType(identity?.mediaType);
+  if (!tmdbId || !mediaType) throw new Error('TMDB identity is incomplete');
+  const base = '/' + mediaType + '/' + tmdbId;
+  const recommended = resultIds(await fetchTmdb(base + '/recommendations?page=1', options));
+  const similar = resultIds(await fetchTmdb(base + '/similar?page=1', options));
+  return { recommended, similar };
+}
+
+function creditPerson(entry, imageBaseUrl) {
+  const tmdbPersonId = validMovieId(entry?.id);
+  const name = String(entry?.name || '').trim();
+  if (!tmdbPersonId || !name) return null;
+  return {
+    tmdbPersonId,
+    name,
+    profileSourceUrl: imageSource(entry?.profile_path, 'w500', imageBaseUrl)
+  };
+}
+
+/**
+ * Billed cast and directors for one TMDB identity.
+ *
+ * Read at series level for tv, never per season: the credits table is keyed by
+ * the TMDB identity like tmdb_recommendations, so one fetch serves every season
+ * row sharing it. A 404 propagates with `error.status === 404` so the caller
+ * records the identity as not found instead of retrying it forever.
+ */
+export async function fetchTmdbCredits(identity, options = {}) {
+  const tmdbId = validMovieId(identity?.tmdbId);
+  const mediaType = validMediaType(identity?.mediaType);
+  if (!tmdbId || !mediaType) throw new Error('TMDB identity is incomplete');
+  const body = await fetchTmdb('/' + mediaType + '/' + tmdbId + '/credits', options);
+  return parseTmdbCredits(body, options);
+}
+
+/**
+ * Reduce a raw /credits body to the billed cast and directors we store. Split
+ * from the fetch so a caller that already holds the body — the cast-evidence
+ * matcher reads it to verify an identity — does not pay for a second request.
+ */
+export function parseTmdbCredits(body, options = {}) {
+  const castLimit = Math.max(1, Math.floor(options.castLimit ?? config.tmdbCreditsCastLimit));
+
+  const cast = [];
+  const seenCast = new Set();
+  for (const entry of Array.isArray(body?.cast) ? body.cast : []) {
+    const person = creditPerson(entry, options.imageBaseUrl);
+    // One actor can be billed twice for two characters; the first billing wins.
+    if (!person || seenCast.has(person.tmdbPersonId)) continue;
+    seenCast.add(person.tmdbPersonId);
+    cast.push({
+      ...person,
+      characterName: String(entry?.character || '').trim() || null,
+      order: Number.isInteger(entry?.order) ? entry.order : cast.length
+    });
+    if (cast.length >= castLimit) break;
+  }
+
+  const directors = [];
+  const seenDirector = new Set();
+  for (const entry of Array.isArray(body?.crew) ? body.crew : []) {
+    if (entry?.job !== 'Director') continue;
+    const person = creditPerson(entry, options.imageBaseUrl);
+    if (!person || seenDirector.has(person.tmdbPersonId)) continue;
+    seenDirector.add(person.tmdbPersonId);
+    directors.push({ ...person, order: directors.length });
+  }
+
+  return { cast, directors };
 }

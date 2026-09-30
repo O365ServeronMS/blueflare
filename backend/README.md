@@ -65,6 +65,34 @@ advances one or more low-priority backfill pages per provider. Backfill starts
 after the head pages, persists its position in `crawl_checkpoints`, and resumes
 after a restart. Browser requests never wait for a provider crawl.
 
+A list item whose `modified` time equals the stored `provider_updated_at` (and
+whose stored source already has streams) is skipped without a detail fetch; the
+head log reports it as `skippedUnchanged`. When a detail fetch fails, an existing
+source with streams is left untouched instead of being overwritten by the
+list-item summary. A stored source whose movie has no usable thumb (empty, or on a
+host in `IMAGE_DEAD_HOSTS`) is never skipped.
+
+Image heal: NguonC moved its CDN from `phim.nguonc.com` (now 404) to
+`img.nguonc.com`, and providers keep retaining the old URL when a fresh one is
+empty. Each cycle, `healImageSources` walks NguonC list pages (checkpoint lane
+`image-heal`, `IMAGE_HEAL_PAGES_PER_RUN` pages per cycle) and replaces thumb/poster
+source URLs that are empty or on a dead host with the list item's current ones.
+Once that walk completes it runs one pass copying another provider's stored image
+(e.g. KKPhim) into movies that still have none. Set `IMAGE_HEAL_ENABLED=false` to
+turn it off; delete the `crawl_checkpoints` row (nguonc / `image-heal`) to re-run.
+
+Image host check: once a day (`IMAGE_HOST_CHECK_INTERVAL_MS`) the worker probes
+`IMAGE_HOST_CHECK_SAMPLES` random stored image URLs of every `IMAGE_ALLOWED_HOSTS`
+host (ranged GET, body discarded) and records a verdict in `image_host_health`. A
+host counts as dead only when every sample is 404/410/DNS-gone; 429/5xx/timeouts are
+inconclusive, one live sample clears it, and a simultaneous failure of all hosts is
+treated as our own network problem. After `IMAGE_HOST_DEAD_AFTER_CHECKS` consecutive
+dead checks the host leaves the effective allowlist (api and worker reload it every
+few minutes), and, once image-heal has finished, the worker clears its links from
+`movies` (up to `IMAGE_HOST_PURGE_LIMIT` per run, skipping images still in the disk
+cache) and deletes its unreferenced `image_assets`. `IMAGE_DEAD_HOSTS` is the static
+override. To reset a host, delete its `image_host_health` row.
+
 Catalog lists only expose `catalog_state=ready` rows. Their order is
 `catalog_sort_at` (the provider's update timestamp), then year and slug; an old
 record discovered during backfill cannot appear as a newly updated movie merely
@@ -242,7 +270,7 @@ means the Cache Rule is not active or the token used to create it lacks
 - GET /api/country?slug=trung-quoc&page=1
 - GET /api/search?keyword=ren%20yu&page=1
 - GET /api/movie/:canonicalSlug
-- GET /api/recommendation/:movieOrTv/:tmdbId
+- GET /api/recommendations/:canonicalSlug
 - GET /api/categories
 - GET /api/countries
 - GET /i/:variant/:sha256.webp?url=...&sig=...

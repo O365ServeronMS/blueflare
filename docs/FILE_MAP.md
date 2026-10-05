@@ -1,14 +1,15 @@
 # Blueflare File Map
 
 This map describes the current Next.js frontend and repository-owned Docker
-origin. Historical static/Worker notes are retained only in explicitly marked
-archive documents.
+origin. Historical static/Worker notes live only in git history.
 
 ## Root and configuration
 
+The Next.js app lives in `frontend/`; frontend paths below are relative to it.
+
 - `package.json`: Next.js/React commands and runtime dependencies.
 - `next.config.ts`: standalone output, render-cache mode, and response headers.
-- `Dockerfile.frontend`: Node 24 production image for the standalone server.
+- `frontend/Dockerfile`: Node 26 production image: `src/server/cluster.mjs` balancer plus the Next standalone workers.
 - `tsconfig.json`, `postcss.config.mjs`: TypeScript and Tailwind/PostCSS setup.
 - `CLAUDE.md`: authoritative architecture and implementation guide.
 
@@ -20,9 +21,11 @@ archive documents.
 - `src/app/movie/[slug]/page.tsx`: server-rendered detail/player shell and episode state.
 - `src/app/person/[slug]/page.tsx`: paginated filmography for a verified TMDB cast/director identity.
 - `src/app/favorites/page.tsx`, `history/page.tsx`: browser-local libraries.
-- `src/app/settings/page.tsx`, `not-found.tsx`, `error.tsx`: information/recovery screens.
+- `src/app/login/`, `signup/`: account forms (`AuthForm`).
+- `src/app/not-found.tsx`, `error.tsx`: information/recovery screens.
 - `src/app/healthz/route.ts`: container health probe.
 - `src/app/api/internal/revalidate/route.ts`: secret-protected targeted render-cache invalidation.
+- `src/app/api/auth/*`, `api/me/*`: same-origin account proxy routes (uncached) via `lib/account-proxy.ts`.
 
 ## Frontend components and libraries
 
@@ -32,26 +35,31 @@ archive documents.
 - `lib/catalog-server.ts`: cached server API helpers and cache tags.
 - `lib/navigation.ts`: `returnTo` and category-context policy.
 - `lib/playback.ts`: centralized device/source priority and URL validation.
+- `lib/account-proxy.ts`: proxy to the API (`bf_session` cookie, Origin check, real client IP, hardcoded Cloudflare IP ranges).
+- `lib/movie-sync.ts`, `movie-store.ts`: favorites/history sync, including the last watched episode per movie (PLAN-007).
+- `components/` account pieces: AuthForm, LastWatchedBadge, useAccount.
 - `lib/episodes.ts`, `lib/types.ts`, `lib/utils.ts`: shared helpers and models.
 
 ## Docker backend and deployment
 
 Runtime sống ở `/opt/stacks/blueflare`, không nằm trong repo — xem
 `docs/adr/ADR-001-tach-stack-runtime-khoi-codebase.md`. Các file dưới đây là **bản chuẩn**
-trong git; thư mục stack giữ bản copy, đồng bộ bằng `deploy/sync-stack.sh`.
+trong git; thư mục stack giữ bản copy, đồng bộ bằng `infra/scripts/sync-stack.sh`.
 
-- `deploy/compose.yml`: frontend, API, worker, PostgreSQL, Valkey, one-shot `image-cache-init`, và service `backup`. Build context
+- `infra/compose.yml`: frontend, API, worker, PostgreSQL, Valkey, one-shot `image-cache-init`, và service `backup`. Build context
   trỏ về codebase qua `${BLUEFLARE_SRC:-/home/ubuntu/blueflare}`.
-- `deploy/sync-stack.sh`: copy compose + script vận hành từ repo sang thư mục stack.
-- `deploy/apply-env.sh`: validate `.env` rồi tạo lại container, không rebuild.
-- `deploy/backup-postgres.sh`: wrapper mỏng chạy một lần service `backup` (`compose run --rm backup --once`).
-- `deploy/backup/`: image + script của service backup (dump, verify, upload S3-compatible, prune).
+- `infra/scripts/sync-stack.sh`: copy compose + script vận hành từ repo sang thư mục stack.
+- `infra/scripts/apply-env.sh`: validate `.env` rồi tạo lại container, không rebuild.
+- `infra/scripts/backup-postgres.sh`: wrapper mỏng chạy một lần service `backup` (`compose run --rm backup --once`).
+- `infra/backup/`: image + script của service backup (dump, verify, upload S3-compatible, prune).
 - `backend/src/`: provider sync, canonical merge, ViewModels, cache, image cache origin.
   Job nền: `prewarm.js` (worker làm ấm cache ảnh), `imageCacheSweep.js` (API dọn/evict cache).
   `people.js`: slug/identity thuần cho metadata cast/director lấy từ TMDB.
-- `deploy/bootstrap-vps.sh`: dựng VPS trắng; hai site block Caddy (`phim` → 3100,
-  `img` → 3200) nằm inline trong script, không còn file `.caddy` riêng.
-- `deploy/cloudflare-frontend-static-rule.json`: optional normal Cloudflare cache rule for immutable `/_next/static/` assets.
+  Tài khoản: `auth.js` (hash mật khẩu + session + `HashGate` giới hạn scrypt đồng thời), `authLimits.js` (bộ đếm rate limit auth: Valkey, rơi về bộ nhớ), `meApi.js` (`/api/auth/*`, `/api/me/*`, không cache), `meRepository.js`; migration `020_users_sessions.sql`, `021_history_episode.sql` (thêm cột tập vào `user_history`, bỏ `user_watch_progress`).
+- `infra/scripts/bootstrap-vps.sh`: dựng VPS trắng; hai site block Caddy (`phim` → 3100,
+  `img` → 3200, kèm rule `@account` trả 404 cho `/api/auth/*` và `/api/me*`; phía `phim` có `@authdirect` trả 403 cho `/api/auth/*` nếu không đến từ dải Cloudflare) nằm inline trong script, không còn file `.caddy` riêng.
+- `infra/cloudflare/cloudflare-auth-ratelimit-rule.json`: Cloudflare rate-limit rule cho `/api/auth/*` (Steve áp tay, xem `docs/CLOUDFLARE_CACHE.md`).
+- `infra/cloudflare/cloudflare-frontend-static-rule.json`: optional normal Cloudflare cache rule for immutable `/_next/static/` assets.
 - `scripts/deploy.sh`: deploy `main` đã push — chỉ build service mà diff chạm tới, tag
   image cũ thành `:prev`, tạo lại container, chờ healthy + smoke, tự rollback nếu hỏng.
 - `scripts/rollback.sh`: đổi `:latest` ↔ `:prev` cho service rồi chạy cùng health gate;

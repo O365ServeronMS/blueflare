@@ -41,7 +41,7 @@ BaseLayout
 │   │   ├── EpisodeSelector
 │   │   ├── EditorialMetadata
 │   │   └── RelatedRail
-│   └── Search / LocalLibrary / Settings / Error
+│   └── Search / LocalLibrary / Login / Signup / Error
 └── GlobalFooter
 ```
 
@@ -120,6 +120,6 @@ Horizontal page gutters are fluid from 16px mobile to 4vw desktop. The content c
 2. Remove the 720px shell and bottom navigation; introduce global responsive navigation and footer.
 3. Rebuild media cards and rails, then make the homepage the reference implementation.
 4. Recompose detail/player/episodes without touching playback source selection.
-5. Rebuild list, search, local library, settings, and 404 with the same primitives.
+5. Rebuild list, search, local library, login/signup, and 404 with the same primitives.
 6. Remove old blue-token usage and legacy visual components after route migration.
 7. Build and run visual/interaction QA at the required responsive widths.

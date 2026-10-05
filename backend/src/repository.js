@@ -14,6 +14,7 @@ import {
 } from './identity.js';
 import { mergeRecommendationIds, recommendationSource, combineRecommendationRows, RECOMMENDATION_LIMIT } from './recommendations.js';
 import { personSlug } from './people.js';
+import { episodeTotalsCompatible, nguoncSeason, slugsAgree } from './duplicateMerge.js';
 
 async function ensureImageAsset(client, sourceUrl) {
   const normalized = normalizeAllowedImageSourceUrl(sourceUrl);
@@ -184,6 +185,18 @@ async function findIdentity(client, incoming) {
     if (result.rowCount) return result.rows[0];
   }
 
+  if (incoming.provider === 'nguonc' && incoming.year && incoming.normalizedOriginalTitle) {
+    const season = nguoncSeason({ title: incoming.title, canonical_slug: incoming.providerSlug }) ?? 1;
+    const result = await client.query(
+      'SELECT * FROM movies WHERE normalized_original_title = $1 AND year = $2 AND media_type = $3 ' +
+      "AND tmdb_season_number = $4 AND catalog_state = 'ready' LIMIT 2",
+      [incoming.normalizedOriginalTitle, incoming.year, incoming.mediaType, season]
+    );
+    const candidate = result.rowCount === 1 ? result.rows[0] : null;
+    if (candidate && slugsAgree(candidate, { canonical_slug: incoming.providerSlug }) &&
+      episodeTotalsCompatible(candidate, { episode_total: incoming.episodeTotal })) return candidate;
+  }
+
   if (incoming.year && incoming.normalizedOriginalTitle) {
     const result = await client.query(
       'SELECT * FROM movies WHERE normalized_original_title = $1 ' +
@@ -273,6 +286,17 @@ async function insertMovie(client, incoming) {
     ]
   );
   return result.rows[0];
+}
+
+// movies_imdb_identity_idx allows one row per imdb id. When another row already owns it, the
+// new row is created without the imdb id instead of failing the whole upsert every cycle.
+async function withoutTakenImdb(client, incoming) {
+  if (!incoming.imdbId) return incoming;
+  const owner = await client.query(
+    'SELECT 1 FROM movies WHERE imdb_id = $1 AND media_type = $2 LIMIT 1',
+    [incoming.imdbId, incoming.mediaType]
+  );
+  return owner.rowCount ? { ...incoming, imdbId: null } : incoming;
 }
 
 async function updateMovie(client, current, incoming) {
@@ -390,19 +414,19 @@ export async function upsertCanonical(incoming) {
     const previousSource = previousSourceResult.rows[0] || null;
     movie = movie
       ? await updateMovie(client, movie, incoming)
-      : await insertMovie(client, incoming);
+      : await insertMovie(client, await withoutTakenImdb(client, incoming));
     movie = (await persistTmdbIdentity(client, movie.id, incoming)) || movie;
 
     await client.query(
       'INSERT INTO movie_provider_sources (' +
       'movie_id, provider, provider_movie_id, provider_slug, priority, ' +
-      'availability, metadata, streams, provider_updated_at, last_success_at' +
-      ') VALUES ($1,$2,$3,$4,$5,true,$6,$7,$8,now()) ' +
+      'availability, metadata, streams, provider_updated_at, last_success_at, last_seen_at' +
+      ') VALUES ($1,$2,$3,$4,$5,true,$6,$7,$8,now(),now()) ' +
       'ON CONFLICT (provider, provider_movie_id) DO UPDATE SET ' +
       'movie_id=EXCLUDED.movie_id, provider_slug=EXCLUDED.provider_slug, ' +
       'priority=EXCLUDED.priority, availability=true, metadata=EXCLUDED.metadata, ' +
       'streams=EXCLUDED.streams, provider_updated_at=EXCLUDED.provider_updated_at, ' +
-      'last_success_at=now(), updated_at=now()',
+      'last_success_at=now(), last_seen_at=now(), not_found_count=0, first_not_found_at=NULL, updated_at=now()',
       [
         movie.id,
         incoming.provider,
@@ -979,6 +1003,46 @@ function utcDay() {
   return "(now() AT TIME ZONE 'utc')::date";
 }
 
+/**
+ * "Due for an MDBList re-check" predicate shared by both candidate queries.
+ * Params: $2 refresh-new, $3 miss retry, $4 error retry, $6 refresh-mid, $7 refresh-old
+ * ($1 and $5 are each query's own cursor/slugs and limit).
+ * Matched rows refresh faster while the title is new: age counts from
+ * catalog_sort_at, falling back to a January 1 of `year`, then to 'old'.
+ */
+const MDBLIST_AGE_SQL = 'COALESCE(catalog_sort_at, CASE WHEN year BETWEEN 1800 AND 2200 ' +
+  "THEN make_timestamptz(year, 1, 1, 0, 0, 0, 'UTC') END)";
+export const MDBLIST_DUE_SQL =
+  '(mdblist_checked_at IS NULL ' +
+  "  OR (mdblist_status = 'matched' AND mdblist_checked_at < now() - (" +
+  '    CASE WHEN ' + MDBLIST_AGE_SQL + " >= now() - interval '90 days' THEN $2::bigint " +
+  '         WHEN ' + MDBLIST_AGE_SQL + " >= now() - interval '2 years' THEN $6::bigint " +
+  "         ELSE $7::bigint END) * interval '1 millisecond') " +
+  "  OR (mdblist_status IN ('unmatched', 'no-id') AND mdblist_checked_at < now() - ($3::bigint * interval '1 millisecond')) " +
+  "  OR (mdblist_status IN ('partial', 'error') AND mdblist_checked_at < now() - ($4::bigint * interval '1 millisecond')))";
+
+function mdblistDueParams(limit) {
+  return [
+    config.mdblistRefreshNewMs,
+    config.mdblistMissRetryMs,
+    config.mdblistErrorRetryMs,
+    Math.max(1, Math.floor(limit)),
+    config.mdblistRefreshMs,
+    config.mdblistRefreshOldMs
+  ];
+}
+
+/** Walkable rows (new or past their retry/refresh time) the backfill has not reached yet. */
+export async function countMdblistOverdue() {
+  const result = await pool.query(
+    "SELECT count(*)::int AS n FROM movies WHERE catalog_state = 'ready' " +
+    'AND (tmdb_id IS NOT NULL OR imdb_id IS NOT NULL OR tmdb_lookup_id IS NOT NULL) ' +
+    'AND $1::text IS NOT NULL AND $5::int > 0 AND ' + MDBLIST_DUE_SQL,
+    ['', ...mdblistDueParams(1)]
+  );
+  return result.rows[0].n;
+}
+
 /** Visible catalog rows that are new or due for an MDBList re-check. */
 export async function listMdblistRatingCandidates(slugs = [], limit = config.mdblistBatchLimit) {
   const ordered = [...new Set(slugs.filter(Boolean).map(String))];
@@ -987,18 +1051,9 @@ export async function listMdblistRatingCandidates(slugs = [], limit = config.mdb
     'SELECT id, canonical_slug, media_type, tmdb_id, tmdb_media_type, imdb_id, ' +
     'tmdb_lookup_id, mdblist_status, mdblist_tomatoes, mdblist_audience FROM movies ' +
     "WHERE canonical_slug = ANY($1::text[]) AND catalog_state = 'ready' " +
-    'AND (mdblist_checked_at IS NULL ' +
-    "  OR (mdblist_status = 'matched' AND mdblist_checked_at < now() - ($2::bigint * interval '1 millisecond')) " +
-    "  OR (mdblist_status IN ('unmatched', 'no-id') AND mdblist_checked_at < now() - ($3::bigint * interval '1 millisecond')) " +
-    "  OR (mdblist_status IN ('partial', 'error') AND mdblist_checked_at < now() - ($4::bigint * interval '1 millisecond'))) " +
+    'AND ' + MDBLIST_DUE_SQL + ' ' +
     'ORDER BY array_position($1::text[], canonical_slug) LIMIT $5',
-    [
-      ordered,
-      config.mdblistRefreshMs,
-      config.mdblistMissRetryMs,
-      config.mdblistErrorRetryMs,
-      Math.max(1, Math.floor(limit))
-    ]
+    [ordered, ...mdblistDueParams(limit)]
   );
   return result.rows;
 }
@@ -1016,18 +1071,9 @@ export async function listMdblistBackfillCandidates(cursor = '', limit = config.
     "WHERE catalog_state = 'ready' " +
     'AND (tmdb_id IS NOT NULL OR imdb_id IS NOT NULL OR tmdb_lookup_id IS NOT NULL) ' +
     'AND ($1 = \'\' OR id > $1::uuid) ' +
-    'AND (mdblist_checked_at IS NULL ' +
-    "  OR (mdblist_status = 'matched' AND mdblist_checked_at < now() - ($2::bigint * interval '1 millisecond')) " +
-    "  OR (mdblist_status IN ('unmatched', 'no-id') AND mdblist_checked_at < now() - ($3::bigint * interval '1 millisecond')) " +
-    "  OR (mdblist_status IN ('partial', 'error') AND mdblist_checked_at < now() - ($4::bigint * interval '1 millisecond'))) " +
+    'AND ' + MDBLIST_DUE_SQL + ' ' +
     'ORDER BY id LIMIT $5',
-    [
-      after,
-      config.mdblistRefreshMs,
-      config.mdblistMissRetryMs,
-      config.mdblistErrorRetryMs,
-      Math.max(1, Math.floor(limit))
-    ]
+    [after, ...mdblistDueParams(limit)]
   );
   return result.rows;
 }
@@ -1190,6 +1236,89 @@ export async function getCrawlCheckpoint(provider, lane, startPage) {
   return result.rows[0];
 }
 
+/** Mark list-page sources as seen now, including ones whose detail fetch was skipped. */
+export async function touchSourcesSeen(provider, slugs) {
+  const list = [...new Set(slugs.filter(Boolean))];
+  if (!list.length) return 0;
+  const result = await pool.query(
+    'UPDATE movie_provider_sources SET last_seen_at=now() WHERE provider=$1 AND provider_slug = ANY($2::text[])',
+    [provider, list]
+  );
+  return result.rowCount;
+}
+
+/** Restart a completed backfill walk when it is older than `olderThanMs`. Returns true if reset. */
+export async function resetCompletedCheckpoint(provider, lane, startPage, olderThanMs) {
+  const result = await pool.query(
+    'UPDATE crawl_checkpoints SET next_page=$3, completed_at=NULL, last_page_hash=NULL, updated_at=now() ' +
+    "WHERE provider=$1 AND lane=$2 AND completed_at IS NOT NULL " +
+    "AND completed_at < now() - ($4::bigint * interval '1 millisecond')",
+    [provider, lane, startPage, olderThanMs]
+  );
+  return result.rowCount > 0;
+}
+
+/** Oldest-first available sources whose last successful detail upsert is past the cutoff. */
+export async function listStaleSources(providers, olderThanMs, limit) {
+  if (!providers.length) return [];
+  const result = await pool.query(
+    'SELECT id, movie_id, provider, provider_slug, not_found_count, first_not_found_at FROM movie_provider_sources ' +
+    'WHERE availability AND provider = ANY($1::text[]) ' +
+    "AND last_success_at < now() - ($2::bigint * interval '1 millisecond') " +
+    'ORDER BY last_success_at ASC LIMIT $3',
+    [providers, olderThanMs, Math.max(1, Math.floor(limit))]
+  );
+  return result.rows;
+}
+
+/**
+ * Record a 404 for a stale source. Returns the new state; `confirmed` is true when
+ * two 404s are at least `minGapMs` apart. Does not touch availability.
+ */
+export async function recordSourceNotFound(id, minGapMs) {
+  const result = await pool.query(
+    'UPDATE movie_provider_sources SET last_failure_at=now(), ' +
+    'not_found_count = LEAST(not_found_count + 1, 32000), ' +
+    'first_not_found_at = COALESCE(first_not_found_at, now()) ' +
+    'WHERE id=$1 RETURNING not_found_count, first_not_found_at, ' +
+    "(not_found_count >= 2 AND first_not_found_at <= now() - ($2::bigint * interval '1 millisecond')) AS confirmed",
+    [id, minGapMs]
+  );
+  return result.rows[0] || null;
+}
+
+export async function markSourceUnavailable(id) {
+  const result = await pool.query(
+    'UPDATE movie_provider_sources SET availability=false, updated_at=now() WHERE id=$1 AND availability ' +
+    'RETURNING (SELECT canonical_slug FROM movies WHERE id=movie_id) AS canonical_slug',
+    [id]
+  );
+  return result.rows[0]?.canonical_slug || null;
+}
+
+/** Count of `movieIds` that would have no available source once `excludeSourceIds` are gone (log-only). */
+export async function countMoviesWithoutAvailableSource(movieIds, excludeSourceIds = []) {
+  if (!movieIds.length) return 0;
+  const result = await pool.query(
+    'SELECT count(*)::int AS n FROM movies m WHERE m.id = ANY($1::uuid[]) ' +
+    'AND NOT EXISTS (SELECT 1 FROM movie_provider_sources s WHERE s.movie_id=m.id AND s.availability ' +
+    'AND s.id <> ALL($2::bigint[]))',
+    [movieIds, excludeSourceIds]
+  );
+  return result.rows[0].n;
+}
+
+/** Stale sources not listed by any provider page since `since` (sweep coverage), log-only. */
+export async function countUnseenSince(providers, olderThanMs) {
+  const result = await pool.query(
+    'SELECT count(*)::int AS n FROM movie_provider_sources WHERE availability AND provider = ANY($1::text[]) ' +
+    "AND last_success_at < now() - ($2::bigint * interval '1 millisecond') " +
+    "AND (last_seen_at IS NULL OR last_seen_at < now() - ($2::bigint * interval '1 millisecond'))",
+    [providers, olderThanMs]
+  );
+  return result.rows[0].n;
+}
+
 export async function saveCrawlCheckpoint(provider, lane, checkpoint) {
   await pool.query(
     'UPDATE crawl_checkpoints SET next_page=$3, last_page_hash=$4, total_pages=$5, ' +
@@ -1296,6 +1425,30 @@ export async function listCanonical(options = {}) {
   };
 }
 
+
+export async function listReadyBySlugs(slugs) {
+  if (!slugs.length) return [];
+  const result = await pool.query(
+    "SELECT * FROM movies WHERE catalog_state = 'ready' AND canonical_slug = ANY($1::text[])",
+    [slugs]
+  );
+  const found = new Set(result.rows.map((row) => row.canonical_slug));
+  const missing = slugs.filter((slug) => !found.has(slug));
+  if (!missing.length) return result.rows;
+  const aliased = await pool.query(
+    'SELECT a.slug AS alias_slug, m.* FROM movie_slug_aliases a JOIN movies m ON m.id=a.movie_id ' +
+    "WHERE m.catalog_state='ready' AND a.slug = ANY($1::text[])",
+    [missing]
+  );
+  const taken = new Set(found);
+  const extra = [];
+  for (const { alias_slug: aliasSlug, ...row } of aliased.rows) {
+    if (taken.has(aliasSlug)) continue;
+    taken.add(aliasSlug);
+    extra.push({ ...row, canonical_slug: aliasSlug });
+  }
+  return [...result.rows, ...extra];
+}
 
 function validTrendingIds(tmdbIds) {
   const seen = new Set();
@@ -1408,13 +1561,22 @@ export async function withHeroTrendingRefreshLock(callback) {
 
 export async function findMovie(slug) {
   const movieResult = await pool.query(
-    'SELECT DISTINCT m.*, (m.canonical_slug=$1) AS canonical_slug_match FROM movies m ' +
-    'LEFT JOIN movie_provider_sources s ON s.movie_id=m.id ' +
-    "WHERE m.catalog_state='ready' AND (m.canonical_slug=$1 OR s.provider_slug=$1) " +
-    'ORDER BY canonical_slug_match DESC, m.catalog_sort_at DESC NULLS LAST, m.canonical_slug ASC LIMIT 1',
+    'SELECT m.*, (m.canonical_slug=$1) AS canonical_slug_match, ' +
+    'EXISTS (SELECT 1 FROM movie_provider_sources t WHERE t.movie_id=m.id AND t.provider_slug=$1 ' +
+    "AND t.metadata->>'tmdb_season' = m.tmdb_season_number::text) AS season_match FROM movies m " +
+    "WHERE m.catalog_state='ready' AND (m.canonical_slug=$1 OR EXISTS " +
+    '(SELECT 1 FROM movie_provider_sources s WHERE s.movie_id=m.id AND s.provider_slug=$1)) ' +
+    'ORDER BY season_match DESC, canonical_slug_match DESC, m.catalog_sort_at DESC NULLS LAST, m.canonical_slug ASC LIMIT 1',
     [slug]
   );
-  const movie = movieResult.rows[0];
+  let movie = movieResult.rows[0];
+  if (!movie) {
+    const aliased = await pool.query(
+      "SELECT m.* FROM movie_slug_aliases a JOIN movies m ON m.id=a.movie_id WHERE a.slug=$1 AND m.catalog_state='ready'",
+      [slug]
+    );
+    movie = aliased.rows[0];
+  }
   if (!movie) return null;
   const sources = await pool.query(
     'SELECT * FROM movie_provider_sources WHERE movie_id=$1 AND availability=true ' +
@@ -1570,6 +1732,9 @@ export async function sampleImageSourceUrls(host, count) {
   return result.rows.map((row) => row.source_url);
 }
 
+const ORPHAN_ASSET_BATCH = 1000;
+const ORPHAN_ASSET_MAX_BATCHES = 500;
+
 /**
  * Gỡ link ảnh trỏ vào host đã chết khỏi movies. Ảnh nào còn file trong cache
  * (isCached) thì giữ lại cho tới khi cache đào thải, vì nó vẫn đang hiển thị được.
@@ -1605,12 +1770,24 @@ export async function purgeDeadHostImages(deadHosts, isCached, limit) {
       slugs.add(row.canonical_slug);
     }
   }
-  const deleted = await pool.query(
-    "DELETE FROM image_assets a WHERE split_part(split_part(a.source_url,'//',2),'/',1) = ANY($1::text[]) " +
-    'AND NOT EXISTS (SELECT 1 FROM movies m WHERE m.thumb_asset_id=a.id OR m.poster_asset_id=a.id ' +
-    'OR m.tmdb_thumb_asset_id=a.id OR m.tmdb_poster_asset_id=a.id) ' +
-    'AND NOT EXISTS (SELECT 1 FROM people p WHERE p.profile_asset_id=a.id)',
-    [deadHosts]
-  );
-  return { slugs: [...slugs], assetsDeleted: deleted.rowCount };
+  let assetsDeleted = 0;
+  for (let batch = 0; batch < ORPHAN_ASSET_MAX_BATCHES; batch += 1) {
+    // One NOT EXISTS per referencing column so each probe uses its own index; an
+    // OR across columns forces a nested loop over movies for every candidate.
+    const deleted = await pool.query(
+      'DELETE FROM image_assets WHERE id IN (' +
+      'SELECT a.id FROM image_assets a ' +
+      "WHERE split_part(split_part(a.source_url,'//',2),'/',1) = ANY($1::text[]) " +
+      'AND NOT EXISTS (SELECT 1 FROM movies m WHERE m.thumb_asset_id=a.id) ' +
+      'AND NOT EXISTS (SELECT 1 FROM movies m WHERE m.poster_asset_id=a.id) ' +
+      'AND NOT EXISTS (SELECT 1 FROM movies m WHERE m.tmdb_thumb_asset_id=a.id) ' +
+      'AND NOT EXISTS (SELECT 1 FROM movies m WHERE m.tmdb_poster_asset_id=a.id) ' +
+      'AND NOT EXISTS (SELECT 1 FROM people p WHERE p.profile_asset_id=a.id) ' +
+      'LIMIT $2)',
+      [deadHosts, ORPHAN_ASSET_BATCH]
+    );
+    assetsDeleted += deleted.rowCount;
+    if (deleted.rowCount < ORPHAN_ASSET_BATCH) break;
+  }
+  return { slugs: [...slugs], assetsDeleted };
 }

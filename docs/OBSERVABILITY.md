@@ -18,6 +18,7 @@ alert directly on the Valkey key.
 The remaining signals are log lines. All three are one line per run, so `docker
 logs` is the whole interface.
 
+- `[worker] duplicate merge ok <drop> => <keep> evidence=… [rename=…]` per merge, then `[worker] duplicate merge merged=… skipped=… remaining=… ambiguous=… evidence=… durationMs=…` per cycle; `[worker] ALERT duplicate merge …` (warn) on failed/stale merges, ambiguous pairs, `remaining` above `MERGE_ALERT_PENDING` (200) or three cycles without progress.
 - `[worker] image prewarm selected=… cached=… warmed=… failed=… bytes=… durationMs=…`
   Steady state is `warmed=0` with everything `cached` in tens of milliseconds — that
   means the hot set is already on disk and no request was made. A persistently high
@@ -115,3 +116,7 @@ Do not restart `containerd` automatically: it disrupts every workload and would
 erase useful evidence. Move the workload to a different physical host only after
 the provider supplies a root-cause statement or the symptoms recur under normal
 load; validate restore and the public health endpoint after the move.
+
+## Auth rate limits
+
+If Valkey is unavailable, `[auth] rate-limit store unavailable, using memory counters` is logged (at most once per 5 s backoff) and login/signup limits fall back to per-process memory counters. A 503 `{error:"busy"}` from `/api/auth/*` means the scrypt `HashGate` is saturated.

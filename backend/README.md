@@ -58,6 +58,19 @@ Validate and start:
 The worker imports the configured number of newest pages immediately, starting
 with NguonC and then filling gaps from KKPhim.
 
+## Account hardening
+
+Auth routes are rate limited (Valkey counters, in-memory fallback) and scrypt is
+capped so it cannot starve the libuv threadpool shared with image I/O and sharp.
+Limits are in `docs/backend-architecture.md`; all vars must also be in the stack `.env`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AUTH_HASH_CONCURRENCY` | 2 | concurrent scrypt hashes; keep well below `UV_THREADPOOL_SIZE` |
+| `AUTH_HASH_QUEUE` | 16 | waiting hashes before 503 `busy` |
+| `AUTH_REGISTER_GLOBAL_PER_HOUR` | 300 | global signups per hour, then 429 |
+| `UV_THREADPOOL_SIZE` | 8 | set on `api` in `infra/compose.yml` |
+
 ## Crawl, ordering, and storage
 
 Each worker cycle first refreshes the newest `SYNC_PAGES_PER_RUN` pages, then
@@ -90,7 +103,9 @@ treated as our own network problem. After `IMAGE_HOST_DEAD_AFTER_CHECKS` consecu
 dead checks the host leaves the effective allowlist (api and worker reload it every
 few minutes), and, once image-heal has finished, the worker clears its links from
 `movies` (up to `IMAGE_HOST_PURGE_LIMIT` per run, skipping images still in the disk
-cache) and deletes its unreferenced `image_assets`. `IMAGE_DEAD_HOSTS` is the static
+cache) and deletes its unreferenced `image_assets` in batches of 1000 (every column
+referencing `image_assets` needs an index, or each delete triggers sequential scans;
+see migration `022_asset_fk_indexes.sql`). `IMAGE_DEAD_HOSTS` is the static
 override. To reset a host, delete its `image_host_health` row.
 
 Catalog lists only expose `catalog_state=ready` rows. Their order is
@@ -121,6 +136,15 @@ one is added, keep its object keys aligned with the local cache identity,
 `images/v2/{variant}/{hash-prefix}/{sha256}.webp`, and do not change the public
 `img.bluesia.net/i/{m|d}/…` URL contract.
 
+## Duplicate merge (NguonC + KKPhim)
+
+`MERGE_DUPLICATES_MODE=dry-run` logs `pairs=`/`ambiguous=` each sync cycle; `apply` merges up to
+`MERGE_BATCH_LIMIT` pairs per cycle. A pair needs equal normalized original title, year and media
+type, a compatible season, episode totals within 1.5x, agreeing slug bases, and must be one-to-one.
+Undo one merge by hand from `movie_merges` (`dropped_row`, `moved_source_ids`, `favorites`, `history`);
+delete the matching `movie_slug_aliases` row. `tools/merge-backtest.mjs` is the read-only precision
+check, `tools/merge-duplicates.mjs --apply` runs the merge against a scratch `DATABASE_URL`.
+
 ## Backup and restore
 
 The `backup` service takes a scheduled offsite backup: `pg_dump -Fc`, verified
@@ -135,6 +159,9 @@ The target is any S3-compatible store, so changing provider is an env change
 rather than a code change — `BACKUP_S3_*` in `.env.example` lists the endpoint
 and region for R2, Backblaze B2, Wasabi, AWS S3 and MinIO.
 
+The dump also carries user accounts, sessions and per-title watch history (tables from
+migrations `020_users_sessions.sql` and `021_history_episode.sql`); a restore brings them back with the catalog.
+
 For a backup outside the schedule:
 
     /opt/stacks/blueflare/deploy/backup-postgres.sh
@@ -143,7 +170,7 @@ For a backup outside the schedule:
 
 The repository carries everything except secrets and data:
 
-1. Clone the repository and run `deploy/bootstrap-vps.sh`. It regenerates
+1. Clone the repository and run `infra/scripts/bootstrap-vps.sh`. It regenerates
    `POSTGRES_PASSWORD`, `IMAGE_SIGNING_SECRET`, `FRONTEND_REVALIDATE_SECRET`
    and `METRICS_TOKEN`. `TMDB_API_KEY` is the one value it cannot regenerate,
    so that key has to be kept somewhere off the machine.
@@ -163,7 +190,7 @@ every title the providers have dropped in the meantime.
 ## Caddy
 
 The host `/etc/caddy/Caddyfile` is the only place these two site blocks live;
-the repository does not carry `.caddy` files. `deploy/bootstrap-vps.sh` appends
+the repository does not carry `.caddy` files. `infra/scripts/bootstrap-vps.sh` appends
 both blocks once (marker-guarded, then `caddy fmt`/`validate`/`reload`), so on a
 fresh VPS there is nothing to do by hand. To edit or re-add one later, edit the
 Caddyfile directly, then format, validate, and reload:
@@ -177,13 +204,24 @@ writable `/var/log/caddy` owned by the `caddy` user, which turns reload into a
 two-step sudo dance and once caused a silent reload failure. `journalctl -u
 caddy` is enough for this single-VPS setup.
 
-The image site block is just a proxy to the API port:
+The image site block proxies to the API port and 404s the account routes
+(`bootstrap-vps.sh` skips an existing block, so add the `@account` rule to an
+already-deployed Caddyfile by hand):
 
     img.bluesia.net {
         encode zstd gzip
 
+        # Tài khoản chỉ đi qua proxy Next của phim.bluesia.net (cookie, Origin, IP thật).
+        @account path /api/auth/* /api/me /api/me/*
+        respond @account 404
+
         reverse_proxy 127.0.0.1:3200
     }
+
+The `phim.bluesia.net` block also carries an `@authdirect` rule that answers 403 for
+`/api/auth/*` unless the peer is in the Cloudflare ranges. `inject_caddy_block`
+skips an existing block, so add it to a deployed Caddyfile by hand; the snippet and
+ranges are in `docs/CLOUDFLARE_CACHE.md` ("Auth hardening").
 
 Caddy obtains and serves the origin certificate for img.bluesia.net. Once the
 route is active, Cloudflare Full (strict) can reach the origin without 525.
@@ -194,7 +232,7 @@ next Caddy restart.
 
 ### Next.js frontend at phim.bluesia.net
 
-The `frontend` Compose service builds `Dockerfile.frontend`, runs the Next.js
+The `frontend` Compose service builds `frontend/Dockerfile`, runs the Next.js
 standalone server on container port 3000, and binds it to
 `127.0.0.1:${FRONTEND_PORT:-3100}` on the VPS. Caddy proxies the public hostname
 to that port; no static directory or rewrite file is used.
@@ -247,7 +285,7 @@ site. Verify after reload:
 
 Signed `/i/` images are extension-based assets and use a one-year immutable
 origin header. For extensionless JSON endpoints, create one zone Cache Rule from
-`deploy/cloudflare-cache-rule.json`. It caches only `img.bluesia.net/api/*`,
+`infra/cloudflare/cloudflare-cache-rule.json`. It caches only `img.bluesia.net/api/*`,
 excludes `/api/health`, and respects each response's origin TTL. Do not apply the
 rule to video/embed URLs.
 
@@ -273,6 +311,8 @@ means the Cache Rule is not active or the token used to create it lacks
 - GET /api/recommendations/:canonicalSlug
 - GET /api/categories
 - GET /api/countries
+- GET /api/cards?slugs=a,b (public, cached 60s, key = sorted slug list)
+- /api/auth/* and /api/me/* (accounts, sessions, favorites, history with last episode; never cached; reachable only via the Next proxy, 404 on img.bluesia.net; 429 rate_limited / 503 busy with Retry-After)
 - GET /i/:variant/:sha256.webp?url=...&sig=...
 
 Only image variants m (480 x 720) and d (1280 x 720) exist. Their identity is
@@ -325,7 +365,7 @@ libc locale.
 1. Record `/api/health`, row counts, migration names, database size and Valkey
    health. Pull and rehearse the exact target images against a copy of a dump.
 2. Stop API and worker, create a final verified dump with
-   `deploy/backup-postgres.sh`, and record its checksum.
+   `infra/scripts/backup-postgres.sh`, and record its checksum.
 3. Set `POSTGRES_VOLUME` to a new physical name, start the target image, then
    restore the dump. Verify schema, row counts, indexes and API smoke tests.
 4. Start API and worker, run one sync cycle, then inspect migration,

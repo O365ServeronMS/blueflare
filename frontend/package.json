@@ -1,0 +1,41 @@
+{
+  "name": "film",
+  "version": "6.0.1",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "node .next/standalone/server.js",
+    "preview": "node .next/standalone/server.js",
+    "deploy": "docker build -f Dockerfile.frontend -t blueflare-frontend:latest .",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@tailwindcss/postcss": "4.3.3",
+    "@types/node": "^26.6.4",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.6.1",
+    "clsx": "^2.1.1",
+    "hls.js": "^1.7.3",
+    "lucide-react": "^1.52.0",
+    "next": "^16.3.8",
+    "postcss": "^8.5.15",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "tailwind-merge": "^3.7.0",
+    "tailwindcss": "4.3.3",
+    "typescript": "7.0.2"
+  },
+  "devDependencies": {
+    "sharp": "^0.35.5",
+    "vitest": "^5.0.3"
+  },
+  "browserslist": [
+    "Chrome >= 90",
+    "Firefox >= 90",
+    "Safari >= 14",
+    "Edge >= 90",
+    "not IE 11"
+  ]
+}

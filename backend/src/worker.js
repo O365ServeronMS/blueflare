@@ -42,6 +42,14 @@ import {
   resolveTrendingMovieCandidates,
   saveCrawlCheckpoint,
   upsertCanonical,
+  touchSourcesSeen,
+  resetCompletedCheckpoint,
+  listStaleSources,
+  recordSourceNotFound,
+  markSourceUnavailable,
+  countMoviesWithoutAvailableSource,
+  countUnseenSince,
+  countMdblistOverdue,
   withHeroTrendingRefreshLock,
   getMovieInvalidationDimensions,
   getMdblistBackfillCursor,
@@ -54,6 +62,9 @@ import {
   sampleImageSourceUrls,
   purgeDeadHostImages
 } from './repository.js';
+import { formatStaleStats, refreshStaleSources } from './staleSources.js';
+import { mergeAlerts } from './duplicateMerge.js';
+import { mergeDuplicate, planCatalogMerges } from './duplicateMergeRepository.js';
 import { formatPrewarmStats, prewarmImages } from './prewarm.js';
 import { createLocalImageStore } from './imageStore.js';
 import { deadImageHosts, setLearnedDeadHosts } from './imageHostRegistry.js';
@@ -113,6 +124,10 @@ async function syncPage(provider, page) {
   const stored = await listStoredSourceStates(provider.name, items.map((item) => item.slug));
   const unchanged = unchangedSlugs(items, stored);
   const hasGoodSource = new Set(stored.map((row) => row.provider_slug));
+  // Unchanged items are skipped below, so this is what keeps their last_seen_at fresh.
+  await touchSourcesSeen(provider.name, items.map((item) => item.slug)).catch((error) => {
+    console.warn('[worker] ' + provider.name + ' touch last_seen_at failed', error.message);
+  });
 
   await mapLimit(items, config.syncConcurrency, async (item) => {
     if (unchanged.has(item.slug)) {
@@ -182,7 +197,15 @@ async function syncBackfill(provider) {
 
   const startPage = config.backfillStartPage || (config.syncPagesPerRun + 1);
   const checkpoint = await getCrawlCheckpoint(provider.name, 'backfill', startPage);
-  if (checkpoint.completed_at) return { imported: 0, failed: 0, status: 200, completed: true, changedSlugs: [] };
+  if (checkpoint.completed_at) {
+    const cycleMs = config.sweepCycleDays * 24 * 60 * 60 * 1000;
+    const due = cycleMs > 0 && Date.now() - new Date(checkpoint.completed_at).getTime() >= cycleMs;
+    const reset = due && await resetCompletedCheckpoint(provider.name, 'backfill', startPage, cycleMs);
+    if (!reset) return { imported: 0, failed: 0, status: 200, completed: true, changedSlugs: [] };
+    console.log('[worker] ' + provider.name + ' backfill sweep restarted at page ' + startPage +
+      ' (completed_at older than ' + config.sweepCycleDays + 'd)');
+    checkpoint.next_page = startPage;
+  }
 
   let imported = 0;
   let failed = 0;
@@ -256,6 +279,33 @@ async function runBackfillPass() {
     }
   }
   return results;
+}
+
+async function refreshStaleSourcesPass() {
+  if (config.staleSourceMode === 'off' || stopping) return [];
+  const stats = await refreshStaleSources({
+    mode: config.staleSourceMode,
+    providers: providersFor(config.syncProviders),
+    deps: {
+      listStale: listStaleSources,
+      mapLimit,
+      upsert: upsertCanonical,
+      recordNotFound: recordSourceNotFound,
+      markUnavailable: markSourceUnavailable,
+      countNoSource: countMoviesWithoutAvailableSource,
+      countUnseen: countUnseenSince
+    },
+    settings: {
+      staleMs: config.staleSourceDays * 24 * 60 * 60 * 1000,
+      batch: config.staleSourceBatch,
+      concurrency: Math.min(2, config.syncConcurrency)
+    },
+    isStopping: () => stopping
+  });
+  const line = '[worker] stale source refresh ' + formatStaleStats(stats);
+  if (stats.transient || stats.marked) console.warn(line);
+  else console.log(line);
+  return stats.changedSlugs;
 }
 
 async function refreshHeroTrendingIfDue() {
@@ -633,6 +683,60 @@ async function prewarmHotImages() {
   else console.log(line);
 }
 
+/**
+ * Fold NguonC-only rows into the KKPhim row of the same work, at most
+ * `mergeBatchLimit` per cycle. Runs inside the sync cycle, before invalidation,
+ * so the returned slugs (survivor and dropped alias) are flushed with the rest.
+ */
+let mergeStalledCycles = 0;
+
+async function reconcileDuplicates() {
+  const mode = config.mergeDuplicatesMode;
+  if (mode === 'off' || stopping) return [];
+  const startedAt = Date.now();
+  const { pairs, ambiguous } = await planCatalogMerges();
+  const evidence = {};
+  for (const pair of pairs) evidence[pair.evidence] = (evidence[pair.evidence] || 0) + 1;
+  const evidenceText = Object.entries(evidence).map(([name, count]) => name + ':' + count).join(',') || 'none';
+  const planMs = Date.now() - startedAt;
+  if (mode === 'dry-run') {
+    const sample = pairs.slice(0, 5).map((pair) => pair.drop.canonical_slug + '->' + pair.keep.canonical_slug).join(' ');
+    console.log('[worker] duplicate merge dry-run pairs=' + pairs.length + ' ambiguous=' + ambiguous.length + ' evidence=' + evidenceText + ' planMs=' + planMs + ' sample=' + sample);
+    return [];
+  }
+  const slugs = [];
+  let merged = 0;
+  let skipped = 0;
+  for (const pair of pairs.slice(0, config.mergeBatchLimit)) {
+    if (stopping) break;
+    const label = pair.drop.canonical_slug + ' => ' + pair.keep.canonical_slug +
+      ' evidence=' + pair.evidence + (pair.renameTo ? ' rename=' + pair.renameTo : '');
+    try {
+      const result = await mergeDuplicate(pair.keep.id, pair.drop.id, pair.renameTo);
+      if (result.merged) {
+        merged += 1;
+        slugs.push(result.keptSlug, result.droppedSlug, result.previousSlug);
+        console.log('[worker] duplicate merge ok ' + label);
+      } else {
+        skipped += 1;
+        console.warn('[worker] duplicate merge skipped ' + label + ' reason=' + result.reason);
+      }
+    } catch (error) {
+      skipped += 1;
+      console.warn('[worker] duplicate merge failed ' + label + ': ' + error.message);
+    }
+  }
+  const remaining = Math.max(0, pairs.length - merged);
+  mergeStalledCycles = remaining > 0 && merged === 0 ? mergeStalledCycles + 1 : 0;
+  console.log('[worker] duplicate merge merged=' + merged + ' skipped=' + skipped + ' remaining=' + remaining +
+    ' ambiguous=' + ambiguous.length + ' evidence=' + evidenceText + ' durationMs=' + (Date.now() - startedAt));
+  const alerts = mergeAlerts({
+    remaining, skipped, ambiguous: ambiguous.length, stalledCycles: mergeStalledCycles, pendingThreshold: config.mergeAlertPending
+  });
+  for (const alert of alerts) console.warn('[worker] ALERT duplicate merge ' + alert);
+  return slugs;
+}
+
 async function syncCycle() {
   const headResults = [];
   if (config.syncEnabled) {
@@ -648,6 +752,11 @@ async function syncCycle() {
     backfillResults = await runBackfillPass();
   }
 
+  const staleSlugs = await refreshStaleSourcesPass().catch((error) => {
+    console.warn('[worker] stale source pass failed', error.message);
+    return [];
+  });
+
   const healedImageSlugs = await healImageSources().catch((error) => {
     console.warn('[worker] image heal pass failed', error.message);
     return [];
@@ -661,7 +770,13 @@ async function syncCycle() {
     console.warn('[worker] tmdb image fallback pass failed', error.message);
     return [];
   });
+  const mergedSlugs = await reconcileDuplicates().catch((error) => {
+    console.warn('[worker] duplicate merge pass failed', error.message);
+    return [];
+  });
   const changedSlugs = [...new Set([
+    ...mergedSlugs,
+    ...staleSlugs,
     ...headResults.flatMap((result) => result.changedSlugs),
     ...backfillResults.flatMap((result) => result.changedSlugs),
     ...healedImageSlugs,
@@ -845,6 +960,7 @@ async function refreshMdblistBackfill() {
     }).catch((error) => console.warn('[worker] mdblist backfill cursor save failed', error.message));
   }
 
+  stats.overdue = await countMdblistOverdue().catch(() => undefined);
   const line = '[worker] mdblist backfill ' + formatMdblistStats(stats);
   if (stats.declined || Object.keys(stats.errors).length) console.warn(line);
   else console.log(line);

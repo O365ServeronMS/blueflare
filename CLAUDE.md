@@ -1,10 +1,16 @@
 # FilmBluesia — engineering guide
 
 This file is the single authoritative description of how the project is built and
-run. Everything under `docs/` is either a narrower live spec or an archived record;
-where they disagree, this file wins.
+run. The other documents are narrower specs (see the documentation map); where they
+disagree, this file wins.
 
-## Current architecture
+Contents: [Architecture](#architecture) · [The running stack](#the-running-stack) ·
+[Background jobs](#background-jobs) · [Commands](#commands) · [Source map](#source-map) ·
+[Invariants](#invariants) · [Playback and loading](#playback-and-loading) ·
+[Backup and recovery](#backup-and-recovery) · [Verification](#verification) ·
+[Documentation map](#documentation-map)
+
+## Architecture
 
 FilmBluesia (`phim.bluesia.net`) is a Next.js 16 + React 19 App Router application rendered by a Node 26 standalone container on the VPS. Caddy terminates the public site and reverse-proxies to `127.0.0.1:3100`; Cloudflare is only the normal DNS/TLS/proxy/CDN layer. There is no Astro, frontend Worker, Pages Function, SSR edge runtime, or static-host rewrite.
 
@@ -23,7 +29,7 @@ their designed finished state, not a failure:
 | `postgres` | canonical metadata, volume `postgres-data` |
 | `valkey` | JSON response cache, `allkeys-lru`, capped |
 | `image-cache-init` | one-shot `mkdir`+`chown` of the image cache dir, then `Exited (0)` |
-| `backup` | scheduled offsite dump; `Exited (0)` when `BACKUP_ENABLED=false` |
+| `backup` | scheduled offsite dump (optional, `BACKUP_ENABLED`, default `false` in `.env.example`); idles (running, no-op) when `BACKUP_ENABLED=false` |
 
 Host-side container names are pinned to `blueflare-<service>` without Compose's
 replica suffix. Service-to-service traffic still uses the stable service DNS names
@@ -34,56 +40,172 @@ replica suffix. Service-to-service traffic still uses the stable service DNS nam
 
 ## Background jobs
 
-Three loops run outside the request path. None of them may be moved into one.
+Five loops run outside the request path. None of them may be moved into the request path.
 
-- **Provider sync** (`worker`, every `SYNC_INTERVAL_MS`): crawls NguonC/KKPhim head pages plus a checkpointed backfill, upserts canonical rows, enriches approved visible rows with MDBList Rotten Tomatoes critic/audience scores under a per-key daily budget, refreshes TMDB recommendation/similar id lists for the detail-page rail, refreshes TMDB cast/director credits for rows with a verified TMDB identity, then invalidates Valkey keys and Next render tags for exactly what changed. Inside the same cycle, before invalidation, `reconcileDuplicates` (`MERGE_DUPLICATES_MODE=off|dry-run|apply`, `MERGE_BATCH_LIMIT`) folds a NguonC-only row into the KKPhim-only row of the same work (`backend/src/duplicateMerge.js` plans, `duplicateMergeRepository.js` applies in one transaction). The KKPhim row survives; the dropped canonical slug is kept in `movie_slug_aliases` and `findMovie`/`listReadyBySlugs` resolve it; `movie_merges` snapshots the dropped row and its moved user rows for manual undo.
-- **Image prewarm** (`worker`, end of every sync cycle): reads the same home/list viewmodels the API serves, extracts the asset URLs the next visitor will request, and asks the API to build any that are missing. It never writes the cache itself — it mounts `/data/images` **read-only** and only uses it to skip entries that already exist.
-- **Image cache sweep** (`api`, hourly): removes orphan `.tmp` files, and once the cache exceeds `IMAGE_CACHE_MAX_BYTES`, evicts least-recently-read entries back under target. Lives in `api` because **`api` is the only writer of `/data/images`** — keep it that way.
+### Provider sync
+
+`worker`, every `SYNC_INTERVAL_MS`. One cycle does, in order:
+
+- **Crawl and backfill:** crawls NguonC/KKPhim head pages plus a checkpointed backfill and upserts canonical rows. When a detail fetch fails, the list-item summary never overwrites a source with streams, and a NguonC summary (no provider id) only refreshes an existing streamless summary row, never creates a movie (`syncSkip.allowSummaryFallback`). When a renamed NguonC slug's detail later arrives with an id another row already holds, `upsertCanonical` drops the summary source under that slug and hides (`catalog_state='unavailable'`, never deletes) its now source-less movie; the hidden slugs join the cycle's invalidation.
+- **Stale sources:** `staleSources.js` (`STALE_SOURCE_MODE=off|dry-run|apply`, default `apply`; `STALE_SOURCE_DAYS`, `STALE_SOURCE_BATCH`) re-fetches detail for sources not upserted for `STALE_SOURCE_DAYS`. Every attempt that does not end in an upsert pushes the source back through `stale_next_check_at` (036), so failing sources never hold the queue. Apply marks a source unavailable after two 404s at least 7 days apart and then **hard-deletes** a movie left with no available source (`deleteMovieIfNoAvailableSource`; cascades to its user favorites/history/progress, reviews and aliases; no undo except the backup).
+- **Ratings:** enriches approved visible rows with MDBList Rotten Tomatoes critic/audience scores under a per-key daily budget.
+- **TMDB recommendations and credits:** refreshes TMDB recommendation/similar id lists for the detail-page rail, and TMDB cast/director credits for rows with a verified TMDB identity.
+- **Reviews:** refreshes TMDB user reviews (`TMDB_REVIEWS_*`, table `movie_reviews`, verified identity only; the worker is the only caller, never a request path) and stores them as plain text. Reviews are re-fetchable from TMDB, not irreplaceable state.
+- **Duplicate merge:** `reconcileDuplicates` (`MERGE_DUPLICATES_MODE=off|dry-run|apply`, default `apply` in `config.js` and `.env.example`; `MERGE_BATCH_LIMIT`) runs inside the same cycle, before invalidation, and folds a NguonC-only row into the KKPhim-only row of the same work (`backend/src/duplicateMerge.js` plans, `duplicateMergeRepository.js` applies in one transaction). The KKPhim row survives; the dropped canonical slug is kept in `movie_slug_aliases` and `findMovie`/`listReadyBySlugs` resolve it; `movie_merges` snapshots the dropped row and its moved user rows for manual undo.
+- **TMDB identity chain:** separate from the AI match below. `TMDB_MATCH_ENABLED` runs the deterministic cast-verified match (`tmdbMatch.js`, writes `tmdb_match_*` only), and `promoteVerifiedMatches` (`TMDB_IDENTITY_MODE=off|dry-run|apply`, default `off`) turns those verified rows into a real `tmdb_id` through `tmdbIdentity.js`.
+- **TMDB season inference:** `refreshSeasonInference` (`TMDB_SEASON_INFER_MODE=off|dry-run|apply`, default `off`; `TMDB_SEASON_INFER_BATCH`) runs after the identity promotion. For tv rows with a verified TMDB tv id (AI run blocked `season-unknown`, or `tmdb_match_*`) but no `(Phần N)` marker and several TMDB seasons, it fetches `/tv/{id}` and picks the one season whose first-air year (+-1) and episode count agree; when several do, the only one aired in the exact year wins, then the only one with the exact episode count (`inferSeasonFromTmdb`, rejects on conflicting title numbers, <3 episodes, gaps). A row whose total equals consecutive seasons added up is declined as `multi-season-span`, never assigned; `ambiguous`/`multi-season-span` declines keep the candidate/spanned season numbers in their evidence for a later manual batch. Writes go through `assignTmdbIdentity` (source `inferred`, evidence `pass:'season-infer'`), so they are logged in `tmdb_identity_changes` and undoable; declines are logged and not retried for `BLOCK_RETRY_DAYS`.
+- **Cache invalidation:** last, invalidates Valkey keys and Next render tags for exactly what changed (reviews: the `movie:<slug>` tag plus `reviews:<slug>:*` keys).
+
+### TMDB AI match
+
+`worker`, its own loop every `TMDB_MATCH_AI_LOOP_MS` (`tmdbMatchAiLoop.js`; `TMDB_MATCH_AI_LOOP=false` folds it back into the sync cycle). For titles without a `tmdb_id`, it fetches real TMDB candidates and has a model rank them through the AI module (role `MATCH`), when `TMDB_MATCH_AI_ENABLED=true` and the role has keys and models (none = pass off; each role keeps its own ledger scope and paid output cap). Never a request path.
+
+- At most 3 real attempts (`none`/`unverifiable`, not `error`) per title on the same title/original title/year (`tmdb_match_ai_runs.meta_key`, 035); a metadata change reopens it.
+- The model never supplies an id; an independent two-tier gate (`decideAiMatch`: T1 cast overlap + year, T2 exact name + year + size, no rival candidate) decides.
+- `TMDB_MATCH_AI_MODE=off|dry-run|apply`, default `dry-run` (verified in `backend/src/config.js`): dry-run only writes `tmdb_match_ai_runs`; apply writes `tmdb_id` with source `inferred` through `tmdbIdentity.js` (assign, or merge into the row already holding it).
+- Every assign/merge/blocked/conflict is logged in `tmdb_identity_changes` (030) and reversible with `backend/scripts/tmdb-identity-undo.mjs`.
+- Films are packed into token-budget batches. Quota is tracked per key+model per UTC day in `ai_quota_ledger` (031, renamed by 032; disposable).
+- Paid cap: `AI_PAID_DAILY_OUTPUT_TOKENS_<ROLE>` caps the completion tokens of all non-`:free` models of a role together per UTC day (column `output_tokens` of `ai_quota_ledger`, 033); `:free` models keep serving after it. There is deliberately no total daily token cap (`OPENROUTER_*_DAILY_TOKENS` were removed on purpose; do not reintroduce them).
+
+### Catalog audit
+
+`worker`, weekly at `CATALOG_AUDIT_DAY`/`CATALOG_AUDIT_HOUR` Vietnam time (default Sunday 03:00 = Saturday 20:00 UTC; `catalogAudit.js`), with an immediate catch-up when the current slot has no finished run in the current mode (so switching dry-run to apply reruns it) and fewer than 3 failed ones (a run cut off by a restart counts as failed). Never a request path. Goal: one row per TMDB movie or tv season, so more rows can get a TMDB id.
+
+- `catalogAuditExtract.js` loads every ready row with its sources/aliases, flags rows with fixed detector codes (multi-season, season-marker, slug-season, alias-wrong, tmdb-mismatch, type-mismatch, episode-mismatch, year-spread, orphan, dup-same-season) and packs them into groups of at most 10 rows.
+- Proposals: deterministic rules (hide orphans, rename a slug or re-point an alias naming another season) and, for groups needing judgement, the AI module (role `DEDUPE`, borrows MATCH's models/keys unless `MODEL_DEDUPE`/`OPENROUTER_MODEL_DEDUPE` are set, own paid cap `AI_PAID_DAILY_OUTPUT_TOKENS_DEDUPE`). The model only names actions on ids of its group (`set_season`, `move_source`, `merge_rows`, `fix_alias`, `rename_slug`, `clear_tmdb`, `report`).
+- `catalogAuditGate.js` (pure) checks every action against the row's own titles/slug/sources and TMDB `/tv` facts; a refused action refuses the rest of its group's proposal. `report` (e.g. wrong movie/series type) is never applied. Rows are hidden (`catalog_state='unavailable'`), never deleted.
+- `CATALOG_AUDIT_MODE=off|dry-run|apply`, default `dry-run`: dry-run only records. Apply writes through `catalogAuditApply.js` under `catalogLock`, the in-process lock `syncCycle` also holds, re-reading the group first; at most `CATALOG_AUDIT_MAX_ACTIONS` writes a run. TMDB season/merge writes go through `tmdbIdentity.js` (logged in `tmdb_identity_changes`); a moved source is re-ingested with `upsertCanonical(…, {relocate:true})`.
+- Every proposal lands in `catalog_audit_actions` (034, runs in `catalog_audit_runs`); `backend/scripts/catalog-audit-report.mjs` exports a run as CSV, `catalog-audit-undo.mjs <actionId>` reverses one applied action.
+
+### Image prewarm
+
+`worker`, end of every sync cycle: reads the same home/list viewmodels the API serves, extracts the asset URLs the next visitor will request, and asks the API to build any that are missing. It never writes the cache itself — it mounts `/data/images` **read-only** and only uses it to skip entries that already exist.
+
+### Image cache sweep
+
+`api`, hourly: removes orphan `.tmp` files, and once the cache exceeds `IMAGE_CACHE_MAX_BYTES`, evicts least-recently-read entries back under target. Lives in `api` because **`api` is the only writer of `/data/images`** — keep it that way.
 
 ## Commands
 
-```bash
-# frontend: run from frontend/ (or `npm --prefix frontend <cmd>`)
-npm run dev       # Next dev server on http://localhost:3000
-npm run build     # production Next build
-npm run start     # .next/standalone/server.js
-npm run preview   # serve the standalone build
-npm run deploy    # build the frontend Docker image only
-npm test          # vitest, frontend
-cd backend && node --test    # backend suite
-scripts/deploy.sh [--dry-run] [svc...|all]   # build changed services, recreate, health gate, auto-rollback
-scripts/rollback.sh [--dry-run] [svc...]     # swap services back to their previous (:prev) images
-```
+Frontend commands run from `frontend/` (or `npm --prefix frontend <cmd>`).
+
+| Command | What it does |
+| --- | --- |
+| `npm run dev` | Next dev server on http://localhost:3000 |
+| `npm run build` | production Next build |
+| `npm run start` | `.next/standalone/server.js` |
+| `npm run preview` | serve the standalone build |
+| `npm test` | vitest, frontend |
+| `cd backend && node --test` | backend suite |
+| `scripts/deploy.sh [--dry-run] [svc...\|all]` | build changed services, recreate, health gate, auto-rollback |
+| `scripts/rollback.sh [--dry-run] [svc...]` | swap services back to their previous (`:prev`) images |
 
 `scripts/deploy.sh` ships only a clean, pushed `main`, records the running rev in
 `/opt/stacks/blueflare/.last-deploy`, and tags each replaced image `:prev`. A
 rollback moves images only; it does not undo migrations or synced stack files.
 
-Codebase and runtime are separate directories (ADR-001): the repo lives at `/home/ubuntu/blueflare`, while the Docker stack runs from `/opt/stacks/blueflare` (`compose.yml`, `.env`, `deploy/`, `data/images/`, `backups/`). `infra/compose.yml` and `deploy/*` in this repo are the source of truth; `infra/scripts/sync-stack.sh` copies them to the stack directory. Compose builds straight from the codebase through `BLUEFLARE_SRC`. Do not run a production restart, a sync, or a Caddy reload unless explicitly requested.
+Codebase and runtime are separate directories (`backend/README.md`, "Runtime/codebase split"): the repo lives at `/home/ubuntu/blueflare`, while the Docker stack runs from `/opt/stacks/blueflare` (`compose.yml`, `.env`, `deploy/`, `data/images/`, `backups/`). `infra/compose.yml` and `deploy/*` in this repo are the source of truth; `infra/scripts/sync-stack.sh` copies them to the stack directory. Compose builds straight from the codebase through `BLUEFLARE_SRC`. Do not run a production restart, a sync, or a Caddy reload unless explicitly requested.
 
 ## Source map
 
-- `frontend/` holds the whole Next.js app; paths below are relative to it unless prefixed.
-- `src/app/`: App Router pages incl. `api/auth/*` and `api/me/*` (same-origin account proxy) (`/`, `/list/[type]`, `/search`, `/movie/[slug]`, `/person/[slug]`, `/login`, `/signup`, local libraries, `/healthz`, internal revalidation).
-- `components/`: shared React UI, navigation, cards, `CastStrip.tsx`, pagination, playback.
-- `lib/catalog.ts`: browser-safe catalog client; `lib/catalog-server.ts`: cached server API helpers.
-- `lib/navigation.ts`: returnTo/page URL contracts.
-- `lib/playback.ts`: device/source ordering; keep it centralized.
-- `src/styles/globals.css`: shared design tokens and Tailwind styles. Accent is red `#e4312a`.
-- `backend/src/`: `server.js` (API + sweep scheduler), `worker.js` (sync + rating enrichment + prewarm), `mdblist.js` + `mdblistRatingsSync.js` (batched Rotten Tomatoes scores), `images.js` + `imageStore.js` (cache origin), `prewarm.js`, `imageCacheSweep.js`, `concurrency.js`, `repository.js`, `recommendations.js`, `people.js` (cast/director slug + identity), `viewmodels.js`, `cache.js`, `auth.js` (password hashing + sessions + `HashGate` scrypt concurrency cap), `authLimits.js` (auth rate-limit counters: Valkey with in-memory fallback), `meApi.js` (`/api/auth/*` + `/api/me/*` handler, never cached), `meRepository.js`.
-- `lib/account-proxy.ts`: same-origin proxy to the API (`bf_session` cookie, Origin check, real client IP, hardcoded Cloudflare IP ranges). `movie-sync.ts`, `movie-store.ts`: favorites/history sync incl. last watched episode. Components: `AuthForm`, `LastWatchedBadge`, `useAccount`.
-- Cloudflare IP ranges in `lib/account-proxy.ts` are hardcoded; refresh them from cloudflare.com/ips when they change. Stale ranges only make the proxy fall back to the peer address.
-- `infra/`: canonical `compose.yml`, `cloudflare/` (rules), `backup/` (backup service image), and `scripts/` (`sync-stack.sh`, `apply-env.sh`, `backup-postgres.sh`, `bootstrap-vps.sh`), and `cloudflare-auth-ratelimit-rule.json` (applied by hand). The two Caddy site blocks live inline in `bootstrap-vps.sh`, not as separate files.
+### Frontend
 
-## Data, cache, and navigation invariants
+`frontend/` holds the whole Next.js app; paths are relative to it unless prefixed.
+
+| Path | Role |
+| --- | --- |
+| `src/app/` | App Router pages incl. `api/auth/*` and `api/me/*` (same-origin account proxy): `/`, `/list/[type]`, `/search`, `/movie/[slug]`, `/person/[slug]`, `/login`, `/signup`, local libraries, `/healthz`, internal revalidation |
+| `src/styles/globals.css` | shared design tokens and Tailwind styles; accent is red `#e4312a` |
+| `components/` | shared React UI, navigation, cards, `CastStrip.tsx`, pagination, playback |
+| `components/AuthForm`, `LastWatchedBadge`, `useAccount` | account UI and hook |
+| `components/ReviewsSection.tsx` (server, detail page) + `ReviewList.tsx` (client, "Xem thêm") | reviews UI |
+| `components/AdminDashboard.tsx` | `/admin` dashboard |
+| `lib/catalog.ts` | browser-safe catalog client |
+| `lib/catalog-server.ts` | cached server API helpers |
+| `lib/navigation.ts` | returnTo/page URL contracts |
+| `lib/playback.ts` | device/source ordering; keep it centralized |
+| `lib/account-proxy.ts` | same-origin proxy to the API (`bf_session` cookie, Origin check, real client IP, hardcoded Cloudflare IP ranges) |
+| `lib/movie-sync.ts`, `lib/movie-store.ts` | favorites/history sync incl. last watched episode |
+| `lib/reviews.ts` | reviews client helpers |
+
+The Cloudflare IP ranges in `lib/account-proxy.ts` are hardcoded; refresh them from cloudflare.com/ips when they change. Stale ranges only make the proxy fall back to the peer address.
+
+### Backend
+
+`backend/src/`:
+
+| File(s) | Role |
+| --- | --- |
+| `server.js` | API + sweep scheduler |
+| `worker.js` | sync + rating enrichment + prewarm |
+| `mdblist.js`, `mdblistRatingsSync.js` | batched Rotten Tomatoes scores |
+| `images.js`, `imageStore.js` | image cache origin |
+| `prewarm.js`, `imageCacheSweep.js`, `concurrency.js` | prewarm, sweep, concurrency helpers |
+| `repository.js`, `viewmodels.js`, `cache.js` | data access, API view models, Valkey cache |
+| `recommendations.js` | TMDB recommendation/similar rail |
+| `people.js` | cast/director slug + identity |
+| `tmdbReviews.js`, `tmdbReviewsSync.js` | plain-text normalising, score, spoiler flag; worker pass |
+| `reviewSpoiler.js`, `reviewOrder.js` | spoiler detection; display order + cache keys |
+| `ai/` (`index.js`, `config.js`, `client.js`, `util.js`) | the only AI client: roles, env + defaults, primary→OpenRouter fallback, retries, response_format downgrade, quota/paid cap via the ledger, UTC-day helpers (doc `backend/AI.md`) |
+| `tmdbMatch.js` | cast-verified match |
+| `tmdbMatchAi.js`, `tmdbMatchAiSync.js`, `tmdbMatchAiLoop.js` | AI match: candidates, prompt, two-tier gate; pass engine (`tmdb_match_ai_runs`); fourth worker loop |
+| `catalogAudit.js`, `catalogAuditExtract.js`, `catalogAuditGate.js`, `catalogAuditApply.js` | weekly catalog audit: loop + run + model prompt and `catalogLock`; loader/detectors/groups; pure gate; apply/undo |
+| `tmdbSeasonInfer.js`, `tmdbSeasonInferSync.js` | pure TMDB season inference for tv rows with a known id; worker pass `refreshSeasonInference` |
+| `tmdbIdentity.js` | assign/merge/promote/undo of TMDB identity (`tmdb_identity_changes`); `backend/scripts/tmdb-identity-report.mjs` read-only review CSV, `tmdb-identity-undo.mjs <changeId>` |
+| `duplicateMerge.js`, `duplicateMergeRepository.js` | duplicate merge plan / apply |
+| `aiQuotaLedger.js`, `aiQuotaStore.js` | per key+model daily quota in `ai_quota_ledger` |
+| `auth.js` | password hashing + sessions + `HashGate` scrypt concurrency cap |
+| `authLimits.js` | auth rate-limit counters: Valkey with in-memory fallback |
+| `turnstile.js` | Cloudflare Turnstile siteverify |
+| `meApi.js`, `meRepository.js` | `/api/auth/*` + `/api/me/*` handler (never cached) and its repository |
+
+### Infra
+
+| Path | Role |
+| --- | --- |
+| `infra/compose.yml` | canonical compose file |
+| `infra/cloudflare/` | rules; `cloudflare-auth-ratelimit-rule.json` is applied by hand |
+| `infra/backup/` | backup service image |
+| `infra/scripts/` | `sync-stack.sh`, `apply-env.sh`, `backup-postgres.sh`, `bootstrap-vps.sh` |
+
+The two Caddy site blocks live inline in `bootstrap-vps.sh`, not as separate files.
+
+## Invariants
+
+### Data and navigation
 
 - Catalog data comes only from the repository-owned Blueflare API. Server fetches use the Docker hostname; never add provider calls to a request path.
 - Public list/search/detail routes must preserve query parameters. `returnTo=<encoded path+search>` is the only new movie category-context mechanism; do not add hash fragments.
-- Pagination is the compact Netflix-style window defined in `docs/PAGINATION.md`; page links must retain type and filters.
+- Pagination is the compact Netflix-style window defined in `frontend/PAGINATION.md`; page links must retain type and filters.
+
+### Images
+
 - Images are served as exactly two variants: `/i/m/` portrait (480x720) and `/i/d/` landscape (1280x720). Live URLs are **path-only and keyed by `image_assets.id`** (`/i/{m,d}/<uuid>.webp`). An older HMAC-signed `?url=&sig=` form still exists in `images.js` for backward compatibility, but nothing emits it — do not build new callers on it, and never create a third variant.
 - `/data/images` has exactly one writer: the `api` service. Anything else that needs it mounts read-only.
-- Account routes (`/api/auth/*`, `/api/me/*`) are per-user and uncached (no `getOrBuild`, no response caching; the only Valkey use is the auth rate-limit counters `auth:rl:*`, sha256 keys, fail-open to in-memory counters), reachable only through the Next proxy on `phim.bluesia.net`; `img.bluesia.net` returns 404 for them via a Caddy rule in `bootstrap-vps.sh` (an already-deployed Caddyfile must be edited by hand: `inject_caddy_block` skips existing blocks). Session cookie `bf_session` is HttpOnly, SameSite=Lax. `GET /api/cards?slugs=` is public, cached 60s, keyed by the sorted slug list only. `/api/auth/*` on `phim.bluesia.net` is refused with 403 by the `@authdirect` Caddy rule unless the peer is in the Cloudflare ranges (must match `CLOUDFLARE_RANGES` in `lib/account-proxy.ts`; an already-deployed Caddyfile must be edited by hand). A Cloudflare rate-limit rule (`infra/cloudflare/cloudflare-auth-ratelimit-rule.json`) is applied by hand. The API answers 429 + `Retry-After` when rate-limited and 503 `{error:"busy"}` + `Retry-After: 2` when the scrypt gate is full; login failures lock out with 429 instead of sleeping. Signup also verifies a Cloudflare Turnstile token (`backend/src/turnstile.js`, siteverify; body field `turnstileToken`) when `TURNSTILE_SECRET_KEY` is set on `api`; empty secret disables it. The public `TURNSTILE_SITE_KEY` is read by the signup page at runtime. Failure is 400 `captcha_failed`, siteverify outage is 503 `busy`. The admin dashboard (`/admin`, `components/AdminDashboard.tsx`) talks to `/api/me/admin/users[/<uuid>[/sessions]]` through the same proxy allow-list; access is a session whose email is in `ADMIN_EMAILS` (api env, also in stack `.env`), everything else gets 404. Admin accounts cannot be deleted through it, because registration is unverified and a freed admin email could be claimed by anyone.
-- scrypt shares the libuv threadpool with image I/O and sharp, so `AUTH_HASH_CONCURRENCY` (2) must stay well below `UV_THREADPOOL_SIZE` (8, set on `api` in `infra/compose.yml`). `AUTH_HASH_QUEUE` and `AUTH_REGISTER_GLOBAL_PER_HOUR` live in `backend/.env.example` and must also be in the stack `.env`.
+
+### Accounts and auth
+
+- Account routes (`/api/auth/*`, `/api/me/*`) are per-user and uncached (no `getOrBuild`, no response caching; the only Valkey use is the auth rate-limit counters `auth:rl:*`, sha256 keys, fail-open to in-memory counters).
+- Reachable only through the Next proxy on `phim.bluesia.net`; `img.bluesia.net` returns 404 for them via a Caddy rule in `bootstrap-vps.sh` (an already-deployed Caddyfile must be edited by hand: `inject_caddy_block` skips existing blocks).
+- `/api/auth/*` on `phim.bluesia.net` is refused with 403 by the `@authdirect` Caddy rule unless the peer is in the Cloudflare ranges (must match `CLOUDFLARE_RANGES` in `lib/account-proxy.ts`; an already-deployed Caddyfile must be edited by hand). A Cloudflare rate-limit rule (`infra/cloudflare/cloudflare-auth-ratelimit-rule.json`) is applied by hand.
+- Session cookie `bf_session` is HttpOnly, SameSite=Lax.
+- The API answers 429 + `Retry-After` when rate-limited and 503 `{error:"busy"}` + `Retry-After: 2` when the scrypt gate is full; login failures lock out with 429 instead of sleeping.
+- Signup also verifies a Cloudflare Turnstile token (`backend/src/turnstile.js`, siteverify; body field `turnstileToken`) when `TURNSTILE_SECRET_KEY` is set on `api`; empty secret disables it. The public `TURNSTILE_SITE_KEY` is read by the signup page at runtime. Failure is 400 `captcha_failed`, siteverify outage is 503 `busy`.
+- The admin dashboard (`/admin`, `components/AdminDashboard.tsx`) talks to `/api/me/admin/users[/<uuid>[/sessions]]` through the same proxy allow-list; access is a session whose email is in `ADMIN_EMAILS` (api env, also in stack `.env`), everything else gets 404. Admin accounts cannot be deleted through it, because registration is unverified and a freed admin email could be claimed by anyone.
+- `GET /api/cards?slugs=` is public, cached 60s, keyed by the sorted slug list only.
+- scrypt shares the libuv threadpool with image I/O and sharp, so `AUTH_HASH_CONCURRENCY` (2) must stay well below `UV_THREADPOOL_SIZE` (8, set on `api` in `infra/compose.yml`). `AUTH_HASH_QUEUE` and `AUTH_REGISTER_GLOBAL_PER_HOUR` are documented in `backend/.env.example` as commented defaults.
+
+### AI calls
+
+- Every model call goes through `backend/src/ai/` (`getAi().chat(role, …)` / `.json(role, …)`, doc `backend/AI.md`); no other file may call an LLM over HTTP, read AI env or implement fallback. Order: primary OpenAI-compatible provider (`LLM_BASE_URL`, `LLM_API_KEY`, `MODEL_<ROLE>` or `MODEL_PRIMARY`/`MODEL_FALLBACK`), then OpenRouter (`OPENROUTER_API_KEY`, `OPENROUTER_MODEL_<ROLE>`), next pair on 401/402/408/429/5xx, network error, timeout or a bad answer. Roles are registered in `src/ai/config.js` (`MATCH`, `DEDUPE`; `modelsFrom` lets a role borrow another's model lists); defaults live only there and `.env.example` mirrors them. Old `OPENROUTER_*` names still work with a deprecation warning.
+
+### Reviews
+
+- `GET /api/movies/:slug/reviews` is public and cached 60s, keyed `reviews:<slug>:<page>:<limit>` only (never cookies, user agent or `returnTo`); the browser "Xem thêm" button calls it on `img.bluesia.net` like other client catalog calls. Page 1 (2 reviews) rides along in `GET /api/movie/:slug`.
+- `hasSpoiler` and `score` are computed on the stored English text.
+
+### Caching and revalidation
+
 - Next render-cache tags and Valkey/API cache keys must not vary by `returnTo`, cookies, authorization, user agent, or analytics parameters.
 - The frontend runs several Next processes and Next's `"use cache"` store is per process, so `cluster.mjs` replays every `/api/internal/revalidate` POST to all workers and answers 2xx only if all did (503 while one restarts). Never point the sync worker at a single worker port, and keep `FRONTEND_WORKERS`, `cpus` and the per-worker `--max-old-space-size` inside the container `mem_limit`.
 - `/api/internal/revalidate` is POST-only, secret-protected, and not public through Caddy. The worker sends deduplicated tags in sequential batches of at most 32; the route hard-expires each tag so changed detail data cannot remain stale.
@@ -98,15 +220,17 @@ Codebase and runtime are separate directories (ADR-001): the repo lives at `/hom
 ## Backup and recovery
 
 PostgreSQL is the only irreplaceable state, including user accounts, sessions and
-per-title watch history with the last episode (migrations 020, 021), all covered by the same dump. The image cache rebuilds itself from
+per-title watch history with the last episode (migrations 020, 021), the TMDB identity audit/undo log `tmdb_identity_changes` (030) and the catalog audit log `catalog_audit_runs`/`catalog_audit_actions` (034, needed to undo an applied action), all covered by the same dump. `ai_quota_ledger` (031, renamed by 032) is disposable: wiping it only resets the day's request count until the provider answers 429. The image cache rebuilds itself from
 `image_assets`; Valkey is disposable; the frontend is stateless.
 
 The `backup` service dumps, verifies with `pg_restore --list`, uploads to an
-S3-compatible store and prunes both ends. The target is generic on purpose —
+S3-compatible store and prunes both ends. It is optional: it only runs when
+`BACKUP_ENABLED=true` (the `.env.example` default is `false`), then every
+`BACKUP_INTERVAL_SECONDS` (86400 = daily). The target is generic on purpose —
 changing provider is an env change (`BACKUP_S3_*`), not a code change. The full
 rebuild-from-nothing runbook is in `backend/README.md`.
 
-Third-party credentials such as `TMDB_API_KEY`, `MDBLIST_API_KEY`, and
+Third-party credentials such as `TMDB_API_KEY`, `MDBLIST_API_KEY`, `LLM_API_KEY`, `OPENROUTER_API_KEY`, and
 `MDBLIST_API_KEYS` cannot be regenerated by `infra/scripts/bootstrap-vps.sh`; keep a
 secure copy off the machine.
 
@@ -117,6 +241,28 @@ secure copy off the machine.
 `verifier` agent (`.claude/`, not in the repo) runs it and reports only failures.
 What it runs:
 
+| Check | What | When |
+| --- | --- | --- |
+| `whitespace` | `git diff --check HEAD` | always |
+| `backend` | `cd backend && node --test` on every test file except the `TEST_DATABASE_URL`-gated ones (fails if `backend/node_modules` is missing) | `backend/` changed |
+| `backend-db` | the `TEST_DATABASE_URL`-gated test files against a throwaway `postgres` container on a loopback port, removed afterwards; `VERIFY_DB=0` skips it and `backend` runs those files with their DB tests skipped | `backend/` changed |
+| `vitest-scope` | every frontend test file is inside a `vitest.config.ts` include glob | `frontend/` changed |
+| `vitest` | `cd frontend && npx vitest run` | `frontend/` changed |
+| `build` | `cd frontend && npm run build` | `frontend/` changed |
+| `compose` | `docker compose -f infra/compose.yml config --quiet` with `BLUEFLARE_ENV_FILE=$PWD/backend/.env.example (absolute path)` | `infra/` or `.env.example` changed |
+| `shell` | `bash -n` on `scripts/*.sh`, `scripts/lib/*.sh`, `infra/scripts/*.sh`, `infra/backup/*.sh` | a shell script changed |
+| `env-keys` | every live (uncommented) key of `backend/.env.example` exists in the stack `.env` | `.env.example` changed |
+| `env-stray` | warning only: a stack `.env` key that `.env.example` documents neither live nor as a `# KEY=` line (dead key) | always |
+| `smoke` | against the running containers: `/healthz`, `/list/phim-le?page=2`, `/list/phim-le?page=3`, a non-existent `/person/<slug>` (404 ok, 5xx fails), `/api/movie/<slug>` and `/movie/<slug>` for a live slug, and `/person/<slug>` for a real cast member when credits exist | always |
+| `revalidate` | unauthenticated POST to `/api/internal/revalidate` must answer 401/403/404 | always |
+| `api-health` | `/api/health` status and worker; a warning only, not a failure | always |
+
+Production checks are separate and read-only. The local `prod-tester` agent (`quick` after each
+deploy, `full` adds the security probe and background-job review) writes its report under
+`~/.claude/reports/blueflare/`. The local `prod-stress-tester` agent drives
+`scripts/stress/stress-run.sh` (`cdn`, `origin`, `soak <conc>`; GET only, max 40 concurrent,
+aborts on host/health guardrails) and runs only when the user asks.
+
 Run `npm run build` and `npm test` (in `frontend/`) for frontend changes, and `(cd backend && node --test)` for backend changes. Validate the compose file with
 `BLUEFLARE_ENV_FILE=$PWD/backend/.env.example docker compose -f infra/compose.yml config --quiet`
 (the absolute `BLUEFLARE_ENV_FILE` is required because the real `.env` only exists in the stack directory), and a container smoke test for `/healthz`, `/list/phim-le?page=2`, `/list/phim-le?page=3`, and protected revalidation. Run `git diff --check HEAD`.
@@ -125,25 +271,29 @@ Run `npm run build` and `npm test` (in `frontend/`) for frontend changes, and `(
 green. If `providers.test.js` fails with `Cannot find package 'pg'`, the directory
 is gone — run `npm ci` in `backend/`; do not skip or delete the test.
 
-When adding a key to `backend/.env.example`, add it to the stack `.env` too —
-`infra/scripts/apply-env.sh` fails the deploy if `.env` is missing anything the example
-documents.
+`backend/.env.example` is the catalogue, grouped by feature module. A `KEY=value` line
+is a key the stack `.env` must define (secrets, hosts, paths, `*_ENABLED`, `*_MODE`,
+values that differ from the code default); `infra/scripts/apply-env.sh` fails the deploy
+if `.env` is missing one. A `# KEY=value` line is a tuning knob at its code default: keep
+it out of the stack `.env` and uncomment it there only to change it. When adding a key,
+make it live only if the code has no safe default; never delete a non-default `*_MODE`
+from the stack `.env`, because the code default may be `off` or `dry-run`. `api` and
+`worker` load the whole `.env`; `frontend` and `backup` get only the keys listed under
+their `environment:` in `infra/compose.yml`, so a new frontend key needs an entry there.
 
 ## Documentation map
 
-Live — describes what is running:
+| File | Status | Owns |
+| --- | --- | --- |
+| `CLAUDE.md` (this file) | live | architecture and invariants; start here, wins on any conflict |
+| `backend/README.md` | live | backend internals, runtime/codebase split, backup/restore runbook, PostgreSQL major upgrades, Caddy |
+| `backend/ARCHITECTURE.md` | live | backend architecture, cache, accounts, API contracts |
+| `backend/OBSERVABILITY.md` | live | observability runbook |
+| `backend/AI.md` | live | AI module: call API, roles, fallback, AI env |
+| `infra/CLOUDFLARE.md` | live | Cloudflare cache rules, auth hardening, Caddy `@authdirect` |
+| `frontend/PAGINATION.md` | live | pagination algorithm, load-bearing |
+| `frontend/DESIGN.md` | live | UI direction |
+| `frontend/design/` | live | design tokens (`theme.css`, `tokens.json`, `variables.css`) |
 
-- `CLAUDE.md` (this file): architecture and invariants. Start here.
-- `backend/README.md`: backend internals, backup/restore, PostgreSQL major upgrades.
-- `docs/PAGINATION.md`: pagination algorithm, load-bearing.
-- `docs/CLOUDFLARE_CACHE.md`, `docs/OBSERVABILITY.md`, `docs/backend-architecture.md`.
-- `docs/blueflare-ui-v2.md`: UI direction. `docs/theme.css`, `docs/tokens.json`, `docs/variables.css` are the design tokens.
-- `docs/FILE_MAP.md`: repository layout.
-
-Historical — do **not** read as current state:
-
-- `docs/DECISIONS.md`: chronological decision log. Its UI/navigation/playback entries still explain today's behaviour; its Worker/KV/static-fetch entries describe architectures that no longer exist.
-- `docs/adr/`: ADR-001 (runtime/codebase split), kept as a record of the decision. The execution plans (PLAN-001..008) and old archive were removed; git history holds them.
-
-If a document under `docs/` contradicts this file, this file is correct and the
-document is stale — fix or archive it rather than following it.
+There is no `docs/` directory. A `docs/` directory, if it exists, holds only plans still
+being executed; delete a plan when it is finished (git history keeps it).

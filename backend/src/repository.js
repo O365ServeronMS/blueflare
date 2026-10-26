@@ -7,6 +7,7 @@ import {
   sanitizeMovieImageSources
 } from './imageSourcePolicy.js';
 import {
+  identityConflict,
   isControlledFuzzyMatch,
   normalizeTitle,
   reconcileSourceIdentity,
@@ -58,19 +59,43 @@ function tmdbIdentity(incoming) {
   return null;
 }
 
-async function persistTmdbIdentity(client, movieId, incoming) {
-  const identity = tmdbIdentity(incoming);
-  if (!identity) return null;
+// Writes a movie's TMDB identity and, when it changed, resets everything the image
+// pipeline derived from the previous one so it re-verifies. `source` (optional) is the
+// provenance column from migration 028; callers on the provider path leave it unset.
+export async function writeTmdbIdentity(client, movieId, identity, source = null) {
+  const changed = 'tmdb_id IS DISTINCT FROM $2 OR tmdb_media_type IS DISTINCT FROM $3 OR tmdb_season_number IS DISTINCT FROM $4';
   const result = await client.query(
     'UPDATE movies SET tmdb_id=$2, tmdb_media_type=$3, tmdb_season_number=$4, ' +
-    "tmdb_identity_status=CASE WHEN tmdb_id IS DISTINCT FROM $2 OR tmdb_media_type IS DISTINCT FROM $3 OR tmdb_season_number IS DISTINCT FROM $4 THEN 'pending' ELSE tmdb_identity_status END, " +
-    'tmdb_identity_verified_at=CASE WHEN tmdb_id IS DISTINCT FROM $2 OR tmdb_media_type IS DISTINCT FROM $3 OR tmdb_season_number IS DISTINCT FROM $4 THEN NULL ELSE tmdb_identity_verified_at END, ' +
-    'tmdb_thumb_asset_id=CASE WHEN tmdb_id IS DISTINCT FROM $2 OR tmdb_media_type IS DISTINCT FROM $3 OR tmdb_season_number IS DISTINCT FROM $4 THEN NULL ELSE tmdb_thumb_asset_id END, ' +
-    'tmdb_poster_asset_id=CASE WHEN tmdb_id IS DISTINCT FROM $2 OR tmdb_media_type IS DISTINCT FROM $3 OR tmdb_season_number IS DISTINCT FROM $4 THEN NULL ELSE tmdb_poster_asset_id END ' +
+    (source ? 'tmdb_id_source=$5, ' : '') +
+    `tmdb_identity_status=CASE WHEN ${changed} THEN 'pending' ELSE tmdb_identity_status END, ` +
+    `tmdb_identity_verified_at=CASE WHEN ${changed} THEN NULL ELSE tmdb_identity_verified_at END, ` +
+    `tmdb_thumb_asset_id=CASE WHEN ${changed} THEN NULL ELSE tmdb_thumb_asset_id END, ` +
+    `tmdb_poster_asset_id=CASE WHEN ${changed} THEN NULL ELSE tmdb_poster_asset_id END ` +
     'WHERE id=$1 RETURNING *',
-    [movieId, identity.id, identity.mediaType, identity.season]
+    [movieId, identity.id, identity.mediaType, identity.season, ...(source ? [source] : [])]
   );
   return result.rows[0];
+}
+
+// The provider path only fills or confirms a TMDB tuple; findIdentity refuses rows whose
+// tuple contradicts the incoming one. Should one still be overwritten, it is logged so
+// it shows up in tmdb_identity_changes like every other identity write.
+async function persistTmdbIdentity(client, movie, incoming, existed) {
+  const identity = tmdbIdentity(incoming);
+  if (!identity) return null;
+  const before = !existed || movie.tmdb_id === null || movie.tmdb_id === undefined ? null
+    : { tmdbId: Number(movie.tmdb_id), mediaType: movie.tmdb_media_type ?? null, season: movie.tmdb_season_number ?? null };
+  const written = await writeTmdbIdentity(client, movie.id, identity);
+  if (before && (before.tmdbId !== identity.id || before.mediaType !== identity.mediaType ||
+    (before.season === null ? null : Number(before.season)) !== identity.season)) {
+    await client.query(
+      'INSERT INTO tmdb_identity_changes (movie_id, kind, source, tmdb_id, media_type, season, reason, evidence, before) ' +
+      "VALUES ($1,'assign','provider',$2,$3,$4,'provider-overwrite',$5::jsonb,$6::jsonb)",
+      [movie.id, identity.id, identity.mediaType, identity.season,
+        JSON.stringify({ provider: incoming.provider, slug: incoming.providerSlug }), JSON.stringify(before)]
+    );
+  }
+  return written;
 }
 
 
@@ -165,25 +190,35 @@ async function findStrongIdentity(client, incoming) {
     if (result.rowCount) return result.rows[0];
     return null;
   }
-  if (incoming.imdbId) {
-    const result = await client.query(
-      'SELECT * FROM movies WHERE imdb_id = $1 AND media_type = $2 LIMIT 1',
-      [incoming.imdbId, incoming.mediaType]
-    );
-    if (result.rowCount) return result.rows[0];
-  }
-  return null;
+  return findByImdb(client, incoming);
+}
+
+// A tv IMDb id names the whole series, so every season row carries it: pick the
+// first row whose season and TMDB tuple do not contradict the incoming record.
+async function findByImdb(client, incoming) {
+  if (!incoming.imdbId) return null;
+  const result = await client.query(
+    'SELECT * FROM movies WHERE imdb_id = $1 AND media_type = $2 ' +
+    'ORDER BY tmdb_season_number NULLS FIRST, created_at, id LIMIT 50',
+    [incoming.imdbId, incoming.mediaType]
+  );
+  const identity = tmdbIdentity(incoming);
+  return result.rows.find((row) => !identityConflict(row, incoming, identity)) || null;
 }
 
 async function findIdentity(client, incoming) {
+  const movie = await findLooseIdentity(client, incoming);
+  if (!movie) return null;
+  const conflict = identityConflict(movie, incoming, tmdbIdentity(incoming));
+  if (!conflict) return movie;
+  console.warn('[repository] identity candidate rejected provider=' + incoming.provider +
+    ' slug=' + incoming.providerSlug + ' candidate=' + movie.canonical_slug + ' reason=' + conflict);
+  return null;
+}
 
-  if (incoming.imdbId) {
-    const result = await client.query(
-      'SELECT * FROM movies WHERE imdb_id = $1 AND media_type = $2 LIMIT 1',
-      [incoming.imdbId, incoming.mediaType]
-    );
-    if (result.rowCount) return result.rows[0];
-  }
+async function findLooseIdentity(client, incoming) {
+  const byImdb = await findByImdb(client, incoming);
+  if (byImdb) return byImdb;
 
   if (incoming.provider === 'nguonc' && incoming.year && incoming.normalizedOriginalTitle) {
     const season = nguoncSeason({ title: incoming.title, canonical_slug: incoming.providerSlug }) ?? 1;
@@ -200,7 +235,7 @@ async function findIdentity(client, incoming) {
   if (incoming.year && incoming.normalizedOriginalTitle) {
     const result = await client.query(
       'SELECT * FROM movies WHERE normalized_original_title = $1 ' +
-      'AND year = $2 AND media_type = $3 AND tmdb_season_number IS NULL LIMIT 1',
+      'AND year = $2 AND media_type = $3 AND tmdb_season_number IS NULL ORDER BY created_at, id LIMIT 1',
       [incoming.normalizedOriginalTitle, incoming.year, incoming.mediaType]
     );
     if (result.rowCount) return result.rows[0];
@@ -209,7 +244,7 @@ async function findIdentity(client, incoming) {
   if (incoming.year && incoming.normalizedTitle) {
     const result = await client.query(
       'SELECT * FROM movies WHERE normalized_title = $1 ' +
-      'AND year = $2 AND media_type = $3 AND tmdb_season_number IS NULL LIMIT 1',
+      'AND year = $2 AND media_type = $3 AND tmdb_season_number IS NULL ORDER BY created_at, id LIMIT 1',
       [incoming.normalizedTitle, incoming.year, incoming.mediaType]
     );
     if (result.rowCount) return result.rows[0];
@@ -217,7 +252,7 @@ async function findIdentity(client, incoming) {
 
   if (!incoming.year) return null;
   const candidates = await client.query(
-    'SELECT * FROM movies WHERE year = $1 AND media_type = $2 AND tmdb_season_number IS NULL LIMIT 100',
+    'SELECT * FROM movies WHERE year = $1 AND media_type = $2 AND tmdb_season_number IS NULL ORDER BY created_at, id LIMIT 100',
     [incoming.year, incoming.mediaType]
   );
   return candidates.rows.find((candidate) => (
@@ -366,7 +401,33 @@ function sourceFingerprint(source) {
   return JSON.stringify([source.provider_slug, source.priority, source.availability, source.metadata, source.streams, source.provider_updated_at]);
 }
 
-export async function upsertCanonical(incoming) {
+/**
+ * Deletes the summary source (provider_movie_id = provider_slug) under `slug` and hides its movie
+ * when no source is left (hidden, not deleted: user rows stay). Returns the hidden canonical slugs.
+ */
+async function dropSummarySource(client, provider, slug) {
+  const dropped = await client.query(
+    'DELETE FROM movie_provider_sources WHERE provider=$1 AND provider_slug=$2 AND provider_movie_id=$2 RETURNING movie_id',
+    [provider, slug]
+  );
+  if (!dropped.rows.length) return [];
+  const hidden = await client.query(
+    "UPDATE movies m SET catalog_state='unavailable', updated_at=now() WHERE m.id = ANY($1::uuid[]) " +
+    "AND m.catalog_state <> 'unavailable' " +
+    'AND NOT EXISTS (SELECT 1 FROM movie_provider_sources s WHERE s.movie_id = m.id) RETURNING m.canonical_slug',
+    [dropped.rows.map((row) => row.movie_id)]
+  );
+  console.warn('[repository] dropped summary source provider=' + provider + ' slug=' + slug +
+    ' hidden=' + (hidden.rows.map((row) => row.canonical_slug).join(',') || '-'));
+  return hidden.rows.map((row) => row.canonical_slug);
+}
+
+/**
+ * `relocate`: ignore the row the record is attached to now and pick its row afresh (strong
+ * identity, then title identity). The catalog audit uses it to move a record off a row of
+ * another season; the ON CONFLICT below then re-points the source.
+ */
+export async function upsertCanonical(incoming, { relocate = false } = {}) {
   if (!incoming.providerMovieId || !incoming.providerSlug) {
     throw new Error('Provider movie identity is incomplete');
   }
@@ -389,15 +450,27 @@ export async function upsertCanonical(incoming) {
       [incoming.provider, incoming.providerSlug]
     )).rows[0];
     const reconciled = reconcileSourceIdentity(incoming, existingBySlug);
+    const hiddenSlugs = [];
     if (reconciled.rekeyFrom) {
-      await client.query(
-        'UPDATE movie_provider_sources SET provider_movie_id=$3, updated_at=now() ' +
-        'WHERE provider=$1 AND provider_movie_id=$2',
-        [incoming.provider, reconciled.rekeyFrom, reconciled.providerMovieId]
-      );
+      const holder = (await client.query(
+        'SELECT 1 FROM movie_provider_sources WHERE provider=$1 AND provider_movie_id=$2 LIMIT 1',
+        [incoming.provider, reconciled.providerMovieId]
+      )).rows[0];
+      if (holder && reconciled.rekeyFrom === incoming.providerSlug) {
+        // Provider renamed the slug and keeps the id: the row under the new slug is a summary
+        // (id = slug) written while its detail was 404, the real id still sits on the old slug's
+        // row. Drop the summary so the ON CONFLICT below re-slugs the real row.
+        hiddenSlugs.push(...await dropSummarySource(client, incoming.provider, incoming.providerSlug));
+      } else {
+        await client.query(
+          'UPDATE movie_provider_sources SET provider_movie_id=$3, updated_at=now() ' +
+          'WHERE provider=$1 AND provider_movie_id=$2',
+          [incoming.provider, reconciled.rekeyFrom, reconciled.providerMovieId]
+        );
+      }
     }
     incoming = { ...incoming, providerMovieId: reconciled.providerMovieId };
-    const sourceMovie = await findBySource(client, incoming);
+    const sourceMovie = relocate ? null : await findBySource(client, incoming);
     const strongIdentityMovie = await findStrongIdentity(client, incoming);
     const identity = tmdbIdentity(incoming);
     const sourceMatchesIdentity = !sourceMovie || !identity || (
@@ -412,10 +485,11 @@ export async function upsertCanonical(incoming) {
       [incoming.provider, incoming.providerMovieId]
     );
     const previousSource = previousSourceResult.rows[0] || null;
+    const existed = Boolean(movie);
     movie = movie
       ? await updateMovie(client, movie, incoming)
       : await insertMovie(client, await withoutTakenImdb(client, incoming));
-    movie = (await persistTmdbIdentity(client, movie.id, incoming)) || movie;
+    movie = (await persistTmdbIdentity(client, movie, incoming, existed)) || movie;
 
     await client.query(
       'INSERT INTO movie_provider_sources (' +
@@ -426,7 +500,7 @@ export async function upsertCanonical(incoming) {
       'movie_id=EXCLUDED.movie_id, provider_slug=EXCLUDED.provider_slug, ' +
       'priority=EXCLUDED.priority, availability=true, metadata=EXCLUDED.metadata, ' +
       'streams=EXCLUDED.streams, provider_updated_at=EXCLUDED.provider_updated_at, ' +
-      'last_success_at=now(), last_seen_at=now(), not_found_count=0, first_not_found_at=NULL, updated_at=now()',
+      'last_success_at=now(), last_seen_at=now(), not_found_count=0, first_not_found_at=NULL, stale_next_check_at=NULL, updated_at=now()',
       [
         movie.id,
         incoming.provider,
@@ -445,7 +519,7 @@ export async function upsertCanonical(incoming) {
     const changed = !previousFingerprint || previousFingerprint !== movieFingerprint(movie) ||
       sourceFingerprint(previousSource) !== sourceFingerprint(currentSourceResult.rows[0]);
     await client.query('COMMIT');
-    return { movie, changed };
+    return { movie, changed, hiddenSlugs };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -523,6 +597,17 @@ export async function healImageSourcesFromAlternate(batchSize = 1000) {
     cursor = rows.rows[rows.rows.length - 1].id;
   }
   return changed;
+}
+
+/** Slugs among `slugs` whose stored source of `provider` has no stream (a summary row). */
+export async function listStreamlessSourceSlugs(provider, slugs) {
+  if (!slugs.length) return [];
+  const result = await pool.query(
+    'SELECT provider_slug FROM movie_provider_sources WHERE provider=$1 AND provider_slug = ANY($2::text[]) ' +
+    'AND jsonb_array_length(streams) = 0',
+    [provider, slugs]
+  );
+  return result.rows.map((row) => row.provider_slug);
 }
 
 export async function listStoredSourceStates(provider, slugs) {
@@ -794,6 +879,116 @@ export async function recordTmdbCreditsFailure(mediaType, tmdbId, status, messag
     'status=EXCLUDED.status, last_error=EXCLUDED.last_error, fetched_at=now()',
     [mediaType, tmdbId, allowed, String(message || 'unknown error').slice(0, 500)]
   );
+}
+
+/**
+ * Ready catalog rows with a verified TMDB identity whose reviews are missing or
+ * due. Same identity rule as `creditIdentity`: provider tmdb_id, else a
+ * cast-verified match, never a guessed lookup id. Never-fetched rows first,
+ * then oldest check. `reviews_next_retry_at` is the only gate, so a failed
+ * fetch waits out the retry window without losing its place in the queue.
+ */
+export async function listTmdbReviewCandidates(limit = config.tmdbReviewsLimit) {
+  const result = await pool.query(
+    'SELECT id, canonical_slug, media_type, tmdb_id FROM (' +
+    '  SELECT m.id, m.canonical_slug, m.tmdb_media_type AS media_type, m.tmdb_id, ' +
+    '         m.reviews_checked_at, m.reviews_next_retry_at, m.catalog_sort_at FROM movies m ' +
+    "  WHERE m.catalog_state='ready' AND m.tmdb_id IS NOT NULL AND m.tmdb_media_type IN ('movie','tv') " +
+    '  UNION ALL ' +
+    '  SELECT m.id, m.canonical_slug, m.tmdb_match_media_type, m.tmdb_match_id, ' +
+    '         m.reviews_checked_at, m.reviews_next_retry_at, m.catalog_sort_at FROM movies m ' +
+    "  WHERE m.catalog_state='ready' AND m.tmdb_id IS NULL AND m.tmdb_match_status='verified' " +
+    "    AND m.tmdb_match_media_type IN ('movie','tv') AND m.tmdb_match_id > 0" +
+    ') c ' +
+    'WHERE c.reviews_next_retry_at IS NULL OR c.reviews_next_retry_at <= now() ' +
+    'ORDER BY c.reviews_checked_at ASC NULLS FIRST, c.catalog_sort_at DESC NULLS LAST LIMIT $1',
+    [Math.max(1, Math.floor(limit))]
+  );
+  return result.rows;
+}
+
+/**
+ * Replace one catalog row's reviews with a fresh fetch, in one transaction:
+ * upsert by tmdb_review_id, delete what TMDB no longer lists, then stamp the
+ * checked/next-retry marks. An empty list still stamps them. Returns whether
+ * the visible set changed, so the worker only invalidates real changes (the
+ * time-decayed score alone does not count).
+ */
+export async function recordTmdbReviews(movieId, reviews, options = {}) {
+  const refreshMs = options.refreshMs ?? config.tmdbReviewsRefreshMs;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const existing = await client.query(
+      'SELECT tmdb_review_id, content_hash FROM movie_reviews WHERE movie_id=$1 FOR UPDATE',
+      [movieId]
+    );
+    const before = new Map(existing.rows.map((row) => [row.tmdb_review_id, row.content_hash]));
+    let changed = false;
+    for (const review of reviews) {
+      if (before.get(review.tmdbReviewId) !== review.contentHash) changed = true;
+      await client.query(
+        'INSERT INTO movie_reviews (movie_id, tmdb_review_id, author, author_username, rating, content, ' +
+        'tmdb_created_at, tmdb_url, has_spoiler, score, content_hash, updated_at) ' +
+        'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,now()) ' +
+        'ON CONFLICT (movie_id, tmdb_review_id) DO UPDATE SET ' +
+        'author=EXCLUDED.author, author_username=EXCLUDED.author_username, rating=EXCLUDED.rating, ' +
+        'content=EXCLUDED.content, tmdb_created_at=EXCLUDED.tmdb_created_at, tmdb_url=EXCLUDED.tmdb_url, ' +
+        'has_spoiler=EXCLUDED.has_spoiler, score=EXCLUDED.score, content_hash=EXCLUDED.content_hash, updated_at=now()',
+        [
+          movieId, review.tmdbReviewId, review.author, review.authorUsername, review.rating,
+          review.content, review.createdAt, review.url, review.hasSpoiler, review.score, review.contentHash
+        ]
+      );
+    }
+    const keep = reviews.map((review) => review.tmdbReviewId);
+    const removed = await client.query(
+      'DELETE FROM movie_reviews WHERE movie_id=$1 AND NOT (tmdb_review_id = ANY($2::text[]))',
+      [movieId, keep]
+    );
+    if (removed.rowCount) changed = true;
+    await client.query(
+      'UPDATE movies SET reviews_checked_at=now(), ' +
+      "reviews_next_retry_at=now() + ($2::bigint * interval '1 millisecond') WHERE id=$1",
+      [movieId, refreshMs]
+    );
+    await client.query('COMMIT');
+    return { changed, count: reviews.length };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * A failed fetch: keep the stored reviews (stale beats empty) and only push
+ * the next attempt out by the retry window. reviews_checked_at is untouched.
+ */
+export async function recordTmdbReviewsFailure(movieId, options = {}) {
+  const retryMs = options.retryMs ?? config.tmdbReviewsRetryMs;
+  await pool.query(
+    "UPDATE movies SET reviews_next_retry_at=now() + ($2::bigint * interval '1 millisecond') WHERE id=$1",
+    [movieId, retryMs]
+  );
+}
+
+/** Every stored review of one catalog row; ordering is the caller's job. */
+export async function reviewsForMovie(movieId) {
+  const result = await pool.query(
+    'SELECT id, author, rating, content, tmdb_created_at AS "createdAt", tmdb_url AS url, ' +
+    'has_spoiler AS "hasSpoiler", score ' +
+    'FROM movie_reviews WHERE movie_id=$1',
+    [movieId]
+  );
+  return result.rows;
+}
+
+/** Canonical slug, provider slug or merge alias to the catalog row id. */
+export async function findMovieIdBySlug(slug) {
+  const found = await findMovie(slug);
+  return found ? found.movie.id : null;
 }
 
 /**
@@ -1265,6 +1460,7 @@ export async function listStaleSources(providers, olderThanMs, limit) {
     'SELECT id, movie_id, provider, provider_slug, not_found_count, first_not_found_at FROM movie_provider_sources ' +
     'WHERE availability AND provider = ANY($1::text[]) ' +
     "AND last_success_at < now() - ($2::bigint * interval '1 millisecond') " +
+    'AND (stale_next_check_at IS NULL OR stale_next_check_at <= now()) ' +
     'ORDER BY last_success_at ASC LIMIT $3',
     [providers, olderThanMs, Math.max(1, Math.floor(limit))]
   );
@@ -1287,6 +1483,14 @@ export async function recordSourceNotFound(id, minGapMs) {
   return result.rows[0] || null;
 }
 
+/** Push a stale source back so a failed refresh does not hold the head of the stale lane. */
+export async function deferStaleSource(id, delayMs) {
+  await pool.query(
+    "UPDATE movie_provider_sources SET stale_next_check_at = now() + ($2::bigint * interval '1 millisecond') WHERE id=$1",
+    [id, Math.max(0, Math.floor(delayMs))]
+  );
+}
+
 export async function markSourceUnavailable(id) {
   const result = await pool.query(
     'UPDATE movie_provider_sources SET availability=false, updated_at=now() WHERE id=$1 AND availability ' +
@@ -1294,6 +1498,35 @@ export async function markSourceUnavailable(id) {
     [id]
   );
   return result.rows[0]?.canonical_slug || null;
+}
+
+/**
+ * Hard-delete a movie once no available source is left (stale lane, mode apply).
+ * Cascades to its sources, aliases, reviews and user favorites/history/progress.
+ * Returns the deleted canonical slug, or null when a source is still available.
+ */
+export async function deleteMovieIfNoAvailableSource(movieId) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query('SELECT canonical_slug FROM movies WHERE id=$1 FOR UPDATE', [movieId]);
+    const slug = locked.rows[0]?.canonical_slug;
+    const available = slug && await client.query(
+      'SELECT 1 FROM movie_provider_sources WHERE movie_id=$1 AND availability LIMIT 1', [movieId]
+    );
+    if (!slug || available.rowCount > 0) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+    await client.query('DELETE FROM movies WHERE id=$1', [movieId]);
+    await client.query('COMMIT');
+    return slug;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 /** Count of `movieIds` that would have no available source once `excludeSourceIds` are gone (log-only). */
@@ -1304,6 +1537,16 @@ export async function countMoviesWithoutAvailableSource(movieIds, excludeSourceI
     'AND NOT EXISTS (SELECT 1 FROM movie_provider_sources s WHERE s.movie_id=m.id AND s.availability ' +
     'AND s.id <> ALL($2::bigint[]))',
     [movieIds, excludeSourceIds]
+  );
+  return result.rows[0].n;
+}
+
+/** Stale sources currently pushed back by the stale lane (log-only). */
+export async function countDeferredStale(providers, olderThanMs) {
+  const result = await pool.query(
+    'SELECT count(*)::int AS n FROM movie_provider_sources WHERE availability AND provider = ANY($1::text[]) ' +
+    "AND last_success_at < now() - ($2::bigint * interval '1 millisecond') AND stale_next_check_at > now()",
+    [providers, olderThanMs]
   );
   return result.rows[0].n;
 }

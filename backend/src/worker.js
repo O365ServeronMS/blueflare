@@ -7,11 +7,12 @@ import {
 } from './cache.js';
 import { config } from './config.js';
 import { mapLimit } from './concurrency.js';
+import { syncTmdbReviews } from './tmdbReviewsSync.js';
 import { closeDatabase, migrate } from './db.js';
 import { revalidateFrontend } from './frontendRevalidation.js';
 import { normalizeKkphim, normalizeNguonc } from './normalize.js';
 import { collectHeroTrending } from './heroTrending.js';
-import { unchangedSlugs } from './syncSkip.js';
+import { allowSummaryFallback, unchangedSlugs } from './syncSkip.js';
 import { KkphimProvider } from './providers/KkphimProvider.js';
 import { NguoncProvider } from './providers/NguoncProvider.js';
 import {
@@ -46,15 +47,19 @@ import {
   resetCompletedCheckpoint,
   listStaleSources,
   recordSourceNotFound,
+  deleteMovieIfNoAvailableSource,
   markSourceUnavailable,
   countMoviesWithoutAvailableSource,
   countUnseenSince,
+  deferStaleSource,
+  countDeferredStale,
   countMdblistOverdue,
   withHeroTrendingRefreshLock,
   getMovieInvalidationDimensions,
   getMdblistBackfillCursor,
   saveMdblistBackfillCursor,
   listStoredSourceStates,
+  listStreamlessSourceSlugs,
   healImageSourcesFromItems,
   healImageSourcesFromAlternate,
   loadImageHostHealth,
@@ -71,6 +76,12 @@ import { deadImageHosts, setLearnedDeadHosts } from './imageHostRegistry.js';
 import { probeUrl } from './imageHostHealth.js';
 import { runImageHostCheck } from './imageHostCheck.js';
 import { findCastVerifiedMatch } from './tmdbMatch.js';
+import { refreshTmdbAiMatches } from './tmdbMatchAiSync.js';
+import { aiLoopEnabled, runTmdbMatchAiLoop } from './tmdbMatchAiLoop.js';
+import { catalogLock, runCatalogAuditLoop } from './catalogAudit.js';
+import { getAi } from './ai/index.js';
+import { promoteVerifiedMatches } from './tmdbIdentity.js';
+import { refreshSeasonInference } from './tmdbSeasonInferSync.js';
 import { backfillMdblistRatings, formatMdblistStats, syncMdblistRatings } from './mdblistRatingsSync.js';
 import {
   fetchTmdbCredits,
@@ -81,6 +92,7 @@ import {
   searchTmdbImagesByTitle
 } from './tmdb.js';
 import { buildHome, buildList } from './viewmodels.js';
+import { reviewsInvalidationKeys } from './reviewOrder.js';
 import { runWorkerLoop } from './workerLoop.js';
 
 const providers = [new NguoncProvider(), new KkphimProvider()];
@@ -124,6 +136,9 @@ async function syncPage(provider, page) {
   const stored = await listStoredSourceStates(provider.name, items.map((item) => item.slug));
   const unchanged = unchangedSlugs(items, stored);
   const hasGoodSource = new Set(stored.map((row) => row.provider_slug));
+  const streamless = new Set(provider.name === 'nguonc'
+    ? await listStreamlessSourceSlugs(provider.name, items.map((item) => item.slug))
+    : []);
   // Unchanged items are skipped below, so this is what keeps their last_seen_at fresh.
   await touchSourcesSeen(provider.name, items.map((item) => item.slug)).catch((error) => {
     console.warn('[worker] ' + provider.name + ' touch last_seen_at failed', error.message);
@@ -144,13 +159,13 @@ async function syncPage(provider, page) {
         '[worker] ' + provider.name + ' detail failed for ' + item.slug,
         error.message
       );
-      // Fallback tóm tắt không có stream: không được ghi đè nguồn đã có dữ liệu tốt.
-      if (hasGoodSource.has(item.slug)) return;
+      if (!allowSummaryFallback(provider.name, item.slug, { goodSlugs: hasGoodSource, streamlessSlugs: streamless })) return;
       normalized = summaryFallback(provider, item);
     }
     try {
       const result = await upsertCanonical(normalized);
       if (result.changed) changedSlugs.push(result.movie.canonical_slug);
+      changedSlugs.push(...(result.hiddenSlugs ?? []));
       imported += 1;
     } catch (error) {
       failed += 1;
@@ -292,8 +307,11 @@ async function refreshStaleSourcesPass() {
       upsert: upsertCanonical,
       recordNotFound: recordSourceNotFound,
       markUnavailable: markSourceUnavailable,
+      deleteIfNoSource: deleteMovieIfNoAvailableSource,
       countNoSource: countMoviesWithoutAvailableSource,
-      countUnseen: countUnseenSince
+      countUnseen: countUnseenSince,
+      defer: deferStaleSource,
+      countDeferred: countDeferredStale
     },
     settings: {
       staleMs: config.staleSourceDays * 24 * 60 * 60 * 1000,
@@ -805,10 +823,47 @@ async function syncCycle() {
     });
   }
   if (!stopping) {
+    ratingChangedSlugs.push(...await syncTmdbReviews().catch((error) => {
+      console.warn('[worker] tmdb reviews pass failed', error.message);
+      return [];
+    }));
+  }
+  if (!stopping) {
     ratingChangedSlugs.push(...await refreshTmdbMatches().catch((error) => {
       console.warn('[worker] tmdb match pass failed', error.message);
       return [];
     }));
+  }
+  // With the loop on, its own wake-ups spend the OpenRouter budget; the two never run the same pass.
+  if (!stopping && !aiLoopEnabled(config)) {
+    ratingChangedSlugs.push(...await refreshTmdbAiMatches().catch((error) => {
+      console.warn('[worker] tmdb ai match pass failed', error.message);
+      return [];
+    }));
+  }
+  // Dry-run is the report script's job: it cannot page, so every cycle would replay the same batch.
+  if (!stopping && config.tmdbIdentityMode === 'apply') {
+    const promoted = await promoteVerifiedMatches().catch((error) => {
+      console.warn('[worker] tmdb identity promotion failed', error.message);
+      return null;
+    });
+    if (promoted?.checked) {
+      console.log('[worker] tmdb identity promote checked=' + promoted.checked + ' assigned=' + promoted.assigned +
+        ' merged=' + promoted.merged + ' blocked=' + promoted.blocked + ' conflict=' + promoted.conflict);
+      ratingChangedSlugs.push(...promoted.slugs);
+    }
+  }
+  if (!stopping && config.tmdbSeasonInferMode !== 'off') {
+    const inferred = await refreshSeasonInference().catch((error) => {
+      console.warn('[worker] tmdb season infer failed', error.message);
+      return null;
+    });
+    if (inferred?.checked) {
+      console.log('[worker] tmdb season infer mode=' + inferred.mode + ' checked=' + inferred.checked + ' assigned=' + inferred.assigned +
+        ' merged=' + inferred.merged + ' blocked=' + inferred.blocked + ' reasons=' + JSON.stringify(inferred.reasons) +
+        ' planned=' + inferred.planned);
+      ratingChangedSlugs.push(...inferred.slugs);
+    }
   }
   if (!stopping && config.tmdbMatchEnabled) {
     const corrected = await correctGuessedLookupIds().catch((error) => {
@@ -847,6 +902,9 @@ async function invalidateForSlugs(changedSlugs) {
   }
   for (const movieSlug of changedSlugs) keys.push('movie:' + movieSlug);
   for (const movieSlug of changedSlugs) keys.push('recommendations:' + movieSlug);
+  // Drop the review pages clients actually request (limit 2 from the UI, 10 as the API default);
+  // deeper pages simply expire on their 60s TTL.
+  for (const movieSlug of changedSlugs) keys.push(...reviewsInvalidationKeys(movieSlug));
   for (const movie of changedMovies) {
     for (const field of [movie.genres, movie.countries]) {
       for (const item of Array.isArray(field) ? field : []) {
@@ -977,12 +1035,38 @@ function stop(signal) {
 process.on('SIGTERM', () => stop('SIGTERM'));
 process.on('SIGINT', () => stop('SIGINT'));
 
+// Read the AI env once at startup: a broken setting (LLM_BASE_URL without LLM_API_KEY) fails here, loudly,
+// and deprecated names print their warning once instead of on the first AI call.
+getAi();
+
+let aiLoop = null;
+function startTmdbMatchAiLoop() {
+  if (aiLoop || !aiLoopEnabled(config)) return;
+  aiLoop = runTmdbMatchAiLoop({
+    signal: stopController.signal,
+    onChanged: (slugs) => invalidateForSlugs(slugs)
+  }).catch((error) => console.error('[worker] tmdb ai match loop stopped unexpectedly', error));
+}
+
+// Weekly catalog audit (fifth loop). Its writes share catalogLock with syncCycle, so they never overlap a sync.
+let auditLoop = null;
+function startCatalogAuditLoop() {
+  if (auditLoop || config.catalogAuditMode === 'off') return;
+  auditLoop = runCatalogAuditLoop({
+    signal: stopController.signal,
+    providers: new Map(providers.map((provider) => [provider.name.toLowerCase(), provider])),
+    upsert: upsertCanonical,
+    onChanged: (slugs) => invalidateForSlugs(slugs)
+  }).catch((error) => console.error('[worker] catalog audit loop stopped unexpectedly', error));
+}
+
 try {
   await runWorkerLoop({
-    initialize: migrate,
+    // The loop needs the migrated schema (ai_quota_ledger); it is started once, after the first successful migrate.
+    initialize: async () => { await migrate(); startTmdbMatchAiLoop(); startCatalogAuditLoop(); },
     runCycle: async () => {
       await refreshHeroTrendingIfDue();
-      if (!stopping) await syncCycle();
+      if (!stopping) await catalogLock.run(syncCycle);
     },
     writeHeartbeat: writeWorkerHeartbeat,
     intervalMs: config.syncIntervalMs,
@@ -997,6 +1081,9 @@ try {
 } finally {
   // A timed-out cycle can still hold a pooled client or a wedged Valkey socket,
   // which would stall a graceful close forever. Bound it, then exit.
+  // The loop stops after its current request (the signal aborts an in-flight AI call); bound the wait.
+  const loops = [aiLoop, auditLoop].filter(Boolean);
+  if (loops.length) await Promise.race([Promise.allSettled(loops), new Promise((resolve) => setTimeout(resolve, 5000).unref())]);
   await Promise.race([
     Promise.allSettled([closeCache(), closeDatabase()]),
     new Promise((resolve) => setTimeout(resolve, 5000).unref())

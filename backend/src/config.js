@@ -80,14 +80,50 @@ export const config = Object.freeze({
   tmdbCreditsRefreshMs: integer('TMDB_CREDITS_REFRESH_MS', 90 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
   tmdbCreditsRetryMs: integer('TMDB_CREDITS_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
 
-  // Cast-verified TMDB identity for rows the provider gave no tmdb_id. Stored in
-  // tmdb_match_*, never in tmdb_id. Off by default: it costs ~7 TMDB calls per row.
+  // TMDB user reviews for the detail page, per catalog row with a verified TMDB
+  // identity. Plain text only; spoiler flag and score are computed at write time.
+  tmdbReviewsEnabled: boolean('TMDB_REVIEWS_ENABLED', true),
+  tmdbReviewsLimit: integer('TMDB_REVIEWS_LIMIT', 200, 1),
+  tmdbReviewsConcurrency: integer('TMDB_REVIEWS_CONCURRENCY', 3, 1),
+  tmdbReviewsRefreshMs: integer('TMDB_REVIEWS_REFRESH_MS', 7 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
+  tmdbReviewsRetryMs: integer('TMDB_REVIEWS_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
+  tmdbReviewsMaxPerMovie: integer('TMDB_REVIEWS_MAX_PER_MOVIE', 40, 1),
+  // Score 0-100 = rating*10 (neutral 50 when unrated), length and recency parts.
+  reviewScore: Object.freeze({
+    ratingWeight: 0.6,
+    lengthWeight: 0.25,
+    recencyWeight: 0.15,
+    lengthCap: 1500,
+    monthlyDecay: 0.95,
+    neutralRating: 50
+  }),
+
   // NguonC-only rows folded into the KKPhim row of the same work: off | dry-run | apply.
   mergeDuplicatesMode: ['off', 'dry-run', 'apply'].includes(process.env.MERGE_DUPLICATES_MODE)
     ? process.env.MERGE_DUPLICATES_MODE
-    : 'off',
+    : 'apply',
   mergeAlertPending: integer('MERGE_ALERT_PENDING', 200, 1),
   mergeBatchLimit: integer('MERGE_BATCH_LIMIT', 50, 1),
+  // TMDB identity promotion: cast-verified tmdb_match_* rows become real tmdb_id (source 'inferred'),
+  // folding into the row that already holds the identity. off | dry-run | apply.
+  tmdbIdentityMode: ['off', 'dry-run', 'apply'].includes(process.env.TMDB_IDENTITY_MODE)
+    ? process.env.TMDB_IDENTITY_MODE
+    : 'off',
+  tmdbIdentityPromoteBatch: integer('TMDB_IDENTITY_PROMOTE_BATCH', 200, 1),
+  // Season of tv rows whose TMDB identity is known but whose season is not (tmdbSeasonInfer.js): off | dry-run | apply.
+  tmdbSeasonInferMode: ['off', 'dry-run', 'apply'].includes(process.env.TMDB_SEASON_INFER_MODE)
+    ? process.env.TMDB_SEASON_INFER_MODE
+    : 'off',
+  tmdbSeasonInferBatch: integer('TMDB_SEASON_INFER_BATCH', 100, 1),
+  // Weekly catalog audit (catalogAudit.js, fifth worker loop): off | dry-run (log proposals only) | apply.
+  catalogAuditMode: ['off', 'dry-run', 'apply'].includes(process.env.CATALOG_AUDIT_MODE) ? process.env.CATALOG_AUDIT_MODE : 'dry-run',
+  // Weekly slot in Vietnam time (UTC+7, no DST): day 0 = Sunday, hour 0-23. A missed slot is caught up at start.
+  catalogAuditDay: Math.min(6, integer('CATALOG_AUDIT_DAY', 0, 0)),
+  catalogAuditHour: Math.min(23, integer('CATALOG_AUDIT_HOUR', 3, 0)),
+  // Groups per model request (token budget caps it too) and the most actions one run may write.
+  catalogAuditBatch: integer('CATALOG_AUDIT_BATCH', 8, 1),
+  catalogAuditBatchTokens: integer('CATALOG_AUDIT_BATCH_TOKENS', 16000, 1000),
+  catalogAuditMaxActions: integer('CATALOG_AUDIT_MAX_ACTIONS', 500, 1),
   tmdbMatchEnabled: boolean('TMDB_MATCH_ENABLED', false),
   tmdbMatchLimit: integer('TMDB_MATCH_LIMIT', 60, 1),
   tmdbMatchConcurrency: integer('TMDB_MATCH_CONCURRENCY', 2, 1),
@@ -95,6 +131,27 @@ export const config = Object.freeze({
   tmdbMatchRetryMs: integer('TMDB_MATCH_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
   // Primary-country slugs left unmatched on purpose (cast names do not transliterate).
   tmdbMatchSkipCountries: csv('TMDB_MATCH_SKIP_COUNTRIES', 'trung-quoc,hong-kong,nhat-ban,han-quoc,thai-lan'),
+  // AI candidate ranking for TMDB matching (role MATCH of src/ai: models, keys, timeout).
+  tmdbMatchAiEnabled: boolean('TMDB_MATCH_AI_ENABLED', false),
+  // Films are packed into one request until either limit.
+  tmdbMatchAiBatchTokens: integer('TMDB_MATCH_AI_BATCH_TOKENS', 24000, 1000),
+  tmdbMatchAiBatchMax: integer('TMDB_MATCH_AI_BATCH_MAX', 20, 1),
+  // Reasoning tokens per request: batches of rows with a cast (tier 1) and without (tier 2, name+year only). 0 = reasoning off.
+  tmdbMatchAiThinkT1: integer('TMDB_MATCH_AI_THINK_T1', 0, 0),
+  tmdbMatchAiThinkT2: integer('TMDB_MATCH_AI_THINK_T2', 4096, 0),
+  // Worker pass that applies the ranking: off | dry-run (audit rows only) | apply (assigns tmdb_id).
+  tmdbMatchAiMode: ['off', 'dry-run', 'apply'].includes(process.env.TMDB_MATCH_AI_MODE) ? process.env.TMDB_MATCH_AI_MODE : 'dry-run',
+  tmdbMatchAiLimit: integer('TMDB_MATCH_AI_LIMIT', 100, 1),
+  tmdbMatchAiRetryMs: integer('TMDB_MATCH_AI_RETRY_MS', 14 * 24 * 60 * 60 * 1000, 60 * 1000),
+  tmdbMatchAiErrorRetryMs: integer('TMDB_MATCH_AI_ERROR_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
+  // Own background loop (tmdbMatchAiLoop.js) spends the daily quota; false puts the pass back into the sync cycle.
+  tmdbMatchAiLoop: boolean('TMDB_MATCH_AI_LOOP', true),
+  tmdbMatchAiLoopMs: integer('TMDB_MATCH_AI_LOOP_MS', 60 * 1000, 5000),
+  // Pause between two packs while the backlog lasts (the rotation itself spaces requests per model).
+  tmdbMatchAiWorkedMs: integer('TMDB_MATCH_AI_WORKED_MS', 2000, 0),
+  // Share of the daily requests kept for new films and retries; the old backlog may not touch it.
+  // A film is "new" for the reserve this long after it was first seen.
+  tmdbMatchAiFreshMs: integer('TMDB_MATCH_AI_FRESH_MS', 3 * 24 * 60 * 60 * 1000, 60 * 1000),
 
   // MDBList supplies both Rotten Tomatoes critic and audience percentages shown
   // on cards. Gated by the key list being non-empty, like TMDB above.
@@ -203,9 +260,10 @@ export const config = Object.freeze({
   sweepCycleDays: integer('SWEEP_CYCLE_DAYS', 14, 0),
   // Stale-source refresh lane: re-fetch detail for sources not upserted for
   // staleSourceDays. Marking unavailable needs mode=apply and two 404s >= 7 days apart.
+  // A failed attempt defers the source (stale_next_check_at), so it never holds the queue.
   staleSourceMode: ['off', 'dry-run', 'apply'].includes(process.env.STALE_SOURCE_MODE)
     ? process.env.STALE_SOURCE_MODE
-    : 'dry-run',
+    : 'apply',
   staleSourceDays: integer('STALE_SOURCE_DAYS', 14, 1),
   staleSourceBatch: integer('STALE_SOURCE_BATCH', 150, 1),
   requestTimeoutMs: integer('REQUEST_TIMEOUT_MS', 15000, 1000),
@@ -214,10 +272,7 @@ export const config = Object.freeze({
   responseCacheTtlSeconds: integer('RESPONSE_CACHE_TTL_SECONDS', 300, 1),
   responseCacheStaleSeconds: integer('RESPONSE_CACHE_STALE_SECONDS', 86400, 1),
   cdnTtlSeconds: integer('CDN_TTL_SECONDS', 300, 1),
-  allowedOrigins: csv(
-    'ALLOWED_ORIGINS',
-    'https://film.bluesia.net,https://phim.bluesia.net'
-  ),
+  allowedOrigins: csv('ALLOWED_ORIGINS', 'https://phim.bluesia.net'),
   // Cache/tag invalidation fan-out after a sync cycle changes canonical rows.
   invalidateListTypes: csv('INVALIDATE_LIST_TYPES', 'phim-moi-cap-nhat,phim-le,phim-bo,hoat-hinh,tv-shows'),
   invalidatePageDepth: integer('INVALIDATE_PAGE_DEPTH', 3, 1),

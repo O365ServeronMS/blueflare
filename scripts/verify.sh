@@ -41,7 +41,35 @@ check_backend() {
     echo "backend/node_modules is missing: run 'npm ci' in backend/ (providers.test.js needs 'pg')."
     return 1
   fi
-  cd backend && node --test
+  # The TEST_DATABASE_URL-gated files run in check_backend_db instead, so nothing here is
+  # skipped; with VERIFY_DB=0 they stay here and their DB tests skip.
+  local files
+  if [[ "${VERIFY_DB:-1}" == 0 ]]; then
+    files=$(ls backend/test/*.test.js)
+  else
+    files=$(grep -L TEST_DATABASE_URL backend/test/*.test.js)
+  fi
+  cd backend && node --test $(sed 's#^backend/##' <<<"$files")
+}
+
+# The tests gated on TEST_DATABASE_URL skip in check_backend. Here they run against a
+# throwaway PostgreSQL container on a loopback port, removed afterwards; production's
+# database is never touched. The files share one database and some TRUNCATE it, so they
+# run one at a time (--test-concurrency=1). VERIFY_DB=0 skips this check.
+check_backend_db() {
+  local name="bf-verify-pg-$$" port files i
+  files=$(grep -l TEST_DATABASE_URL backend/test/*.test.js)
+  trap 'docker rm -f "$name" >/dev/null 2>&1' RETURN
+  docker run -d --rm --name "$name" -e POSTGRES_PASSWORD=verify -e POSTGRES_DB=bf_test \
+    -p 127.0.0.1::5432 --memory 512m "${POSTGRES_IMAGE:-postgres:18.6-trixie}" >/dev/null || return 1
+  for i in $(seq 1 30); do
+    docker exec "$name" pg_isready -U postgres -d bf_test -h 127.0.0.1 >/dev/null 2>&1 && break
+    sleep 1
+  done
+  port=$(docker port "$name" 5432/tcp | head -n1 | sed 's/.*://')
+  [[ -n "$port" ]] || { echo "throwaway postgres did not publish a port"; return 1; }
+  cd backend && TEST_DATABASE_URL="postgres://postgres:verify@127.0.0.1:$port/bf_test" \
+    node --test --test-concurrency=1 $(sed 's#^backend/##' <<<"$files")
 }
 
 # vitest only runs what vitest.config.ts includes; a test file outside those
@@ -60,14 +88,24 @@ check_compose() {
   BLUEFLARE_ENV_FILE="$ROOT/backend/.env.example" docker compose -f infra/compose.yml config --quiet
 }
 
-# Mirrors infra/scripts/apply-env.sh: every key in .env.example must exist in the stack
+# Mirrors infra/scripts/apply-env.sh: every live (uncommented) key in .env.example must exist in the stack
 # .env, or the next deploy aborts. Prints key names only, never values.
 check_env_keys() {
   local key missing=0
   while IFS= read -r key; do
     grep -qE "^${key}=" "$STACK_ENV" || { echo "missing from $STACK_ENV: $key"; missing=1; }
-  done < <(grep -oE '^[A-Z_]+=' backend/.env.example | tr -d '=' | sort -u)
+  done < <(grep -oE '^[A-Z][A-Z_0-9]*=' backend/.env.example | tr -d '=' | sort -u)
   return "$missing"
+}
+
+# Stack .env keys that backend/.env.example does not document (neither as a live
+# nor as a commented `# KEY=` line) are dead: a removed feature or a typo. Names only.
+stray_env_keys() {
+  local key stray=()
+  while IFS= read -r key; do
+    grep -qE "^#? ?${key}=" backend/.env.example || stray+=("$key")
+  done < <(grep -oE '^[A-Z][A-Z_0-9]*=' "$STACK_ENV" | tr -d '=' | sort -u)
+  ((${#stray[@]} == 0)) || printf '%s\n' "${stray[*]}"
 }
 
 # shellcheck is not installed on the VPS; bash -n still catches the syntax
@@ -135,8 +173,14 @@ run whitespace git diff --check HEAD
 
 if touches '^backend/'; then
   run backend check_backend
+  if [[ "${VERIFY_DB:-1}" == 0 ]]; then
+    skip backend-db "VERIFY_DB=0"
+  else
+    run backend-db check_backend_db
+  fi
 else
   skip backend "no backend/ changes"
+  skip backend-db "no backend/ changes"
 fi
 
 if touches '^frontend/'; then
@@ -166,6 +210,11 @@ elif [[ ! -r "$STACK_ENV" ]]; then
   skip env-keys "$STACK_ENV not readable"
 else
   run env-keys check_env_keys
+fi
+
+if [[ -r "$STACK_ENV" ]] && stray=$(stray_env_keys) && [[ -n "$stray" ]]; then
+  printf 'WARN  %-13s        in the stack .env but not in .env.example: %s\n' env-stray "$stray"
+  warn=$((warn + 1))
 fi
 
 # The smoke test probes the deployed containers, not the working tree.

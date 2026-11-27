@@ -455,6 +455,10 @@ availability, raw metadata, streams, and success timestamps.
 A source already attached to a row stays on it: the upsert never re-points it through the
 identity lookup. The upsert only fills an empty TMDB identity (or the empty season of the same
 tv id), never overwrites one, and skips pinned rows, type conflicts and tuples another row holds.
+The upsert never fills an imdb_id another season-less row of the same media type holds. When a
+media_type change would make the row's own imdb_id collide on `movies_imdb_identity_idx`, the
+upsert clears that imdb_id (warn `[repository] imdb … dropped on type change`) instead of failing
+the sync every cycle; the id stays in the source metadata.
 
 ### Provider TMDB/IMDb ids
 

@@ -335,27 +335,40 @@ async function insertMovie(client, incoming) {
 async function withoutTakenImdb(client, incoming) {
   if (!incoming.imdbId) return incoming;
   const owner = await client.query(
-    'SELECT 1 FROM movies WHERE imdb_id = $1 AND media_type = $2 LIMIT 1',
+    'SELECT 1 FROM movies WHERE imdb_id = $1 AND media_type = $2 AND tmdb_season_number IS NULL LIMIT 1',
     [incoming.imdbId, incoming.mediaType]
   );
   return owner.rowCount ? { ...incoming, imdbId: null } : incoming;
 }
 
-// Filling imdb_id on an existing row: movies_imdb_identity_idx allows one season-less row per
-// imdb id and type, so a filled id another such row owns is left out (the provider pass reports it).
-async function imdbFillAllowed(client, current, imdbId) {
-  if (!imdbId || imdbId === current.imdb_id) return true;
-  if (current.tmdb_season_number !== null && current.tmdb_season_number !== undefined) return true;
+// movies_imdb_identity_idx allows one season-less row per (imdb_id, media_type). The UPDATE writes
+// the merged media_type, so the owner is looked up under that type, also when the imdb id itself is
+// unchanged but the type flips (a provider calling a tv row a movie). Returns the owner's slug.
+async function imdbOwnerSlug(client, current, imdbId, mediaType) {
+  if (!imdbId) return null;
+  if (imdbId === current.imdb_id && mediaType === current.media_type) return null;
+  if (current.tmdb_season_number !== null && current.tmdb_season_number !== undefined) return null;
   const owner = await client.query(
-    'SELECT 1 FROM movies WHERE imdb_id=$1 AND media_type=$2 AND tmdb_season_number IS NULL AND id<>$3 LIMIT 1',
-    [imdbId, current.media_type, current.id]
+    'SELECT canonical_slug FROM movies WHERE imdb_id=$1 AND media_type=$2 AND tmdb_season_number IS NULL AND id<>$3 LIMIT 1',
+    [imdbId, mediaType, current.id]
   );
-  return owner.rowCount === 0;
+  return owner.rows[0]?.canonical_slug ?? null;
 }
 
 async function updateMovie(client, current, incoming) {
   const movie = mergedMovie(current, incoming);
-  if (!(await imdbFillAllowed(client, current, movie.imdbId))) movie.imdbId = current.imdb_id ?? null;
+  let owner = await imdbOwnerSlug(client, current, movie.imdbId, movie.mediaType);
+  if (owner && movie.imdbId !== (current.imdb_id ?? null)) {
+    // A filled id another row owns is left out (the provider pass reports it); keep the row's own.
+    movie.imdbId = current.imdb_id ?? null;
+    owner = await imdbOwnerSlug(client, current, movie.imdbId, movie.mediaType);
+  }
+  if (owner) {
+    // The row's own id collides only because its type changes: the provider's type wins and the
+    // contested imdb id is dropped instead of failing the whole upsert every cycle.
+    console.warn(`[repository] imdb ${movie.imdbId} dropped on type change for ${current.canonical_slug}, held by ${owner}`);
+    movie.imdbId = null;
+  }
   const thumbAssetId = await ensureImageAsset(client, movie.thumbSourceUrl);
   const posterAssetId = await ensureImageAsset(client, movie.posterSourceUrl);
   const result = await client.query(

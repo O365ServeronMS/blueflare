@@ -90,7 +90,11 @@ function imdbDecision(row, claims) {
   const ids = [...new Set(claims.map((claim) => claim.imdbId).filter(Boolean))];
   const have = imdbOf(row?.imdb_id);
   if (!ids.length) return null;
-  if (have) return ids.includes(have) ? null : { action: 'conflict', imdbId: ids[0], have };
+  if (have) {
+    // Providers naming different imdb ids is a conflict even when one of them matches the row's.
+    if (ids.length > 1) return { action: 'conflict', imdbId: ids.find((id) => id !== have), have, ids };
+    return ids[0] === have ? null : { action: 'conflict', imdbId: ids[0], have };
+  }
   return ids.length === 1 ? { action: 'fill', imdbId: ids[0] } : { action: 'conflict', imdbId: ids[0], have: null, ids };
 }
 
@@ -103,7 +107,7 @@ function imdbDecision(row, claims) {
  *   assign.tier: fill (empty row or empty season) | season (season-only rewrite) | overwrite (other id).
  *   queue.reason: providers-disagree | single-vs-existing | type-mismatch (AI candidates in `candidates`)
  *                 | season-disagree | season-vs-title | season-single-dissent (catalog audit).
- *   imdb: null | {action:'fill', imdbId} | {action:'conflict', imdbId, have}.
+ *   imdb: null | {action:'fill', imdbId} | {action:'conflict', imdbId, have, ids?} (ids: when providers disagree).
  */
 export function decideProviderIdentity({ row, claims }) {
   const valid = (claims || []).filter((claim) => PROVIDERS.has(claim.provider));

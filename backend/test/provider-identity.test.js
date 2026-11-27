@@ -126,6 +126,12 @@ test('imdb: fill when empty, conflict when the row holds another', () => {
   assert.equal(decide(film(), nc(10, 'movie', null, 'tt1111111'), kk(10, 'movie', null, 'tt2222222')).imdb.action, 'conflict');
 });
 
+test('imdb: providers disagreeing is a conflict even when one matches the row', () => {
+  assert.deepEqual(decide(film({ imdb_id: 'tt1111111' }), nc(10, 'movie', null, 'tt2222222'), kk(10, 'movie', null, 'tt1111111')).imdb,
+    { action: 'conflict', imdbId: 'tt2222222', have: 'tt1111111', ids: ['tt2222222', 'tt1111111'] });
+  assert.equal(decide(film({ imdb_id: 'tt1111111' }), nc(10, 'movie', null, 'tt1111111'), kk(10, 'movie', null, 'tt1111111')).imdb, null);
+});
+
 test('claimsKey changes only when what providers claim changes', () => {
   assert.equal(claimsKey([nc(10), kk(11)]), claimsKey([kk(11), nc(10)]));
   assert.notEqual(claimsKey([nc(10), kk(11)]), claimsKey([nc(10), kk(12)]));

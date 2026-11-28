@@ -194,9 +194,10 @@ failed runs; a run cut off by a restart counts as failed. Failed runs retry hour
 - **Gate** (`catalogAuditGate.js`, pure): checks every action against the row's own titles,
   slug, sources and TMDB `/tv` facts. A refused action refuses the rest of its group's proposal.
   `report` (for example a wrong movie/series type) is never applied. A group without enough
-  evidence is `blocked` with a gate reason, never forced. Rows are hidden
-  (`catalog_state='unavailable'`), never deleted.
-- **Apply** (`CATALOG_AUDIT_MODE=off|dry-run|apply`, default `dry-run`): `catalogAuditApply.js`
+  evidence is `blocked` with a gate reason, never forced. Hidden or orphan rows
+  are hidden (`catalog_state='unavailable'`); only an applied `merge_rows` deletes the dropped row,
+  through the `tmdbIdentity.js` merge (logged, undoable).
+- **Apply** (`CATALOG_AUDIT_MODE=off|dry-run|apply`, default `dry-run`, which only records proposals): `catalogAuditApply.js`
   writes under `catalogLock`, re-reading the group first, at most `CATALOG_AUDIT_MAX_ACTIONS`
   writes per run (the rest are recorded dry-run, `over-cap`). TMDB season/merge writes go through
   `tmdbIdentity.js`; a moved source is re-ingested with `upsertCanonical(…, {relocate:true})`.

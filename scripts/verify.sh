@@ -217,6 +217,18 @@ if [[ -r "$STACK_ENV" ]] && stray=$(stray_env_keys) && [[ -n "$stray" ]]; then
   warn=$((warn + 1))
 fi
 
+# Doc lint is advice, not a gate: broken links, CLAUDE.md budgets, doc map coverage.
+if touches '\.md$'; then
+  if docs=$(cd "$ROOT" && python3 scripts/lib/check-docs.py); then
+    printf 'PASS  %-13s\n' docs; pass=$((pass + 1))
+  else
+    printf 'WARN  %-13s        %s\n' docs "$(tr '\n' ';' <<<"$docs")"
+    warn=$((warn + 1))
+  fi
+else
+  skip docs "no .md changes"
+fi
+
 # The smoke test probes the deployed containers, not the working tree.
 run smoke check_smoke
 run revalidate check_revalidate

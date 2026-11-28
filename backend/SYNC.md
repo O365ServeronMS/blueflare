@@ -128,7 +128,7 @@ of every type, `movie:<slug>`, `recommendations:<slug>`, `reviews:<slug>:{1..4}:
 (the page sizes clients request; deeper pages expire on the 60 s TTL), and the genre/country
 pages the movies appear in. Then it rebuilds the home payload and sends the matching Next
 render tags to `/api/internal/revalidate` in sequential batches of at most 32. The frontend
-replays each batch to every worker process (root `CLAUDE.md`, Caching).
+replays each batch to every worker process (root `CLAUDE.md`, Caching and revalidation).
 
 ## Images
 

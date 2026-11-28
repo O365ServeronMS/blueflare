@@ -9,14 +9,16 @@ How things work is in the topic docs ([README.md](README.md)); this file holds w
 
 | File(s) | Role |
 | --- | --- |
+| `config.js` | every non-AI env key and its code default |
 | `server.js`, `keepAlive.js` | API, hourly sweep; `keepAliveTimeout` 65 s (> Caddy upstream idle) |
 | `worker.js`, `workerLoop.js`, `workerHealth.js` | sync cycle (`syncCycle`), loops, heartbeat, transient-vs-fatal error rule |
 | `repository.js`, `viewmodels.js`, `cache.js`, `db.js` | data access and `upsertCanonical`, API view models, Valkey `getOrBuild`, pool + `migrate()` |
-| `providers/`, `normalize.js`, `syncSkip.js`, `seasonSplit.js`, `staleSources.js` | NguonC/KKPhim clients and normalising, summary-fallback rule, season split, stale-source pass |
+| `providers/`, `http.js`, `normalize.js`, `syncSkip.js`, `seasonSplit.js`, `staleSources.js` | NguonC/KKPhim clients, provider HTTP with retries, normalising, summary-fallback rule, season split, stale-source pass |
+| `identity.js`, `ratings.js` | title normalising, fuzzy match, season parsing, identity conflict; rating merge shared by upsert and merges |
 | `images.js`, `imageStore.js`, `prewarm.js`, `imageCacheSweep.js`, `concurrency.js` | image cache origin, prewarm, sweep, helpers |
 | `imageHeal.js`, `imageHost*.js`, `imageSource*.js` | image heal pass, image host health check, source policy |
 | `heroTrending.js`, `frontendRevalidation.js`, `observability.js` | hero trending refresh, revalidate client, metrics |
-| `mdblist.js`, `mdblistRatingsSync.js` | Rotten Tomatoes scores under a per-key daily budget |
+| `mdblist.js`, `mdblistRatingsSync.js`, `ratingSlugs.js` | Rotten Tomatoes scores under a per-key daily budget; slugs on the home/list payloads |
 | `tmdb.js`, `tmdbCreditsSync.js`, `recommendations.js`, `people.js` | TMDB client, credits pass, recommendation rail, cast/director slug |
 | `tmdbReviews.js`, `tmdbReviewsSync.js`, `reviewSpoiler.js`, `reviewOrder.js` | review normalising/score/spoiler; worker pass; display order + cache keys |
 | `ai/` (`index.js`, `config.js`, `client.js`, `util.js`) | the only AI client ([AI.md](AI.md)) |

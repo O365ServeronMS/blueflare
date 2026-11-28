@@ -154,7 +154,7 @@ and models, and TMDB is on.
   - T2: exact name + year + size, and no rival candidate passes the same test; a row without a
     year is refused.
   - Verdicts: `verified`, `unverifiable` (gate refused the pick), `none` (no candidates or no
-    pick). Every verdict is a row of `tmdb_match_ai_runs` (`status` + `outcome`, migration 029).
+    pick). Every verdict is a row of `tmdb_match_ai_runs` (table 028, `outcome` 029).
 - **Pre-gate** (`TMDB_MATCH_AI_PREGATE`, default true): `gatePassers` lists the candidates the
   gate would verify if chosen. The verdict depends only on the pick and the candidate list, never
   on the model's confidence. A non-review row with candidates and no passer skips the model:

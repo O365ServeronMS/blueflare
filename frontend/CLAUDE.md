@@ -22,6 +22,7 @@ Paths are relative to `frontend/`.
 | `lib/movie-store.ts`, `lib/movie-sync.ts` | localStorage favorites/history and account sync incl. last watched episode |
 | `lib/features.ts` | server-only runtime feature flags; never import from a `"use client"` file |
 | `lib/reviews.ts`, `lib/episodes.ts`, `lib/image-fallback.ts` | reviews client, episode grouping, image fallback |
+| `lib/spotlight.ts`, `lib/rail-motion.ts`, `lib/media-session.ts`, `lib/types.ts`, `lib/utils.ts` | home spotlight ranking, rail scrolling, iOS lock-screen metadata, shared types, helpers |
 
 Tests live next to the code and must match an include glob in `vitest.config.ts`.
 

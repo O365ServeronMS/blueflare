@@ -8,6 +8,7 @@ import {
 import { config } from './config.js';
 import { mapLimit } from './concurrency.js';
 import { syncTmdbReviews } from './tmdbReviewsSync.js';
+import { refreshTmdbCredits } from './tmdbCreditsSync.js';
 import { closeDatabase, migrate } from './db.js';
 import { revalidateFrontend } from './frontendRevalidation.js';
 import { normalizeKkphim, normalizeNguonc } from './normalize.js';
@@ -22,7 +23,6 @@ import {
   listTmdbImageFallbackCandidates,
   listTmdbLookupCandidates,
   listTmdbRecommendationCandidates,
-  listTmdbCreditCandidates,
   listTmdbMatchCandidates,
   correctGuessedLookupIds,
   recordTmdbMatch,
@@ -30,7 +30,6 @@ import {
   recordTmdbLookup,
   recordTmdbRecommendations,
   recordTmdbCredits,
-  recordTmdbCreditsFailure,
   recordTmdbImageFailure,
   recordTmdbImageFallback,
   recordTmdbImageFallbackMiss,
@@ -82,9 +81,13 @@ import { catalogLock, runCatalogAuditLoop } from './catalogAudit.js';
 import { getAi } from './ai/index.js';
 import { promoteVerifiedMatches } from './tmdbIdentity.js';
 import { refreshSeasonInference } from './tmdbSeasonInferSync.js';
+import { createUpsertIdentityGuard, formatProviderIdentityStats, refreshProviderIdClaims, resolveProviderIdentities } from './providerIdentitySync.js';
+
+// Year check for ids the upsert would fill into an empty row; budget and cache reset every sync cycle.
+const upsertIdentityGuard = createUpsertIdentityGuard();
+const upsertGuarded = async (normalized, options) => upsertCanonical(await upsertIdentityGuard(normalized), options);
 import { backfillMdblistRatings, formatMdblistStats, syncMdblistRatings } from './mdblistRatingsSync.js';
 import {
-  fetchTmdbCredits,
   fetchTmdbRecommendations,
   fetchTrendingMovieIds,
   fetchVerifiedTmdbImages,
@@ -163,7 +166,7 @@ async function syncPage(provider, page) {
       normalized = summaryFallback(provider, item);
     }
     try {
-      const result = await upsertCanonical(normalized);
+      const result = await upsertGuarded(normalized);
       if (result.changed) changedSlugs.push(result.movie.canonical_slug);
       changedSlugs.push(...(result.hiddenSlugs ?? []));
       imported += 1;
@@ -304,7 +307,7 @@ async function refreshStaleSourcesPass() {
     deps: {
       listStale: listStaleSources,
       mapLimit,
-      upsert: upsertCanonical,
+      upsert: upsertGuarded,
       recordNotFound: recordSourceNotFound,
       markUnavailable: markSourceUnavailable,
       deleteIfNoSource: deleteMovieIfNoAvailableSource,
@@ -455,6 +458,28 @@ async function healImageSources() {
     console.log('[worker] image heal pages=' + pages + ' changed=' + changed.length + ' fromAlternate=' + alternate);
   }
   return [...new Set(changed)];
+}
+
+/**
+ * Provider TMDB/IMDb ids (providerIdentitySync.js): refresh the ids stored on provider records from
+ * the list pages, then decide and (in apply, per enabled tier) write each row's identity. Runs inside
+ * syncCycle, so under catalogLock, and before invalidation.
+ */
+async function providerIdentityPass() {
+  if (config.providerTmdbMode === 'off' || stopping) return [];
+  const walk = await refreshProviderIdClaims({
+    providers,
+    normalize: summaryFallback,
+    getCheckpoint: getCrawlCheckpoint,
+    saveCheckpoint: saveCrawlCheckpoint,
+    recordFailure: recordCrawlCheckpointFailure,
+    resetCheckpoint: resetCompletedCheckpoint,
+    totalPages,
+    stopping: () => stopping
+  });
+  const resolved = stopping ? { mode: config.providerTmdbMode, checked: 0, skipped: 0, slugs: [] } : await resolveProviderIdentities();
+  if (walk.pages || resolved.checked) console.log(formatProviderIdentityStats(walk, { assigned: 0, merged: 0, planned: 0, queued: 0, blocked: 0, conflict: 0, imdbFilled: 0, lookups: 0, capped: 0, errors: 0, reasons: {}, ...resolved }));
+  return resolved.slugs;
 }
 
 async function refreshTmdbImages() {
@@ -632,43 +657,6 @@ async function refreshTmdbMatches() {
 }
 
 /**
- * Fetch TMDB cast/director credits for the detail-page cast strip and the
- * person pages.
- *
- * Runs after the recommendations pass and uses the same shape. Returns nothing:
- * the person pages join credits to the catalog at read time and carry their own
- * TTL, and the detail payload picks the strip up on its existing movie:<slug>
- * expiry — so nothing here needs purging. That also keeps the first backfill,
- * which touches tens of thousands of people, from firing thousands of
- * revalidation batches at the frontend.
- */
-async function refreshTmdbCredits() {
-  if (!config.tmdbEnabled || !config.tmdbCreditsEnabled || !config.tmdbApiKey) return;
-  const candidates = await listTmdbCreditCandidates();
-  if (!candidates.length) return;
-
-  const counts = { ok: 0, empty: 0, not_found: 0, error: 0 };
-  await mapLimit(candidates, config.tmdbCreditsConcurrency, async (candidate) => {
-    const mediaType = candidate.media_type;
-    const tmdbId = Number(candidate.tmdb_id);
-    try {
-      const credits = await fetchTmdbCredits({ mediaType, tmdbId });
-      const status = credits.cast.length || credits.directors.length ? 'ok' : 'empty';
-      counts[status] += 1;
-      await recordTmdbCredits(mediaType, tmdbId, { ...credits, status });
-    } catch (error) {
-      const status = error.status === 404 ? 'not_found' : 'error';
-      counts[status] += 1;
-      await recordTmdbCreditsFailure(mediaType, tmdbId, status, error.message).catch(() => {});
-    }
-  });
-
-  console.log('[worker] tmdb credits checked=' + candidates.length +
-    ' ok=' + counts.ok + ' empty=' + counts.empty +
-    ' not_found=' + counts.not_found + ' error=' + counts.error);
-}
-
-/**
  * Warm the image cache for the catalog surfaces users land on first.
  *
  * The payloads come from the same viewmodels the API serves, so the prewarmer
@@ -756,6 +744,7 @@ async function reconcileDuplicates() {
 }
 
 async function syncCycle() {
+  upsertIdentityGuard.resetBudget();
   const headResults = [];
   if (config.syncEnabled) {
     for (const provider of providersFor(config.syncProviders)) {
@@ -788,12 +777,17 @@ async function syncCycle() {
     console.warn('[worker] tmdb image fallback pass failed', error.message);
     return [];
   });
+  const providerIdSlugs = await providerIdentityPass().catch((error) => {
+    console.warn('[worker] provider identity pass failed', error.message);
+    return [];
+  });
   const mergedSlugs = await reconcileDuplicates().catch((error) => {
     console.warn('[worker] duplicate merge pass failed', error.message);
     return [];
   });
   const changedSlugs = [...new Set([
     ...mergedSlugs,
+    ...providerIdSlugs,
     ...staleSlugs,
     ...headResults.flatMap((result) => result.changedSlugs),
     ...backfillResults.flatMap((result) => result.changedSlugs),
@@ -818,9 +812,10 @@ async function syncCycle() {
     });
   }
   if (!stopping) {
-    await refreshTmdbCredits().catch((error) => {
+    ratingChangedSlugs.push(...await refreshTmdbCredits().catch((error) => {
       console.warn('[worker] tmdb credits pass failed', error.message);
-    });
+      return [];
+    }));
   }
   if (!stopping) {
     ratingChangedSlugs.push(...await syncTmdbReviews().catch((error) => {
@@ -1020,7 +1015,10 @@ async function refreshMdblistBackfill() {
 
   stats.overdue = await countMdblistOverdue().catch(() => undefined);
   const line = '[worker] mdblist backfill ' + formatMdblistStats(stats);
-  if (stats.declined || Object.keys(stats.errors).length) console.warn(line);
+  // Stopping at the headroom is the designed steady state, not a problem.
+  const realErrors = Object.keys(stats.errors).filter((reason) => reason !== 'headroom');
+  if (stats.declined === 'headroom' && !realErrors.length) console.info(line);
+  else if (stats.declined || realErrors.length) console.warn(line);
   else console.log(line);
   return stats.changedSlugs;
 }
@@ -1035,7 +1033,7 @@ function stop(signal) {
 process.on('SIGTERM', () => stop('SIGTERM'));
 process.on('SIGINT', () => stop('SIGINT'));
 
-// Read the AI env once at startup: a broken setting (LLM_BASE_URL without LLM_API_KEY) fails here, loudly,
+// Read the AI env once at startup: a broken setting (NINEROUTER_API_KEY without NINEROUTER_BASE_URL) fails here, loudly,
 // and deprecated names print their warning once instead of on the first AI call.
 getAi();
 
@@ -1055,7 +1053,7 @@ function startCatalogAuditLoop() {
   auditLoop = runCatalogAuditLoop({
     signal: stopController.signal,
     providers: new Map(providers.map((provider) => [provider.name.toLowerCase(), provider])),
-    upsert: upsertCanonical,
+    upsert: upsertGuarded,
     onChanged: (slugs) => invalidateForSlugs(slugs)
   }).catch((error) => console.error('[worker] catalog audit loop stopped unexpectedly', error));
 }

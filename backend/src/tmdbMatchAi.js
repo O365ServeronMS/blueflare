@@ -294,6 +294,16 @@ export async function collectAiCandidates(inputRow, client, options = {}) {
     if (lang && !isLatinName(query)) await search(primary, query, '', lang);
   }
   const chosen = rankHits([...pool.values()], facts, options.maxCandidates ?? MAX_AI_CANDIDATES);
+  // Ids a provider named (providerIdentitySync review queue) always reach the model, as ordinary
+  // candidates fetched from TMDB: nothing tells the prompt or the gate where they came from.
+  const chosenKeys = new Set(chosen.map((hit) => hit.type + ':' + hit.id));
+  for (const extra of Array.isArray(options.extraCandidates) ? options.extraCandidates : []) {
+    const id = Number(extra?.id);
+    const type = extra?.type === 'tv' || extra?.type === 'movie' ? extra.type : null;
+    if (!Number.isSafeInteger(id) || id <= 0 || !type || chosenKeys.has(type + ':' + id)) continue;
+    chosenKeys.add(type + ':' + id);
+    chosen.push({ id, type });
+  }
   const candidates = [];
   for (const hit of chosen) {
     const detail = await client.get('/' + hit.type + '/' + hit.id + '?append_to_response=alternative_titles,translations,credits', { language: 'en-US' });
@@ -560,6 +570,24 @@ export function decideAiMatch({ input, candidates, choice, policy = DEFAULT_AI_P
     .filter((e) => e.name && e.year !== false && e.size !== false && (e.year != null || !policy.tier2RequireYear));
   if (rivals.length) return done('unverifiable', null, pick, 'ambiguous-candidates', { ...base, rivals: rivals.map((r) => r.key) });
   return done('verified', hasCast ? 'T2x' : 'T2', pick, null, base);
+}
+
+/**
+ * Every candidate the gate would verify if the model chose it: `[{key, tier}]`. Pure.
+ * decideAiMatch reads the choice only to find the pick (confidence is just echoed into the
+ * evidence), and its rival check looks at the whole list, never at who was chosen, so the
+ * result is a function of (pick, candidates, row, policy) alone. A row with no passer
+ * therefore cannot be verified whatever the model answers.
+ */
+export function gatePassers({ input, candidates, policy = DEFAULT_AI_POLICY }) {
+  const facts = input?.nameKeys ? input : catalogFacts(input ?? {});
+  const list = Array.isArray(candidates) ? candidates : [];
+  const out = [];
+  for (const candidate of list) {
+    const verdict = decideAiMatch({ input: facts, candidates: list, choice: { chosenId: candidate.key, confidence: 1, reasons: [] }, policy });
+    if (verdict.status === 'verified') out.push({ key: candidate.key, tier: verdict.tier });
+  }
+  return out;
 }
 
 /** Wilson lower bound helper for reports. */

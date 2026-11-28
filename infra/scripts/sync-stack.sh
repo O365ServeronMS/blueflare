@@ -32,7 +32,6 @@ done
 for f in "$SRC_DIR"/infra/cloudflare/*.json; do
   copy "$f" "$STACK_DIR/deploy/$(basename "$f")" 644
 done
-
 echo
 echo "Chưa áp dụng gì vào container. Tiếp theo, tại $STACK_DIR:"
 echo "  docker compose config          # kiểm tra khô"

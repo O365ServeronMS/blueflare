@@ -22,7 +22,7 @@ const fakeAi = (getRank, available = () => true) => ({
 });
 
 const settings = (over = {}) => ({
-  tmdbEnabled: true, tmdbApiKey: 'tmdb-test', tmdbMatchAiEnabled: true,
+  tmdbEnabled: true, tmdbApiKey: 'tmdb-test',
   tmdbMatchAiMode: 'dry-run', tmdbMatchAiLimit: 100, tmdbMatchAiRetryMs: 1000, tmdbMatchAiErrorRetryMs: 10,
   tmdbMatchAiBatchMax: 2, tmdbMatchConcurrency: 2, ...over
 });
@@ -55,7 +55,7 @@ function harness(rows, extra = {}) {
 }
 
 test('pass is off when mode off, AI unavailable, or TMDB disabled', async () => {
-  for (const config of [{ tmdbMatchAiMode: 'off' }, { tmdbMatchAiEnabled: false }, { aiAvailable: false }, { tmdbEnabled: false }, { tmdbApiKey: '' }]) {
+  for (const config of [{ tmdbMatchAiMode: 'off' }, { aiAvailable: false }, { tmdbEnabled: false }, { tmdbApiKey: '' }]) {
     const h = harness([movie(1)], { config, deps: { aiAvailable: config.aiAvailable } });
     assert.deepEqual(await refreshTmdbAiMatches(h.deps), []);
     assert.equal(h.runs.length, 0);
@@ -154,7 +154,7 @@ test('a content refusal of a batch is isolated per title and does not stop the r
     if (req.text.includes('Poison') || req.text.match(/"movieKey"/g).length > 1) throw refused('refused');
     return pickAll();
   };
-  const h = harness([movie(1), movie(2, { original_title: 'Poison', title: 'Poison' })], { rotation, client: { } });
+  const h = harness([movie(1), movie(2, { overview: 'Poison' })], { rotation, client: { } });
   // both titles share candidate detail, but the prompt of #2 contains its own title
   await refreshTmdbAiMatches(h.deps);
   assert.deepEqual(h.runs.map((r) => [r.movieId, r.outcome]), [['id1', 'verified'], ['id2', 'error']]);
@@ -179,7 +179,7 @@ test('listAiMatchCandidates: SQL shape, parameters, ordering and retry rules', a
   assert.doesNotMatch(sql, /tmdb_id_source|tmdb_match_id/);
   // Runs count only on the current metadata; three real answers give the title up.
   assert.match(sql, /r\.meta_key IS NOT DISTINCT FROM md5\(/);
-  assert.match(sql, /t\.outcome IN \('none', 'unverifiable'\)\) < 3 /);
+  assert.match(sql, /t\.outcome IN \('none', 'unverifiable'\) OR \(t\.outcome = 'verified' AND t\.status = 'skipped'\)\)\) < 3 /);
 });
 
 test('recordAiRun writes one idempotent row with the outcome', async () => {
@@ -272,7 +272,7 @@ test('calibration: the prompt token count a response reports corrects the next p
 
 test('bisection: a refused batch is halved until the offending film is alone (about 2*log2(N) requests, not N)', async () => {
   const requests = [];
-  const rows = Array.from({ length: 8 }, (_, i) => movie(i + 1, i === 5 ? { original_title: 'Poison', title: 'Poison' } : {}));
+  const rows = Array.from({ length: 8 }, (_, i) => movie(i + 1, i === 5 ? { overview: 'Poison' } : {}));
   const h = harness(rows, {
     config: { tmdbMatchAiBatchMax: 40 },
     rotation: async (req) => { requests.push(countKeys(req)); if (req.text.includes('Poison')) throw refused('refused'); return manyChoices(); }
@@ -285,7 +285,7 @@ test('bisection: a refused batch is halved until the offending film is alone (ab
 
 test('bisection: a provider outage in the middle stops the pass without recording the unranked films', async () => {
   let calls = 0;
-  const rows = Array.from({ length: 4 }, (_, i) => movie(i + 1, i === 3 ? { original_title: 'Poison', title: 'Poison' } : {}));
+  const rows = Array.from({ length: 4 }, (_, i) => movie(i + 1, i === 3 ? { overview: 'Poison' } : {}));
   const h = harness(rows, {
     config: { tmdbMatchAiBatchMax: 40 },
     rotation: async (req) => {
@@ -334,4 +334,114 @@ test('listAiMatchCandidates priority scope adds the fresh/retry filter and one p
   assert.match(sql, /m\.created_at > now\(\) - \$5::bigint/);
   assert.match(sql, /e\.outcome = 'error'/);
   assert.equal(Math.max(...[...sql.matchAll(/\$(\d+)/g)].map((m) => Number(m[1]))), params.length);
+});
+
+test('provider reviews go first, their ids join the candidates, a verified pick replaces or confirms', async () => {
+  const calls = [];
+  const resolved = [];
+  const paths = [];
+  const reviewRow = (n, over) => movie(n, { review_reason: 'single-vs-existing', review_candidates: [{ id: 77, type: 'tv' }], ...over });
+  const h = harness([movie(3)], {
+    config: { tmdbMatchAiMode: 'apply', providerTmdbMode: 'apply' },
+    client: {},
+    deps: {
+      listReviews: async () => [reviewRow(1, { tmdb_id: 9, tmdb_media_type: 'tv' }), reviewRow(2, { tmdb_id: 1, tmdb_media_type: 'tv' })],
+      resolveReview: async (id, outcome, opts) => { resolved.push([id, outcome, opts.mode]); },
+      assign: async (id, identity, opts) => { calls.push({ id, identity, opts }); return { action: 'assigned', survivorSlug: 'slug-' + id.slice(2) }; }
+    }
+  });
+  const get = h.deps.client.get;
+  h.deps.client = { get: async (path, extra) => { paths.push(path); return get(path, extra); } };
+  await refreshTmdbAiMatches(h.deps);
+  // The provider id 77 was fetched as a candidate although search never returned it.
+  assert.ok(paths.some((p) => p.startsWith('/tv/77?')));
+  // Row 1 holds tmdb 9, the gate verified tv:1: replaced through the guarded, pin-respecting path.
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].id, 'id1');
+  assert.deepEqual([calls[0].opts.replace, calls[0].opts.respectPin, calls[0].opts.guard], [true, true, true]);
+  assert.equal(calls[0].opts.reason, 'provider-review:single-vs-existing');
+  // Row 2 already holds tv:1: confirmed, no write. Row 3 is an ordinary listing row.
+  assert.equal(calls[1].id, 'id3');
+  assert.equal(calls[1].opts.replace, undefined);
+  assert.deepEqual(resolved, [['id1', 'ai-assigned', 'apply'], ['id2', 'ai-confirmed', 'apply']]);
+  assert.equal(h.runs.find((r) => r.movieId === 'id2').evidence.action, 'confirmed');
+});
+
+test('provider reviews are ignored until the provider pass applies, and take at most half the batch', async () => {
+  for (const [providerTmdbMode, expected] of [['dry-run', null], ['off', null], ['apply', 5]]) {
+    let asked = null;
+    const h = harness([movie(3)], {
+      config: { tmdbMatchAiMode: 'apply', providerTmdbMode, tmdbMatchAiLimit: 9 },
+      deps: {
+        listReviews: async (opts) => { asked = opts.limit; return []; },
+        assign: async () => ({ action: 'assigned' })
+      }
+    });
+    await refreshTmdbAiMatches(h.deps);
+    assert.equal(asked, expected, providerTmdbMode);
+  }
+});
+
+test('refusal flood: 5 model-refused rows in one pass pause the loop for 15 minutes', async () => {
+  const rows = Array.from({ length: 40 }, (_, i) => movie(i + 1));
+  const h = harness(rows, { config: { tmdbMatchAiBatchMax: 40 }, rotation: async () => { throw refused('refused'); } });
+  const out = await refreshTmdbAiMatches(h.deps);
+  assert.equal(h.runs.filter((r) => r.evidence.error === 'model-refused').length, 5);
+  assert.equal(h.runs.length, 5, 'nothing else is written');
+  assert.equal(h.logs.filter((l) => l.includes('5 model-refused in one pass, pausing 15 min')).length, 1);
+  assert.equal(h.deps.state.blockedUntil, 1000 + 900000);
+  assert.ok(Array.isArray(out));
+});
+
+// ---- pre-gate and deterministic shadow -------------------------------------------------
+test('pre-gate: a row whose only candidate fails the gate skips the model and is recorded unverifiable', async () => {
+  let ranked = 0;
+  const h = harness([movie(1, { year: 2010 })], { rotation: async () => { ranked += 1; return pickAll(); } });
+  const out = await refreshTmdbAiMatches(h.deps);
+  assert.deepEqual(out, []);
+  assert.equal(ranked, 0);
+  assert.equal(h.runs.length, 1);
+  const [run] = h.runs;
+  assert.deepEqual([run.status, run.outcome, run.chosenTmdbId ?? null, run.evidence.reason, run.evidence.tier], ['rejected', 'unverifiable', null, 'no-gate-candidate', null]);
+  assert.deepEqual(run.evidence.det, { passers: 0 });
+  assert.ok(run.candidates.length >= 1);
+});
+
+test('pre-gate: a provider review row still goes to the model', async () => {
+  let ranked = 0;
+  const h = harness([], {
+    config: { providerTmdbMode: 'apply' },
+    rotation: async () => { ranked += 1; return pickAll(); },
+    deps: { listReviews: async () => [movie(1, { year: 2010, review_reason: 'providers-disagree', review_candidates: [] })], resolveReview: async () => {} }
+  });
+  await refreshTmdbAiMatches(h.deps);
+  assert.equal(ranked, 1);
+  assert.equal(h.runs[0].evidence.reason, 'year-incompatible');
+});
+
+test('pre-gate off: the old path ranks the row anyway', async () => {
+  let ranked = 0;
+  const h = harness([movie(1, { year: 2010 })], { config: { tmdbMatchAiPregate: false }, rotation: async () => { ranked += 1; return pickAll(); } });
+  await refreshTmdbAiMatches(h.deps);
+  assert.equal(ranked, 1);
+  assert.equal(h.runs[0].evidence.reason, 'year-incompatible');
+});
+
+test('deterministic shadow: evidence.det is added, decisions are the same as with mode off', async () => {
+  const rows = () => [movie(1), movie(2, { original_title: 'Moonlight Drawn By Clouds', title: 'Khac', year: 2016 }), movie(3, { year: 2010 })];
+  const run = async (config) => {
+    const h = harness(rows(), { config: { tmdbMatchAiPregate: false, ...config } });
+    await refreshTmdbAiMatches(h.deps);
+    return h.runs;
+  };
+  const off = await run({ tmdbMatchDeterministicMode: 'off' });
+  const on = await run({ tmdbMatchDeterministicMode: 'dry-run' });
+  const strip = (r) => ({ ...r, runId: undefined, evidence: Object.fromEntries(Object.entries(r.evidence).filter(([k]) => k !== 'det')) });
+  assert.deepEqual(on.map(strip), off.map(strip));
+  assert.ok(off.every((r) => r.evidence.det === undefined));
+  assert.deepEqual(on[0].evidence.det, { passers: 1, key: 'tv:1', tier: 'T2' });
+  assert.deepEqual(on[2].evidence.det, { passers: 0, key: null, tier: null });
+  // `apply` is not built: it behaves as dry-run
+  const applyMode = await run({ tmdbMatchDeterministicMode: 'apply' });
+  assert.deepEqual(applyMode.map(strip), on.map(strip));
 });

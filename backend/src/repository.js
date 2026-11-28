@@ -2,6 +2,7 @@ import { pool } from './db.js';
 import { planImageHeal } from './imageHeal.js';
 import { deadImageHosts } from './imageHostRegistry.js';
 import { config } from './config.js';
+import { mergeRatings } from './ratings.js';
 import {
   normalizeAllowedImageSourceUrl,
   sanitizeMovieImageSources
@@ -16,6 +17,7 @@ import {
 import { mergeRecommendationIds, recommendationSource, combineRecommendationRows, RECOMMENDATION_LIMIT } from './recommendations.js';
 import { personSlug } from './people.js';
 import { episodeTotalsCompatible, nguoncSeason, slugsAgree } from './duplicateMerge.js';
+import { typeConflict, upsertIdentityView } from './providerIdentity.js';
 
 async function ensureImageAsset(client, sourceUrl) {
   const normalized = normalizeAllowedImageSourceUrl(sourceUrl);
@@ -46,14 +48,15 @@ function latest(left, right) {
   const b = right ? Date.parse(right) : 0;
   return a >= b ? left : right;
 }
+// The incoming record's full TMDB tuple, or null. NguonC ids only reach here once
+// upsertIdentityView lets them through (PROVIDER_TMDB_MODE=apply with the fill tier).
 function tmdbIdentity(incoming) {
-  if (incoming.provider !== 'kkphim') return null;
   const id = Number(incoming.tmdbId);
   const mediaType = incoming.tmdbMediaType;
   const season = Number(incoming.tmdbSeasonNumber);
   if (!Number.isSafeInteger(id) || id <= 0) return null;
   if (mediaType === 'movie') return { id, mediaType, season: null };
-  if (mediaType === 'tv' && Number.isInteger(season) && season >= 0) {
+  if (mediaType === 'tv' && Number.isInteger(season) && season >= 1) {
     return { id, mediaType, season };
   }
   return null;
@@ -70,32 +73,35 @@ export async function writeTmdbIdentity(client, movieId, identity, source = null
     `tmdb_identity_status=CASE WHEN ${changed} THEN 'pending' ELSE tmdb_identity_status END, ` +
     `tmdb_identity_verified_at=CASE WHEN ${changed} THEN NULL ELSE tmdb_identity_verified_at END, ` +
     `tmdb_thumb_asset_id=CASE WHEN ${changed} THEN NULL ELSE tmdb_thumb_asset_id END, ` +
-    `tmdb_poster_asset_id=CASE WHEN ${changed} THEN NULL ELSE tmdb_poster_asset_id END ` +
+    `tmdb_poster_asset_id=CASE WHEN ${changed} THEN NULL ELSE tmdb_poster_asset_id END, ` +
+    // A self-fetched TMDB score belongs to its id: a new id/type drops it (a season-only change keeps it).
+    "ratings=CASE WHEN ratings ? 'tmdb_src' AND (tmdb_id IS DISTINCT FROM $2 OR tmdb_media_type IS DISTINCT FROM $3) " +
+    "THEN ratings - 'tmdb' - 'tmdb_count' - 'tmdb_src' ELSE ratings END " +
     'WHERE id=$1 RETURNING *',
     [movieId, identity.id, identity.mediaType, identity.season, ...(source ? [source] : [])]
   );
   return result.rows[0];
 }
 
-// The provider path only fills or confirms a TMDB tuple; findIdentity refuses rows whose
-// tuple contradicts the incoming one. Should one still be overwritten, it is logged so
-// it shows up in tmdb_identity_changes like every other identity write.
-async function persistTmdbIdentity(client, movie, incoming, existed) {
+// The sync upsert only fills: an empty row, or the empty season of the same tv id, and only
+// when no other row holds the tuple and the type fits the row. Everything else (another id,
+// another season, a tuple held elsewhere, a pinned row) is providerIdentitySync's to decide,
+// with its rules, tiers, merge guard and log.
+async function fillTmdbIdentity(client, movie, incoming) {
   const identity = tmdbIdentity(incoming);
-  if (!identity) return null;
-  const before = !existed || movie.tmdb_id === null || movie.tmdb_id === undefined ? null
-    : { tmdbId: Number(movie.tmdb_id), mediaType: movie.tmdb_media_type ?? null, season: movie.tmdb_season_number ?? null };
-  const written = await writeTmdbIdentity(client, movie.id, identity);
-  if (before && (before.tmdbId !== identity.id || before.mediaType !== identity.mediaType ||
-    (before.season === null ? null : Number(before.season)) !== identity.season)) {
-    await client.query(
-      'INSERT INTO tmdb_identity_changes (movie_id, kind, source, tmdb_id, media_type, season, reason, evidence, before) ' +
-      "VALUES ($1,'assign','provider',$2,$3,$4,'provider-overwrite',$5::jsonb,$6::jsonb)",
-      [movie.id, identity.id, identity.mediaType, identity.season,
-        JSON.stringify({ provider: incoming.provider, slug: incoming.providerSlug }), JSON.stringify(before)]
-    );
-  }
-  return written;
+  if (!identity || movie.tmdb_identity_pinned === true) return null;
+  const empty = movie.tmdb_id === null || movie.tmdb_id === undefined;
+  const seasonFill = !empty && identity.mediaType === 'tv' && Number(movie.tmdb_id) === identity.id &&
+    movie.tmdb_media_type === 'tv' && (movie.tmdb_season_number === null || movie.tmdb_season_number === undefined);
+  if (!empty && !seasonFill) return null;
+  if (empty && typeConflict(movie, identity.mediaType)) return null;
+  const taken = await client.query(
+    'SELECT 1 FROM movies WHERE id<>$1 AND tmdb_id=$2 AND tmdb_media_type=$3 AND ' +
+    "(tmdb_media_type='movie' OR tmdb_season_number IS NOT DISTINCT FROM $4) LIMIT 1",
+    [movie.id, identity.id, identity.mediaType, identity.season]
+  );
+  if (taken.rowCount) return null;
+  return writeTmdbIdentity(client, movie.id, identity, 'provider');
 }
 
 
@@ -118,7 +124,8 @@ export function mergedMovie(current, incoming) {
     mediaType: choose(current.media_type, incoming.mediaType, preferIncoming),
     displayType: choose(current.display_type, incoming.displayType, preferIncoming),
     year: choose(current.year, incoming.year, preferIncoming),
-    tmdbId: choose(current.tmdb_id, incoming.tmdbId, false),
+    // The TMDB tuple is written only by fillTmdbIdentity / tmdbIdentity.js, never column by column.
+    tmdbId: current.tmdb_id ?? null,
     imdbId: choose(current.imdb_id, incoming.imdbId, false),
     overview: choose(current.overview, incoming.overview, preferIncoming),
     thumbSourceUrl: choose(
@@ -149,10 +156,10 @@ export function mergedMovie(current, incoming) {
     directors: choose(current.directors, incoming.directors, preferIncoming) || [],
     genres: choose(current.genres, incoming.genres, preferIncoming) || [],
     countries: choose(current.countries, incoming.countries, preferIncoming) || [],
-    ratings: {
-      ...(current.ratings || {}),
-      ...(incoming.ratings || {})
-    },
+    ratings: mergeRatings(current.ratings, incoming.ratings, {
+      tmdbType: current.tmdb_media_type,
+      tmdbId: choose(current.tmdb_id, incoming.tmdbId, false)
+    }),
     primaryProvider: incoming.provider === 'nguonc'
       ? 'nguonc'
       : current.primary_provider,
@@ -298,7 +305,7 @@ async function insertMovie(client, incoming) {
       incoming.mediaType,
       incoming.displayType,
       incoming.year,
-      incoming.tmdbId,
+      null,
       incoming.imdbId,
       incoming.overview,
       incoming.thumbSourceUrl,
@@ -328,27 +335,55 @@ async function insertMovie(client, incoming) {
 async function withoutTakenImdb(client, incoming) {
   if (!incoming.imdbId) return incoming;
   const owner = await client.query(
-    'SELECT 1 FROM movies WHERE imdb_id = $1 AND media_type = $2 LIMIT 1',
+    'SELECT 1 FROM movies WHERE imdb_id = $1 AND media_type = $2 AND tmdb_season_number IS NULL LIMIT 1',
     [incoming.imdbId, incoming.mediaType]
   );
   return owner.rowCount ? { ...incoming, imdbId: null } : incoming;
 }
 
+// movies_imdb_identity_idx allows one season-less row per (imdb_id, media_type). The UPDATE writes
+// the merged media_type, so the owner is looked up under that type, also when the imdb id itself is
+// unchanged but the type flips (a provider calling a tv row a movie). Returns the owner's slug.
+async function imdbOwnerSlug(client, current, imdbId, mediaType) {
+  if (!imdbId) return null;
+  if (imdbId === current.imdb_id && mediaType === current.media_type) return null;
+  if (current.tmdb_season_number !== null && current.tmdb_season_number !== undefined) return null;
+  const owner = await client.query(
+    'SELECT canonical_slug FROM movies WHERE imdb_id=$1 AND media_type=$2 AND tmdb_season_number IS NULL AND id<>$3 LIMIT 1',
+    [imdbId, mediaType, current.id]
+  );
+  return owner.rows[0]?.canonical_slug ?? null;
+}
+
 async function updateMovie(client, current, incoming) {
   const movie = mergedMovie(current, incoming);
+  let owner = await imdbOwnerSlug(client, current, movie.imdbId, movie.mediaType);
+  if (owner && movie.imdbId !== (current.imdb_id ?? null)) {
+    // A filled id another row owns is left out (the provider pass reports it); keep the row's own.
+    movie.imdbId = current.imdb_id ?? null;
+    owner = await imdbOwnerSlug(client, current, movie.imdbId, movie.mediaType);
+  }
+  if (owner) {
+    // The row's own id collides only because its type changes: the provider's type wins and the
+    // contested imdb id is dropped instead of failing the whole upsert every cycle.
+    console.warn(`[repository] imdb ${movie.imdbId} dropped on type change for ${current.canonical_slug}, held by ${owner}`);
+    movie.imdbId = null;
+  }
   const thumbAssetId = await ensureImageAsset(client, movie.thumbSourceUrl);
   const posterAssetId = await ensureImageAsset(client, movie.posterSourceUrl);
   const result = await client.query(
+    // No tmdb_id here: the TMDB tuple is written only by fillTmdbIdentity / tmdbIdentity.js, so a
+    // stale read of `current` can never undo an identity the AI loop wrote meanwhile.
     'UPDATE movies SET ' +
     'title=$2, original_title=$3, normalized_title=$4, ' +
     'normalized_original_title=$5, media_type=$6, display_type=$7, year=$8, ' +
-    'tmdb_id=$9, imdb_id=$10, overview=$11, thumb_source_url=$12, ' +
-    'poster_source_url=$13, quality=$14, language=$15, status=$16, ' +
-    'episode_current=$17, episode_total=$18, duration=$19, actors=$20, ' +
-    'directors=$21, genres=$22, countries=$23, ratings=$24, ' +
-    "primary_provider=$25, provider_updated_at=$26, catalog_state='ready', " +
-    'ready_at=COALESCE(ready_at, now()), thumb_asset_id=$27, poster_asset_id=$28, ' +
-    'catalog_sort_at=COALESCE($26, catalog_sort_at), updated_at=now() ' +
+    'imdb_id=$9, overview=$10, thumb_source_url=$11, ' +
+    'poster_source_url=$12, quality=$13, language=$14, status=$15, ' +
+    'episode_current=$16, episode_total=$17, duration=$18, actors=$19, ' +
+    'directors=$20, genres=$21, countries=$22, ratings=$23, ' +
+    "primary_provider=$24, provider_updated_at=$25, catalog_state='ready', " +
+    'ready_at=COALESCE(ready_at, now()), thumb_asset_id=$26, poster_asset_id=$27, ' +
+    'catalog_sort_at=COALESCE($25, catalog_sort_at), updated_at=now() ' +
     'WHERE id=$1 RETURNING *',
     [
       current.id,
@@ -359,7 +394,6 @@ async function updateMovie(client, current, incoming) {
       movie.mediaType,
       movie.displayType,
       movie.year,
-      movie.tmdbId,
       movie.imdbId,
       movie.overview,
       movie.thumbSourceUrl,
@@ -470,26 +504,25 @@ export async function upsertCanonical(incoming, { relocate = false } = {}) {
       }
     }
     incoming = { ...incoming, providerMovieId: reconciled.providerMovieId };
+    // Identity lookups and fills use only the ids this path may trust; the source metadata
+    // written below keeps every id the provider sent, for providerIdentitySync.
+    const lookup = upsertIdentityView(incoming, config);
+    // A record already attached to a row stays there (unless relocating): moving it because its
+    // TMDB tuple names another row left the old row ready with no source. providerIdentitySync
+    // merges the two rows instead, through tmdbIdentity.js (guard, log, alias, undo).
     const sourceMovie = relocate ? null : await findBySource(client, incoming);
-    const strongIdentityMovie = await findStrongIdentity(client, incoming);
-    const identity = tmdbIdentity(incoming);
-    const sourceMatchesIdentity = !sourceMovie || !identity || (
-      Number(sourceMovie.tmdb_id) === identity.id && sourceMovie.tmdb_media_type === identity.mediaType &&
-      Number(sourceMovie.tmdb_season_number) === Number(identity.season)
-    );
-    let movie = strongIdentityMovie || (sourceMatchesIdentity ? sourceMovie : null);
-    if (!movie && (!sourceMovie || sourceMatchesIdentity)) movie = await findIdentity(client, incoming);
+    let movie = sourceMovie;
+    if (!movie) movie = (await findStrongIdentity(client, lookup)) || (await findIdentity(client, lookup));
     const previousFingerprint = movie ? movieFingerprint(movie) : null;
     const previousSourceResult = await client.query(
       "SELECT provider_slug, priority, availability, metadata, streams, provider_updated_at FROM movie_provider_sources WHERE provider=$1 AND provider_movie_id=$2 LIMIT 1",
       [incoming.provider, incoming.providerMovieId]
     );
     const previousSource = previousSourceResult.rows[0] || null;
-    const existed = Boolean(movie);
     movie = movie
-      ? await updateMovie(client, movie, incoming)
-      : await insertMovie(client, await withoutTakenImdb(client, incoming));
-    movie = (await persistTmdbIdentity(client, movie, incoming, existed)) || movie;
+      ? await updateMovie(client, movie, lookup)
+      : await insertMovie(client, await withoutTakenImdb(client, lookup));
+    movie = (await fillTmdbIdentity(client, movie, lookup)) || movie;
 
     await client.query(
       'INSERT INTO movie_provider_sources (' +
@@ -781,32 +814,69 @@ export async function recordTmdbRecommendations(mediaType, tmdbId, status, lists
 export async function listTmdbCreditCandidates(limit = config.tmdbCreditsLimit) {
   const result = await pool.query(
     'WITH ids AS (' +
-    '  SELECT m.tmdb_media_type AS media_type, m.tmdb_id, m.catalog_sort_at FROM movies m ' +
+    '  SELECT m.tmdb_media_type AS media_type, m.tmdb_id, m.catalog_sort_at, ' +
+    "    (m.created_at > now() - ($4::int * interval '1 day')) AS is_new, " +
+    "    (m.ratings->>'tmdb' IS NULL OR m.ratings->>'tmdb_src' IS DISTINCT FROM (m.tmdb_media_type || ':' || m.tmdb_id)) AS vote_missing " +
+    '  FROM movies m ' +
     "  WHERE m.catalog_state='ready' AND m.tmdb_id IS NOT NULL " +
     "    AND m.tmdb_media_type IN ('movie','tv') " +
     '  UNION ALL ' +
-    '  SELECT m.tmdb_match_media_type, m.tmdb_match_id, m.catalog_sort_at FROM movies m ' +
+    '  SELECT m.tmdb_match_media_type, m.tmdb_match_id, m.catalog_sort_at, ' +
+    "    (m.created_at > now() - ($4::int * interval '1 day')), false " +
+    '  FROM movies m ' +
     "  WHERE m.catalog_state='ready' AND m.tmdb_id IS NULL AND m.tmdb_match_status='verified' " +
     "    AND m.tmdb_match_media_type IN ('movie','tv') AND m.tmdb_match_id > 0" +
     '), keys AS (' +
-    '  SELECT DISTINCT ON (media_type, tmdb_id) media_type, tmdb_id, catalog_sort_at FROM ids ' +
-    '  ORDER BY media_type, tmdb_id, catalog_sort_at DESC NULLS LAST' +
+    '  SELECT media_type, tmdb_id, max(catalog_sort_at) AS catalog_sort_at, ' +
+    '    bool_or(is_new) AS is_new, bool_or(vote_missing) AS vote_missing FROM ids ' +
+    '  GROUP BY media_type, tmdb_id' +
     ') ' +
     'SELECT keys.media_type, keys.tmdb_id FROM keys ' +
     'LEFT JOIN tmdb_credits_sync s ON s.media_type=keys.media_type AND s.tmdb_id=keys.tmdb_id ' +
     'WHERE s.tmdb_id IS NULL ' +
     "  OR (s.status <> 'error' AND s.fetched_at < now() - ($1::bigint * interval '1 millisecond')) " +
     "  OR (s.status = 'error' AND s.fetched_at < now() - ($2::bigint * interval '1 millisecond')) " +
+    // New titles: TMDB often has no cast (or no votes) yet. Every fetch stamps
+    // fetched_at, so a title TMDB still answers empty for waits a full window.
+    "  OR (keys.is_new AND s.status = 'empty' AND s.fetched_at < now() - ($5::bigint * interval '1 millisecond')) " +
+    "  OR (keys.is_new AND keys.vote_missing AND s.status IN ('ok','empty') " +
+    "      AND s.fetched_at < now() - ($6::bigint * interval '1 millisecond')) " +
     'ORDER BY (s.tmdb_id IS NULL) DESC, keys.catalog_sort_at DESC NULLS LAST LIMIT $3',
-    [config.tmdbCreditsRefreshMs, config.tmdbCreditsRetryMs, Math.max(1, Math.floor(limit))]
+    [
+      config.tmdbCreditsRefreshMs, config.tmdbCreditsRetryMs, Math.max(1, Math.floor(limit)),
+      config.mdblistNewWindowDays, config.tmdbCreditsEmptyRetryMs, config.tmdbVoteRetryNewMs
+    ]
   );
   return result.rows;
 }
 
 /**
+ * Write TMDB's own vote_average/vote_count into movies.ratings for every row
+ * holding this identity. Zero votes are never written (the next retry decides).
+ * Returns the slugs whose displayed tmdb score changed, for invalidation.
+ */
+export async function recordTmdbVote(mediaType, tmdbId, vote) {
+  const average = Math.round(Number(vote?.average) * 10) / 10;
+  const count = Math.floor(Number(vote?.count));
+  if (!(average > 0) || !(count > 0)) return [];
+  const result = await pool.query(
+    'WITH old AS (' +
+    '  SELECT id, ratings AS before FROM movies WHERE tmdb_media_type=$1 AND tmdb_id=$2 FOR UPDATE' +
+    '), upd AS (' +
+    "  UPDATE movies m SET ratings = COALESCE(m.ratings, '{}'::jsonb) || " +
+    "    jsonb_build_object('tmdb', $3::numeric, 'tmdb_count', $4::int, 'tmdb_src', $1::text || ':' || $2::text) " +
+    '  FROM old WHERE m.id = old.id RETURNING m.canonical_slug, old.before' +
+    ") SELECT canonical_slug FROM upd WHERE (before->'tmdb') IS DISTINCT FROM to_jsonb($3::numeric) " +
+    "OR (before->'tmdb_count') IS DISTINCT FROM to_jsonb($4::int)",
+    [mediaType, tmdbId, average, count]
+  );
+  return result.rows.map((row) => row.canonical_slug);
+}
+
+/**
  * One fetch's cast and directors for one TMDB identity, replacing whatever was
  * stored before. Delete-then-insert so a person TMDB drops from the list also
- * disappears from movie_credits.
+ * disappears from movie_credits. Returns the slugs whose cast strip changed.
  */
 export async function recordTmdbCredits(mediaType, tmdbId, payload) {
   const client = await pool.connect();
@@ -840,6 +910,14 @@ export async function recordTmdbCredits(mediaType, tmdbId, payload) {
       });
     }
 
+    const shape = (list) => JSON.stringify(list.map((r) => JSON.stringify(
+      [r.personId ?? r.person_id, r.role, r.characterName ?? r.character_name ?? null, r.order ?? r.ord ?? 0]
+    )).sort());
+    const previous = (await client.query(
+      'SELECT person_id, role, character_name, ord FROM movie_credits WHERE media_type=$1 AND tmdb_id=$2', [mediaType, tmdbId]
+    )).rows;
+    const creditsChanged = shape(previous) !== shape(rows);
+
     await client.query('DELETE FROM movie_credits WHERE media_type=$1 AND tmdb_id=$2', [mediaType, tmdbId]);
     for (const row of rows) {
       await client.query(
@@ -857,7 +935,18 @@ export async function recordTmdbCredits(mediaType, tmdbId, payload) {
       [mediaType, tmdbId, allowed]
     );
 
+    let slugs = [];
+    if (creditsChanged) {
+      slugs = (await client.query(
+        "SELECT canonical_slug FROM movies WHERE catalog_state='ready' AND (" +
+        '(tmdb_media_type=$1 AND tmdb_id=$2) OR ' +
+        "(tmdb_id IS NULL AND tmdb_match_status='verified' AND tmdb_match_media_type=$1 AND tmdb_match_id=$2))",
+        [mediaType, tmdbId]
+      )).rows.map((row) => row.canonical_slug);
+    }
+
     await client.query('COMMIT');
+    return slugs;
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     throw error;
@@ -1199,31 +1288,61 @@ function utcDay() {
 }
 
 /**
- * "Due for an MDBList re-check" predicate shared by both candidate queries.
- * Params: $2 refresh-new, $3 miss retry, $4 error retry, $6 refresh-mid, $7 refresh-old
+ * "Due for an MDBList re-check" predicate shared by all candidate queries.
+ * Params: $2 refresh-new, $3 miss retry, $4 error retry, $6 refresh-mid, $7 refresh-old,
+ * $8/$9/$10 new-title miss retry (fresh/mid/new age band), $11 new window days,
+ * $12 current year, $13/$14 fresh/mid age band limits in days
  * ($1 and $5 are each query's own cursor/slugs and limit).
  * Matched rows refresh faster while the title is new: age counts from
  * catalog_sort_at, falling back to a January 1 of `year`, then to 'old'.
+ * A "new" title for the miss retry is judged on created_at (catalog_sort_at moves
+ * whenever a provider edits an old film) and a year no older than last year. A NULL
+ * year is never new: COALESCE turns the unknown comparison into false, so such
+ * rows keep the flat $3 cadence.
  */
 const MDBLIST_AGE_SQL = 'COALESCE(catalog_sort_at, CASE WHEN year BETWEEN 1800 AND 2200 ' +
   "THEN make_timestamptz(year, 1, 1, 0, 0, 0, 'UTC') END)";
+const MDBLIST_IS_NEW_SQL = "COALESCE(created_at >= now() - ($11::int * interval '1 day') AND year >= $12::int - 1, false)";
+const MDBLIST_NEW_MISS_MS_SQL =
+  "(CASE WHEN created_at >= now() - ($13::int * interval '1 day') THEN $8::bigint " +
+  "      WHEN created_at >= now() - ($14::int * interval '1 day') THEN $9::bigint " +
+  '      ELSE $10::bigint END)';
+// Must stay in step with lookupIdentity in mdblistRatingsSync.js.
+const MDBLIST_VALID_ID_SQL = "(tmdb_id > 0 OR imdb_id::text ~ '^tt[0-9]{7,}$' OR tmdb_lookup_id::text ~ '^[1-9][0-9]*$')";
+// Cadence of a matched row by title age; also the upper bound for a new one missing a score,
+// so such a row is never retried slower than before the age-band retry existed.
+const MDBLIST_MATCHED_AGE_MS_SQL =
+  '(CASE WHEN ' + MDBLIST_AGE_SQL + " >= now() - interval '90 days' THEN $2::bigint " +
+  '      WHEN ' + MDBLIST_AGE_SQL + " >= now() - interval '2 years' THEN $6::bigint " +
+  '      ELSE $7::bigint END)';
 export const MDBLIST_DUE_SQL =
   '(mdblist_checked_at IS NULL ' +
   "  OR (mdblist_status = 'matched' AND mdblist_checked_at < now() - (" +
-  '    CASE WHEN ' + MDBLIST_AGE_SQL + " >= now() - interval '90 days' THEN $2::bigint " +
-  '         WHEN ' + MDBLIST_AGE_SQL + " >= now() - interval '2 years' THEN $6::bigint " +
-  "         ELSE $7::bigint END) * interval '1 millisecond') " +
-  "  OR (mdblist_status IN ('unmatched', 'no-id') AND mdblist_checked_at < now() - ($3::bigint * interval '1 millisecond')) " +
+  '    CASE WHEN ' + MDBLIST_IS_NEW_SQL + ' AND ((mdblist_tomatoes IS NULL) <> (mdblist_audience IS NULL)) ' +
+  '         THEN LEAST(' + MDBLIST_NEW_MISS_MS_SQL + ', ' + MDBLIST_MATCHED_AGE_MS_SQL + ') ' +
+  '         ELSE ' + MDBLIST_MATCHED_AGE_MS_SQL + ' END) * interval \'1 millisecond\')' +
+  "  OR (mdblist_status = 'unmatched' AND mdblist_checked_at < now() - (" +
+  '    CASE WHEN ' + MDBLIST_IS_NEW_SQL + ' THEN ' + MDBLIST_NEW_MISS_MS_SQL +
+  "         ELSE $3::bigint END) * interval '1 millisecond') " +
+  "  OR (mdblist_status = 'no-id' AND (" + MDBLIST_VALID_ID_SQL +
+  "       OR mdblist_checked_at < now() - ($3::bigint * interval '1 millisecond'))) " +
   "  OR (mdblist_status IN ('partial', 'error') AND mdblist_checked_at < now() - ($4::bigint * interval '1 millisecond')))";
 
-function mdblistDueParams(limit) {
+export function mdblistDueParams(limit, year = new Date().getUTCFullYear()) {
   return [
     config.mdblistRefreshNewMs,
     config.mdblistMissRetryMs,
     config.mdblistErrorRetryMs,
     Math.max(1, Math.floor(limit)),
     config.mdblistRefreshMs,
-    config.mdblistRefreshOldMs
+    config.mdblistRefreshOldMs,
+    config.mdblistMissRetryFreshMs,
+    config.mdblistMissRetryMidMs,
+    config.mdblistMissRetryNewMs,
+    config.mdblistNewWindowDays,
+    year,
+    config.mdblistMissRetryFreshDays,
+    config.mdblistMissRetryMidDays
   ];
 }
 
@@ -1344,11 +1463,23 @@ export async function recordMdblistMiss(movieId, status = 'no-id') {
 }
 
 /** Claim one or more MDBList HTTP requests from this key's UTC-day budget. */
-export async function reserveMdblistBudget(keyId, requested) {
+/** Headroom kept back from the backfill; always strictly below the ceiling so a small budget never blocks it for good. */
+export function mdblistEffectiveHeadroom(ceiling, headroom = config.mdblistBackfillHeadroom) {
+  return Math.max(0, Math.min(Math.floor(headroom), Math.max(0, ceiling - 1)));
+}
+
+/**
+ * `options.headroom` (backfill only) caps grants at ceiling - headroom and flags
+ * `heldBack` when that cap is what refused the request. `ceiling` in the answer
+ * is always the full one: a key found drained must be marked drained at the full
+ * ceiling, or the visible-page pass would keep calling it.
+ */
+export async function reserveMdblistBudget(keyId, requested, options = {}) {
   const key = String(keyId || '').trim();
   const want = Math.max(0, Math.floor(requested));
   const ceiling = Math.max(0, config.mdblistDailyBudget - config.mdblistBudgetReserve);
   if (!key || !want || !ceiling) return { granted: 0, used: 0, ceiling };
+  const cap = options.headroom ? ceiling - mdblistEffectiveHeadroom(ceiling) : ceiling;
 
   const client = await pool.connect();
   try {
@@ -1363,7 +1494,8 @@ export async function reserveMdblistBudget(keyId, requested) {
       [key]
     );
     const used = Number(locked.rows[0]?.used ?? 0);
-    const granted = Math.max(0, Math.min(want, ceiling - used));
+    const granted = Math.max(0, Math.min(want, cap - used));
+    const heldBack = granted < want && cap < ceiling && ceiling - used >= want;
     if (granted > 0) {
       await client.query(
         'UPDATE mdblist_budget SET used=used+$2, updated_at=now() ' +
@@ -1372,7 +1504,7 @@ export async function reserveMdblistBudget(keyId, requested) {
       );
     }
     await client.query('COMMIT');
-    return { granted, used: used + granted, ceiling };
+    return { granted, used: used + granted, ceiling, heldBack };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     throw error;

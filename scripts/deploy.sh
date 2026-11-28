@@ -64,9 +64,16 @@ if (( ${#services[@]} == 0 )); then
   fi
   if grep -q '^infra/backup/' <<<"$changed"; then services+=(backup); fi
 fi
-mapfile -t services < <(printf '%s\n' ${services[@]+"${services[@]}"} | awk 'NF && !seen[$0]++')
 compose_changed=0
 diff -q infra/compose.yml "$STACK_DIR/compose.yml" >/dev/null 2>&1 || compose_changed=1
+# `compose up --no-build` below cannot start a service whose image was never built
+# (a service new in this compose.yml), so build those too.
+if (( compose_changed )); then
+  for s in "${BUILT_SERVICES[@]}"; do
+    docker image inspect "blueflare-$s:latest" >/dev/null 2>&1 || services+=("$s")
+  done
+fi
+mapfile -t services < <(printf '%s\n' ${services[@]+"${services[@]}"} | awk 'NF && !seen[$0]++')
 new_migrations=$(grep '^backend/migrations/' <<<"$changed" || true)
 
 log "deploy ${prev_rev:0:7}${prev_rev:+..}${rev:0:7}  services: ${services[*]:-none}  compose.yml changed: $compose_changed"
@@ -104,6 +111,7 @@ fi
 if (( dry )); then
   log "sync preview:"
   infra/scripts/sync-stack.sh --dry-run | grep '^WOULD' || echo "    stack files already current"
+  if has frontend; then cf_purge_reminder dry; fi
   exit 0
 fi
 
@@ -121,7 +129,7 @@ if (( tests )); then
   fi
 fi
 if (( compose_changed )); then
-  BLUEFLARE_ENV_FILE="$ROOT/backend/.env.example" docker compose -f infra/compose.yml config --quiet \
+  BLUEFLARE_ENV_FILE="$ROOT/backend/.env.example" docker compose --env-file "$ROOT/backend/.env.example" -f infra/compose.yml config --quiet \
     || die "infra/compose.yml does not validate"
 fi
 
@@ -169,10 +177,12 @@ if (( ! ok )); then
     for s in "${services[@]}"; do wait_healthy "$s" || true; done
     smoke || log "still failing after the rollback: the fault is not only this change (run the prod-health skill)"
     (( compose_changed )) && log "compose.yml stays at the new version; revert that commit and deploy to undo it"
+    if has frontend; then cf_purge_reminder; fi
   fi
   die "deploy of ${rev:0:7} failed its health gate; $STATE_FILE still names ${prev_rev:0:7}"
 fi
 
 state_write "$rev" "$prev_rev" "${services[@]}"
+if has frontend; then cf_purge_reminder; fi
 docker image prune -f --filter label=com.docker.compose.project=blueflare >/dev/null || true
 log "deployed ${rev:0:7}: ${services[*]:-no image changes}"

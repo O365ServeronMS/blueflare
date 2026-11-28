@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createAi, AiError, AiConfigError, imagePart, readAiConfig, registerRole, fakeTransport } from '../src/ai/index.js';
+import { attemptLine, createAi, AiError, AiConfigError, imagePart, readAiConfig, registerRole, fakeTransport } from '../src/ai/index.js';
+import { roleRoutes } from '../src/ai/config.js';
 import { createQuotaLedger } from '../src/aiQuotaLedger.js';
 import { checkSchema, extractJson, isFree, parseModels } from '../src/ai/util.js';
 
 // A role of the test's own: the module ships MATCH and DEDUPE only, both with defaults.
 registerRole('SAMPLE');
 
-const PRIMARY = 'https://llm.example/v1';
+const NR = 'http://9router:20128/v1';
 const OR = 'https://openrouter.ai/api/v1';
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 
@@ -30,6 +31,7 @@ function transport(respond) {
 const answer = (content, extra = {}) => ({ status: 200, body: { choices: [{ message: { content }, finish_reason: 'stop' }], ...extra } });
 const orUsage = { usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.0001, completion_tokens_details: { reasoning_tokens: 2 } } };
 const env = (over = {}) => ({ OPENROUTER_API_KEY: 'or-key', ...over });
+const nrEnv = (over = {}) => env({ NINEROUTER_BASE_URL: NR + '/', NINEROUTER_API_KEY: 'r9-key', ...over });
 const make = (envVars, respond, extra = {}) => {
   const fetch = transport(respond);
   const warnings = [];
@@ -39,10 +41,10 @@ const make = (envVars, respond, extra = {}) => {
   return { ai, fetch, warnings };
 };
 const user = (text) => [{ role: 'user', content: text }];
-const isPrimary = (call) => call.url.startsWith(PRIMARY);
+const isNr = (call) => call.url.startsWith(NR);
 
-test('a) without LLM_BASE_URL every call goes to OpenRouter with MODEL_<ROLE>', async () => {
-  const { ai, fetch } = make(env({ MODEL_SAMPLE: 'vendor/one,vendor/two', OPENROUTER_MODEL_SAMPLE: 'ignored/model' }), () => answer('xin chào', orUsage));
+test('a) without 9router every call goes to OpenRouter with OPENROUTER_MODEL_<ROLE>', async () => {
+  const { ai, fetch } = make(env({ OPENROUTER_MODEL_SAMPLE: 'vendor/one,vendor/two' }), () => answer('xin chào', orUsage));
   const result = await ai.chat('SAMPLE', user('hello'));
   assert.equal(result.text, 'xin chào');
   assert.equal(result.provider, 'openrouter');
@@ -51,74 +53,43 @@ test('a) without LLM_BASE_URL every call goes to OpenRouter with MODEL_<ROLE>', 
   assert.equal(fetch.calls[0].url, OR + '/chat/completions');
   assert.equal(fetch.calls[0].auth, 'Bearer or-key');
   assert.deepEqual(ai.modelsFor('SAMPLE'), [{ provider: 'openrouter', model: 'vendor/one' }, { provider: 'openrouter', model: 'vendor/two' }]);
-  // MODEL_PRIMARY is a primary-provider slug: without a primary provider the role falls back to its OpenRouter list.
-  const { ai: plain } = make(env({ MODEL_PRIMARY: 'th-only', OPENROUTER_MODEL_SAMPLE: 'vendor/or' }), () => answer('x'));
-  assert.deepEqual(plain.modelsFor('SAMPLE'), [{ provider: 'openrouter', model: 'vendor/or' }]);
+  // MATCH defaults: 9router's free model first when configured, openrouter/free after.
+  assert.deepEqual(make(nrEnv(), () => answer('x')).ai.modelsFor('MATCH'), [{ provider: '9router', model: 'oc/deepseek-v4.1-flash-free' }, { provider: 'openrouter', model: 'openrouter/free' }]);
+  assert.deepEqual(make(env(), () => answer('x')).ai.modelsFor('MATCH'), [{ provider: 'openrouter', model: 'openrouter/free' }]);
 });
 
-test('b) primary 402 / 429 / 5xx falls back to OpenRouter with OPENROUTER_MODEL_<ROLE>', async () => {
-  for (const status of [402, 429, 500, 503]) {
-    const vars = env({ LLM_BASE_URL: PRIMARY + '/', LLM_API_KEY: 'th-key', MODEL_PRIMARY: 'deep:free', OPENROUTER_MODEL_SAMPLE: 'or/model' });
-    const { ai, fetch } = make(vars, (call) => (isPrimary(call) ? { status, body: { error: { message: 'nope' } } } : answer('ok', orUsage)));
-    const result = await ai.chat('SAMPLE', user('hi'));
-    assert.equal(result.provider, 'openrouter', 'status ' + status);
-    assert.equal(result.model, 'or/model');
-    const primaryCalls = fetch.calls.filter(isPrimary);
-    assert.equal(primaryCalls.length, status === 402 ? 1 : 3, 'bounded retries on the same pair for ' + status);
-    assert.equal(primaryCalls[0].auth, 'Bearer th-key');
-    assert.equal(fetch.calls.at(-1).auth, 'Bearer or-key');
-    assert.deepEqual(result.attempts.map((a) => a.provider), [...primaryCalls.map(() => 'llm.example'), 'openrouter']);
-    // The next call starts on OpenRouter while the primary pair is parked.
-    fetch.calls.length = 0;
-    await ai.chat('SAMPLE', user('again'));
-    assert.equal(fetch.calls.filter(isPrimary).length, 0, 'parked after ' + status);
-  }
-});
-
-test('b) a 401 key and a network error / timeout also fall through, and a 429 retry can succeed', async () => {
-  const vars = env({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'bad-key', MODEL_PRIMARY: 'deep', OPENROUTER_MODEL_PRIMARY: 'or/model' });
-  const { ai, warnings } = make(vars, (call) => (isPrimary(call) ? { status: 401, body: {} } : answer('ok')));
+test('b) a 401 and a network error / timeout fall through to the next provider', async () => {
+  const vars = nrEnv({ NINEROUTER_MODEL_SAMPLE: 'r/x', OPENROUTER_MODEL_PRIMARY: 'or/model' });
+  const { ai, warnings } = make(vars, (call) => (isNr(call) ? { status: 401, body: {} } : answer('ok')));
   assert.equal((await ai.chat('SAMPLE', user('x'))).provider, 'openrouter');
-  assert.ok(warnings.some((w) => /llm\.example k1 \([0-9a-f]{6}\) disabled/.test(w)));
-  assert.ok(warnings.every((w) => !w.includes('bad-key')), 'keys never reach a log line');
+  assert.ok(warnings.some((w) => /9router k1 \([0-9a-f]{6}\) disabled/.test(w)));
+  assert.ok(warnings.every((w) => !w.includes('r9-key')), 'the key never reaches a log line');
   const { ai: dead } = make(env({ OPENROUTER_API_KEY: 'bad-or-key', OPENROUTER_MODEL_SAMPLE: 'a/one,b/two' }), () => ({ status: 401, body: {} }));
   const err = await dead.chat('SAMPLE', user('x')).catch((e) => e);
   assert.ok(err instanceof AiError && err.blocked, 'every key rejected = unavailable');
   assert.ok(!JSON.stringify({ m: err.message, a: err.attempts }).includes('bad-or-key'), 'keys never reach an error');
 
   const timeout = Object.assign(new Error('t'), { name: 'TimeoutError' });
-  const { ai: flaky } = make(vars, (call) => (isPrimary(call) ? timeout : answer('ok')));
+  const { ai: flaky } = make(vars, (call) => (isNr(call) ? timeout : answer('ok')));
   const r = await flaky.chat('SAMPLE', user('x'));
   assert.deepEqual(r.attempts.map((a) => a.reason), ['timeout', 'ok']);
-
-  let n = 0;
-  const { ai: retry } = make(vars, (call) => (isPrimary(call) && ++n === 1 ? { status: 429, body: {}, headers: { 'retry-after': '1' } } : answer('ok')));
-  assert.equal((await retry.chat('SAMPLE', user('x'))).provider, 'llm.example');
 });
 
-test('c) primary body has no usage/reasoning/OpenRouter headers; the OpenRouter body has both', async () => {
-  const vars = env({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'th', MODEL_PRIMARY: 'deep:free', MODEL_FALLBACK: 'mimo:free', OPENROUTER_MODEL_PRIMARY: 'or/m' });
-  const { ai, fetch } = make(vars, (call) => (isPrimary(call) ? { status: 503, body: {} } : answer('ok', orUsage)));
+
+test('c) the OpenRouter body has usage, reasoning and its headers; usage/cost may be absent', async () => {
+  const { ai, fetch } = make(env({ OPENROUTER_MODEL_PRIMARY: 'or/m' }), () => answer('ok', orUsage));
   const result = await ai.chat('SAMPLE', user('hi'), { reasoning: 'high', maxTokens: 100 });
-  const primary = fetch.calls.find(isPrimary);
-  assert.equal(primary.body.usage, undefined);
-  assert.equal(primary.body.reasoning, undefined);
-  assert.equal(primary.init.headers['x-title'], undefined);
-  assert.equal(primary.init.headers['http-referer'], undefined);
-  assert.equal(primary.body.max_tokens, 100);
-  assert.equal(primary.body.temperature, 0);
-  const or = fetch.calls.at(-1);
+  const or = fetch.calls[0];
   assert.deepEqual(or.body.usage, { include: true });
   assert.deepEqual(or.body.reasoning, { effort: 'high' });
+  assert.equal(or.body.max_tokens, 100);
+  assert.equal(or.body.temperature, 0);
   assert.equal(or.init.headers['x-title'], 'FilmBluesia');
-  // Both primary models were tried before OpenRouter, in order.
-  assert.deepEqual([...new Set(fetch.calls.filter(isPrimary).map((c) => c.body.model))], ['deep:free', 'mimo:free']);
   assert.deepEqual(result.usage, { promptTokens: 10, completionTokens: 5, thoughtTokens: 2, totalTokens: 15, cost: 0.0001 });
 
-  // A primary answer without usage or cost is fine: usage null, cost null.
-  const { ai: ok } = make(vars, () => answer('ok'));
+  const { ai: ok } = make(env({ OPENROUTER_MODEL_PRIMARY: 'or/m' }), () => answer('ok'));
   assert.equal((await ok.chat('SAMPLE', user('hi'))).usage, null);
-  const { ai: noCost } = make(vars, () => answer('ok', { usage: { prompt_tokens: 3, completion_tokens: 1 } }));
+  const { ai: noCost } = make(env({ OPENROUTER_MODEL_PRIMARY: 'or/m' }), () => answer('ok', { usage: { prompt_tokens: 3, completion_tokens: 1 } }));
   assert.equal((await noCost.chat('SAMPLE', user('hi'))).usage.cost, null);
 
   // reasoning mapping on OpenRouter.
@@ -131,18 +102,18 @@ test('c) primary body has no usage/reasoning/OpenRouter headers; the OpenRouter 
 });
 
 test('d) bad JSON moves to the next pair; when every pair fails AiError lists every reason', async () => {
-  const vars = env({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'th', MODEL_PRIMARY: 'deep', OPENROUTER_MODEL_MATCH: 'or/a,or/b' });
-  const { ai } = make(vars, (call) => (call.body.model === 'or/b' ? answer('```json\n{"results":[1]}\n```') : answer('not json at all')));
+  const vars = nrEnv({ NINEROUTER_MODEL_MATCH: 'r9/deep', OPENROUTER_MODEL_MATCH: 'or/a,or/b' });
+  const { ai } = make(vars, (call) => answer(call.body.model === 'or/b' ? '```json\n{"results":[1]}\n```' : 'not json at all'));
   const good = await ai.json('MATCH', user('rank'));
   assert.deepEqual(good.data, { results: [1] });
-  assert.deepEqual(good.attempts.map((a) => a.model + ':' + a.reason.split(':')[0]), ['deep:bad JSON', 'or/a:bad JSON', 'or/b:ok']);
+  assert.deepEqual(good.attempts.map((a) => a.model + ':' + a.reason.split(':')[0]), ['r9/deep:bad JSON', 'or/a:bad JSON', 'or/b:ok']);
 
-  const { ai: bad } = make(vars, (call) => (isPrimary(call) ? answer('{"oops"') : call.body.model === 'or/a' ? { status: 400, body: { error: { message: 'bad request' } } } : { status: 200, body: '' }));
+  const { ai: bad } = make(vars, (call) => (isNr(call) ? answer('{"oops"') : call.body.model === 'or/a' ? { status: 400, body: { error: { message: 'bad request' } } } : { status: 200, body: '' }));
   const error = await bad.json('MATCH', user('rank')).catch((e) => e);
   assert.ok(error instanceof AiError);
   assert.equal(error.kind, 'content');
   assert.equal(error.permanent, true);
-  assert.deepEqual(error.attempts.map((a) => a.provider + '/' + a.model), ['llm.example/deep', 'openrouter/or/a', 'openrouter/or/a', 'openrouter/or/b']);
+  assert.deepEqual(error.attempts.map((a) => a.provider + '/' + a.model), ['9router/r9/deep', 'openrouter/or/a', 'openrouter/or/a', 'openrouter/or/b']);
   assert.match(error.message, /bad JSON/);
   assert.match(error.message, /empty or non-JSON body/);
 
@@ -163,7 +134,7 @@ test('d) bad JSON moves to the next pair; when every pair fails AiError lists ev
 
 test('e) a vision role skips models that cannot read images', async () => {
   registerRole('POSTER_TEST', { vision: true });
-  const vars = env({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'th', MODEL_POSTER_TEST: 'text-only,seeing', OPENROUTER_MODEL_POSTER_TEST: 'or/blind,or/eyes' });
+  const vars = nrEnv({ NINEROUTER_MODEL_POSTER_TEST: 'r9/x', OPENROUTER_MODEL_POSTER_TEST: 'text-only,seeing,or/blind,or/eyes' });
   const respond = (call) => {
     if (call.url.endsWith('/models')) return { status: 200, body: { data: [{ id: 'or/blind', architecture: { input_modalities: ['text'] } }, { id: 'or/eyes', architecture: { input_modalities: ['text', 'image'] } }] } };
     if (call.body.model === 'text-only') return { status: 400, body: { error: { message: 'This model does not support image input' } } };
@@ -171,6 +142,7 @@ test('e) a vision role skips models that cannot read images', async () => {
     return answer('a poster');
   };
   const { ai, fetch } = make(vars, respond);
+  assert.ok(!ai.modelsFor('POSTER_TEST').some((m) => m.provider === '9router'), '9router takes text only: no route for a vision role');
   const messages = [{ role: 'user', content: [{ type: 'text', text: 'what is this?' }, imagePart(PNG)] }];
   assert.match(messages[0].content[1].image_url.url, /^data:image\/png;base64,/);
   const result = await ai.chat('POSTER_TEST', messages);
@@ -184,6 +156,7 @@ test('e) a vision role skips models that cannot read images', async () => {
   fetch.calls.length = 0;
   await ai.chat('POSTER_TEST', user('text'));
   assert.equal(fetch.calls[0].body.model, 'text-only');
+  assert.ok(!fetch.calls.some(isNr));
   // A non-vision role refuses images outright.
   await assert.rejects(ai.chat('SAMPLE', messages), TypeError);
   assert.throws(() => imagePart(Buffer.from('nope')), TypeError);
@@ -191,7 +164,7 @@ test('e) a vision role skips models that cannot read images', async () => {
 
 test('f) response_format downgrades json_schema -> json_object -> none and remembers per provider+model', async () => {
   const schema = { type: 'object', required: ['ok'] };
-  const vars = env({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'th', MODEL_MATCH: 'deep', OPENROUTER_MODEL_MATCH: 'or/x' });
+  const vars = env({ OPENROUTER_MODEL_MATCH: 'or/x' });
   const seen = [];
   const { ai, fetch } = make(vars, (call) => {
     seen.push(call.body.response_format?.type ?? 'none');
@@ -231,22 +204,34 @@ test('g) a role added with one line works without touching the module', async ()
   assert.equal(ai.available('SUMMARY_TEST'), true);
   assert.equal((await ai.chat('SUMMARY_TEST', user('long text'))).text, 'short');
   assert.equal(fetch.calls[0].body.model, 'vendor/summary:free');
-  const { ai: own } = make(env({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'th', MODEL_PRIMARY: 'p1', MODEL_FALLBACK: 'p2', MODEL_SUMMARY_TEST: 'mine' }), () => answer('x'));
-  assert.deepEqual(own.modelsFor('SUMMARY_TEST'), [{ provider: 'llm.example', model: 'mine' }, { provider: 'openrouter', model: 'vendor/summary:free' }]);
-  const { ai: shared } = make(env({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'th', MODEL_PRIMARY: 'p1', MODEL_FALLBACK: 'p2', OPENROUTER_MODEL_PRIMARY: 'or/shared' }), () => answer('x'));
-  assert.deepEqual(shared.modelsFor('SUMMARY_TEST').map((m) => m.model), ['p1', 'p2', 'or/shared']);
+  // No default and no NINEROUTER_MODEL_*: no 9router route even with 9router configured.
+  assert.deepEqual(make(nrEnv(), () => answer('x')).ai.modelsFor('SUMMARY_TEST'), [{ provider: 'openrouter', model: 'vendor/summary:free' }]);
+  const { ai: own } = make(nrEnv({ NINEROUTER_MODEL_PRIMARY: 'r/p1', NINEROUTER_MODEL_SUMMARY_TEST: 'r/mine' }), () => answer('x'));
+  assert.deepEqual(own.modelsFor('SUMMARY_TEST'), [{ provider: '9router', model: 'r/mine' }, { provider: 'openrouter', model: 'vendor/summary:free' }]);
+  const { ai: shared } = make(nrEnv({ NINEROUTER_MODEL_PRIMARY: 'r/p1,r/p2', OPENROUTER_MODEL_PRIMARY: 'or/shared' }), () => answer('x'));
+  assert.deepEqual(shared.modelsFor('SUMMARY_TEST').map((m) => m.model), ['r/p1', 'r/p2', 'or/shared']);
   await assert.rejects(ai.chat('NOT_A_ROLE', user('x')), /unknown AI role/);
 });
 
-test('h) LLM_BASE_URL without LLM_API_KEY fails at startup with a clear error', () => {
-  assert.throws(() => readAiConfig({ LLM_BASE_URL: PRIMARY }), (e) => e instanceof AiConfigError && /LLM_API_KEY is required when LLM_BASE_URL is set/.test(e.message));
-  assert.throws(() => createAi({ env: { LLM_BASE_URL: PRIMARY, LLM_API_KEY: ' ' } }), AiConfigError);
-  assert.throws(() => readAiConfig({ LLM_BASE_URL: 'not a url', LLM_API_KEY: 'k' }), /not a valid URL/);
-  const cfg = readAiConfig({ LLM_BASE_URL: PRIMARY + '//', LLM_API_KEY: 'k' });
-  assert.equal(cfg.primary.baseUrl, PRIMARY);
-  assert.equal(cfg.primary.name, 'llm.example');
-  assert.equal(readAiConfig({}).primary, null);
+test('h) removed env (primary provider, opencode sidecar) only warns; a stale OPENCODE_URL does not stop startup', () => {
+  const warnings = [];
+  const old = readAiConfig({ LLM_BASE_URL: 'https://llm.example/v1', LLM_API_KEY: 'secret-k', MODEL_PRIMARY: 'deep', MODEL_MATCH: 'x', OPENROUTER_API_KEY: 'or' }, { warn: (m) => warnings.push(m) });
+  assert.equal(old.primary, undefined);
+  for (const name of ['LLM_BASE_URL', 'LLM_API_KEY', 'MODEL_PRIMARY', 'MODEL_MATCH']) assert.ok(warnings.some((w) => w.includes(name + ' is no longer read')), name);
+  assert.ok(warnings.every((w) => !w.includes('secret-k')));
+
+  // A stack .env from the opencode days: OPENCODE_URL without a password, a malformed URL, model lists.
+  const stale = [];
+  const legacy = { OPENCODE_URL: 'not a url', OPENCODE_SERVER_PASSWORD: 'oc-secret', OPENCODE_MODEL_PRIMARY: 'opencode/p', OPENCODE_MODEL_MATCH: 'opencode/big-pickle', OPENCODE_MODEL_DEDUPE: 'x/y', OPENCODE_CREDENTIALS_DIR: './opencode' };
+  const cfg = readAiConfig({ ...legacy, OPENROUTER_API_KEY: 'or' }, { warn: (m) => stale.push(m) });
+  assert.equal(cfg.opencode, undefined);
+  for (const name of Object.keys(legacy)) assert.ok(stale.some((w) => w.includes(name + ' is no longer read')), name);
+  assert.ok(stale.every((w) => !w.includes('oc-secret')));
+  const { ai } = make({ OPENCODE_URL: 'http://opencode:4096', OPENROUTER_API_KEY: 'or' }, () => answer('x'));
+  assert.deepEqual(ai.modelsFor('MATCH'), [{ provider: 'openrouter', model: 'openrouter/free' }], 'no opencode route, MATCH still has OpenRouter');
+  assert.doesNotThrow(() => createAi({ env: { OPENCODE_URL: 'http://opencode:4096' }, warn: () => {} }));
 });
+
 
 test('deprecated names still work and warn once at startup; new names win', () => {
   const warnings = [];
@@ -345,6 +330,8 @@ test('AI_FAKE=1 answers without network or keys', async () => {
 test('util: models, JSON extraction, schema subset', () => {
   assert.deepEqual(parseModels('a/b:free, c:10:500, a/b:free'), [{ id: 'a/b:free', rpm: 20 }, { id: 'c', rpm: 10, rpd: 500 }]);
   assert.deepEqual(parseModels('deep:free', { freeRpm: 0 }), [{ id: 'deep:free', rpm: 0 }]);
+  for (const id of ['a/b:free', 'opencode/glm-5.3-flash-free', 'openrouter/free']) assert.equal(isFree(id), true, id);
+  for (const id of ['opencode/claude-haiku-5-5', 'opencode/big-pickle', 'a/b']) assert.equal(isFree(id), false, id);
   assert.deepEqual(extractJson('noise {"a":[1]} tail').value, { a: [1] });
   assert.deepEqual(extractJson('[1,2]').value, [1, 2]);
   assert.equal(extractJson('nothing').ok, false);
@@ -387,62 +374,49 @@ test('ported from the old rotation: key only in the header, 200 carrying an erro
   assert.ok(clock - first >= 3000);
 });
 
-test('a 429 auth lockout (Token Harbor after bad keys) disables the key at once, no try of the next primary model', async () => {
-  const vars = env({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'bad', MODEL_PRIMARY: 'deep:free', MODEL_FALLBACK: 'mimo:free', OPENROUTER_MODEL_PRIMARY: 'or/m' });
-  const { ai, fetch, warnings } = make(vars, (call) => (isPrimary(call)
-    ? { status: 429, body: { error: { message: 'Too many failed authentication attempts. Try again later.', code: 'rate_limit_exceeded' } }, headers: { 'retry-after': '1496' } }
-    : answer('ok')));
-  const r = await ai.chat('SAMPLE', user('x'));
-  assert.equal(r.provider, 'openrouter');
-  assert.deepEqual(r.attempts.map((a) => a.reason), ['http 429 (auth lockout)', 'ok']);
-  assert.equal(fetch.calls.filter(isPrimary).length, 1);
-  assert.ok(warnings.some((w) => /llm\.example k1 \([0-9a-f]{6}\) disabled: too many failed/.test(w)));
-  await ai.chat('SAMPLE', user('x'));
-  assert.equal(fetch.calls.filter(isPrimary).length, 1, 'the key stays off for Retry-After');
-});
-
-test('a spent Token Harbor free allowance parks the whole key until the stated reset date', async () => {
-  const vars = env({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'th', MODEL_PRIMARY: 'deep:free', MODEL_FALLBACK: 'mimo:free', OPENROUTER_MODEL_PRIMARY: 'or/m' });
-  const message = "You've used this period's free allowance. Your next rolling 7-day period starts on 10 Oct 2026 at 01:00 UTC. Use the paid model.";
-  const { ai, fetch, warnings } = make(vars, (call) => (isPrimary(call)
-    ? { status: 429, body: { error: { message, code: 'free_tier_limit_reached' } }, headers: { 'retry-after': '3600' } }
-    : answer('ok')));
-  const r = await ai.chat('SAMPLE', user('x'));
-  assert.equal(r.provider, 'openrouter');
-  assert.deepEqual(r.attempts.map((a) => a.reason), ['http 429 (free allowance used up)', 'ok']);
-  assert.equal(fetch.calls.filter(isPrimary).length, 1, 'the second primary model is not tried');
-  assert.ok(warnings.some((w) => /free allowance used up .*parked until 2026-10-10T01:00:00\.000Z/.test(w)));
-  await ai.chat('SAMPLE', user('x'));
-  assert.equal(fetch.calls.filter(isPrimary).length, 1, 'no probe before the reset');
-});
-
-test('AI_REASONING overrides the caller and reaches both providers', async () => {
-  const { createAi } = await import('../src/ai/index.js');
+test('AI_REASONING overrides the caller; OpenRouter takes a reasoning object, 9router the OpenAI-style field', async () => {
   const seen = [];
   const transport = async (url, init) => {
     seen.push({ url, body: JSON.parse(init.body) });
     if (seen.length === 1) return new Response('{}', { status: 500 });
     return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: {} }), { status: 200, headers: { 'content-type': 'application/json' } });
   };
-  const ai = createAi({ env: { LLM_BASE_URL: 'https://p.example/v1', LLM_API_KEY: 'k', MODEL_PRIMARY: 'm', OPENROUTER_API_KEY: 'o', OPENROUTER_MODEL_SAMPLE: 'x/y', AI_REASONING: 'medium', AI_RETRIES: '0' }, transport, sleep: async () => {}, warn: () => {} });
+  const ai = createAi({ env: { NINEROUTER_BASE_URL: NR, NINEROUTER_API_KEY: 'k', NINEROUTER_MODEL_SAMPLE: 'r/m', OPENROUTER_API_KEY: 'o', OPENROUTER_MODEL_SAMPLE: 'x/y', AI_REASONING: 'medium', AI_RETRIES: '0' }, transport, sleep: async () => {}, warn: () => {} });
   await ai.chat('SAMPLE', [{ role: 'user', content: 'hi' }], { reasoning: 'off' });
   assert.equal(seen[0].body.reasoning_effort, 'medium');
-  assert.equal(seen[0].body.reasoning, undefined);
+  assert.equal('reasoning' in seen[0].body, false);
   assert.deepEqual(seen[1].body.reasoning, { effort: 'medium' });
   assert.throws(() => createAi({ env: { AI_REASONING: 'huge' }, transport, warn: () => {} }), /AI_REASONING/);
 });
 
 test('DEDUPE borrows the MATCH models and keys unless it names its own, with its own paid cap', async () => {
   const { roleRoutes, rolePaidCap } = await import('../src/ai/config.js');
-  const borrowed = readAiConfig({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'k', MODEL_MATCH: 'deep', OPENROUTER_API_KEY: 'or', OPENROUTER_MODEL_MATCH: 'or/m' });
+  const borrowed = readAiConfig({ NINEROUTER_BASE_URL: NR, NINEROUTER_API_KEY: 'k', NINEROUTER_MODEL_MATCH: 'r/deep', OPENROUTER_API_KEY: 'or', OPENROUTER_MODEL_MATCH: 'or/m', AI_ROUTE_DEDUPE: '9router,openrouter' });
   assert.equal(roleRoutes(borrowed, 'DEDUPE').length, 2);
   assert.equal(JSON.stringify(roleRoutes(borrowed, 'DEDUPE').map((r) => r.models)), JSON.stringify(roleRoutes(borrowed, 'MATCH').map((r) => r.models)));
-  const own = readAiConfig({ LLM_BASE_URL: PRIMARY, LLM_API_KEY: 'k', MODEL_MATCH: 'deep', MODEL_DEDUPE: 'wide', OPENROUTER_API_KEY: 'or' });
+  const own = readAiConfig({ NINEROUTER_BASE_URL: NR, NINEROUTER_API_KEY: 'k', NINEROUTER_MODEL_MATCH: 'r/deep', NINEROUTER_MODEL_DEDUPE: 'r/wide', OPENROUTER_API_KEY: 'or', AI_ROUTE_DEDUPE: '9router,openrouter' });
   assert.match(JSON.stringify(roleRoutes(own, 'DEDUPE')[0].models), /wide/);
   assert.doesNotMatch(JSON.stringify(roleRoutes(own, 'DEDUPE')[0].models), /deep/);
+
   const capped = readAiConfig({ OPENROUTER_API_KEY: 'or', AI_PAID_DAILY_OUTPUT_TOKENS_MATCH: '100', AI_PAID_DAILY_OUTPUT_TOKENS_DEDUPE: '7' });
   assert.equal(rolePaidCap(capped, 'DEDUPE'), 7);
   assert.equal(rolePaidCap(capped, 'MATCH'), 100);
+});
+
+test('MATCH and DEDUPE default to a 1M paid cap and medium reasoning; env overrides, 0 lifts the cap', async () => {
+  const { rolePaidCap, roleReasoning } = await import('../src/ai/config.js');
+  const bare = readAiConfig({ OPENROUTER_API_KEY: 'or' });
+  for (const role of ['MATCH', 'DEDUPE']) {
+    assert.equal(rolePaidCap(bare, role), 1_000_000);
+    assert.equal(roleReasoning(bare, role), 'medium');
+  }
+  assert.equal(rolePaidCap(bare, 'SAMPLE'), null);
+  assert.equal(roleReasoning(bare, 'SAMPLE'), null);
+  const set = readAiConfig({ OPENROUTER_API_KEY: 'or', AI_PAID_DAILY_OUTPUT_TOKENS_DEDUPE: '0', AI_REASONING: 'off', AI_REASONING_MATCH: 'high' });
+  assert.equal(rolePaidCap(set, 'DEDUPE'), null);
+  assert.equal(rolePaidCap(set, 'MATCH'), 1_000_000);
+  assert.equal(roleReasoning(set, 'MATCH'), 'high');
+  assert.equal(roleReasoning(set, 'DEDUPE'), 'off');
 });
 
 test('openrouter/free counts as a free model', () => {
@@ -452,4 +426,88 @@ test('openrouter/free counts as a free model', () => {
   assert.equal(isFree('deepseek/deepseek-v4.1-flash'), false);
   assert.equal(isFree('openai/gpt-6-luna'), false);
   assert.deepEqual(parseModels('openrouter/free:20:300'), [{ id: 'openrouter/free', rpm: 20, rpd: 300 }]);
+});
+
+test('9router: first in line, plain OpenAI call, falls through to OpenRouter on 429', async () => {
+  const { ai, fetch } = make(nrEnv(), (call) => (call.url.startsWith(NR) ? { status: 200, body: answer('r9').body } : answer('other')));
+  assert.deepEqual(ai.modelsFor('MATCH').map((m) => m.provider + ':' + m.model), ['9router:oc/deepseek-v4.1-flash-free', 'openrouter:openrouter/free']);
+  const result = await ai.chat('MATCH', user('hi'));
+  assert.equal(result.provider, '9router');
+  assert.equal(fetch.calls[0].url, NR + '/chat/completions');
+  assert.equal(fetch.calls[0].auth, 'Bearer r9-key');
+  for (const field of ['usage', 'reasoning']) assert.equal(field in fetch.calls[0].body, false, field);
+  assert.equal(fetch.calls[0].init.headers['http-referer'], undefined);
+  assert.equal(fetch.calls[0].body.model, 'oc/deepseek-v4.1-flash-free');
+
+  const down = make(nrEnv({ AI_RETRIES: '0' }), (call) => (call.url.startsWith(NR) ? { status: 429, body: { error: { message: 'slow down' } } } : answer('or')));
+  const fallback = await down.ai.chat('MATCH', user('hi'));
+  assert.equal(fallback.provider, 'openrouter');
+  assert.equal(fallback.text, 'or');
+});
+
+test('9router: model env, no key = no route, key without URL is a config error', () => {
+  assert.deepEqual(make(nrEnv({ NINEROUTER_MODEL_SAMPLE: 'a/b,c' }), () => answer('x')).ai.modelsFor('SAMPLE').filter((m) => m.provider === '9router').map((m) => m.model), ['a/b', 'c']);
+  assert.equal(make(env(), () => answer('x')).ai.modelsFor('MATCH').some((m) => m.provider === '9router'), false);
+  assert.equal(make(nrEnv({ NINEROUTER_API_KEY: '' }), () => answer('x')).ai.modelsFor('MATCH').some((m) => m.provider === '9router'), false);
+  assert.throws(() => readAiConfig({ NINEROUTER_API_KEY: 'k' }, { warn() {} }), AiConfigError);
+  assert.throws(() => readAiConfig({ NINEROUTER_BASE_URL: 'ftp://x', NINEROUTER_API_KEY: 'k' }, { warn() {} }), AiConfigError);
+});
+test('park ladder: timeouts park 2 x timeout doubling up to 30 min and reset on success; a 503 still parks 45 s', async () => {
+  let clock = Date.UTC(2026, 9, 7, 12);
+  let mode = 'timeout';
+  const timeout = Object.assign(new Error('t'), { name: 'TimeoutError' });
+  const fetch = transport(() => (mode === 'timeout' ? timeout : mode === '503' ? { status: 503, body: {} } : answer('ok')));
+  const ai = createAi({ env: env({ OPENROUTER_MODEL_SAMPLE: 'a/one' }), transport: fetch, now: () => clock, sleep: async (ms) => { clock += ms; }, retryBaseMs: 1, warn: () => {} });
+  const parked = async () => { const e = await ai.chat('SAMPLE', user('x'), { timeoutMs: 180000 }).catch((x) => x); assert.equal(e.kind, 'unavailable'); return e.retryAfterMs / 1000; };
+  const seen = [];
+  for (let i = 0; i < 5; i++) { seen.push(await parked()); clock += 1800000; }
+  assert.deepEqual(seen, [360, 720, 1440, 1800, 1800]);
+  mode = 'ok';
+  assert.equal((await ai.chat('SAMPLE', user('x'), { timeoutMs: 180000 })).text, 'ok');
+  mode = 'timeout';
+  assert.equal(await parked(), 360, 'a success resets the ladder');
+  clock += 1800000;
+  mode = 'ok';
+  await ai.chat('SAMPLE', user('x'), { timeoutMs: 180000 });
+  mode = '503';
+  const wait = await parked();
+  assert.ok(wait <= 45 && wait > 44, '503 keeps the short ladder: ' + wait);
+});
+
+test('attemptLine: one line for a failed attempt, nothing for a success, no key material', () => {
+  const failed = { role: 'MATCH', provider: 'openrouter', model: 'a/one', key: 'k1', ok: false, error: 'timeout sk-secret'.replace('sk-secret', '') + 'x'.repeat(200), status: null, latencyMs: 180001, completionTokens: null };
+  const line = attemptLine(failed);
+  assert.match(line, /^\[ai\] attempt role=MATCH provider=openrouter model=a\/one key=k1 error="timeout x+" status=- ms=180001 out=-$/);
+  assert.ok(!line.includes('\n') && line.length < 260 && !line.includes('sk-secret'));
+  assert.equal(attemptLine({ ...failed, ok: true }), null);
+  assert.match(attemptLine({ ...failed, status: 503, completionTokens: 7 }), /status=503 ms=180001 out=7$/);
+  // end to end: the real record of a failed call carries no key value
+  const records = [];
+  const { ai } = make(env({ OPENROUTER_API_KEY: 'sk-secret', OPENROUTER_MODEL_SAMPLE: 'a/one' }), () => ({ status: 500, body: {} }), { onCall: (r) => records.push(attemptLine(r)) });
+  return ai.chat('SAMPLE', user('x')).catch(() => {
+    assert.ok(records.length > 0 && records.every((l) => l.startsWith('[ai] attempt ') && !l.includes('sk-secret')));
+  });
+});
+
+test('old ROUTER9_* names still work as a fallback, warn once each, never print a value', async () => {
+  const secret = 'old-secret-key-123';
+  const { ai, fetch, warnings } = make(env({ ROUTER9_BASE_URL: NR, ROUTER9_API_KEY: secret, ROUTER9_MODEL_MATCH: 'old/model' }), () => answer('x'));
+  assert.deepEqual(ai.modelsFor('MATCH')[0], { provider: '9router', model: 'old/model' });
+  await ai.chat('MATCH', user('hi'));
+  assert.ok(isNr(fetch.calls[0]) && fetch.calls[0].auth === 'Bearer ' + secret);
+  for (const old of ['ROUTER9_BASE_URL', 'ROUTER9_API_KEY', 'ROUTER9_MODEL_MATCH']) {
+    assert.equal(warnings.filter((w) => w.includes(old + ' is deprecated, rename it to ' + old.replace('ROUTER9_', 'NINEROUTER_'))).length, 1, old);
+  }
+  assert.ok(!warnings.some((w) => w.includes(secret) || w.includes('old/model') || w.includes(NR)), warnings.join('|'));
+  assert.deepEqual(readAiConfig({ ROUTER9_BASE_URL: NR, ROUTER9_API_KEY: secret }, { warn() {} }).deprecated, ['ROUTER9_BASE_URL', 'ROUTER9_API_KEY']);
+});
+
+test('NINEROUTER_* wins over ROUTER9_* when both are set', async () => {
+  const warnings = [];
+  const cfg = readAiConfig({ NINEROUTER_BASE_URL: NR, NINEROUTER_API_KEY: 'new-key', NINEROUTER_MODEL_MATCH: 'new/m', ROUTER9_BASE_URL: 'http://old:1/v1', ROUTER9_API_KEY: 'old-key', ROUTER9_MODEL_MATCH: 'old/m' }, { warn: (m) => warnings.push(m) });
+  assert.equal(cfg.nineRouter.baseUrl, NR);
+  assert.deepEqual(cfg.nineRouter.keys, ['new-key']);
+  assert.equal(roleRoutes(cfg, 'MATCH')[0].models[0].id ?? roleRoutes(cfg, 'MATCH')[0].models[0].model, 'new/m');
+  assert.equal(warnings.filter((w) => /ignored because NINEROUTER_/.test(w)).length, 3);
+  assert.ok(!warnings.some((w) => w.includes('old-key') || w.includes('new-key')));
 });

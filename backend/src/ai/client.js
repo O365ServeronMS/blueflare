@@ -1,4 +1,4 @@
-import { readAiConfig, getRole, roleRoutes, roleTimeoutMs, rolePaidCap, roleReasoning } from './config.js';
+import { AI_DEFAULTS, readAiConfig, getRole, roleRoutes, roleTimeoutMs, rolePaidCap, roleReasoning } from './config.js';
 import {
   checkSchema, classifyRateLimit, contentText, extractJson, isFree, keyFingerprint, nextUtcMidnight, scopedFingerprint,
   sniffImageType, usageOf
@@ -9,11 +9,11 @@ import {
  * `json(role, messages, options)`; HTTP, keys, model order, fallback, retries, quota and
  * response_format negotiation all live here.
  *
- * Order of attempts: primary provider x its models, then OpenRouter x its models (see
+ * Order of attempts: 9router x its models, then OpenRouter x its models (see
  * config.js roleRoutes); inside a model, keys in order. A pair moves aside on 401/402,
  * 408/429/5xx (after AI_RETRIES tries), network error, timeout, empty answer, broken JSON,
  * schema failure, or an image it cannot read. OpenRouter-only body fields (usage, reasoning)
- * and headers are never sent to the primary provider. Keys travel only in the Authorization
+ * and headers go to OpenRouter only. Keys travel only in the Authorization
  * header: never in a URL, error, attempt or log line.
  */
 
@@ -27,11 +27,6 @@ const JSON_INSTRUCTION = 'Answer with a single valid JSON value only: no markdow
 const MODEL_GONE = /not a valid model|no endpoints|model[^.]{0,40}(not found|does not exist|not exist|unknown)|unknown model|not supported|unsupported model/i;
 const PARAMS_REJECTED = /requested parameters|response_format|json_schema|json_object|structured output/i;
 const IMAGE_REJECTED = /image|vision|multimodal|modalit/i;
-// Token Harbor: the whole free allowance of the key is spent until a stated date, for every model.
-const FREE_ALLOWANCE_DONE = /free_tier_limit_reached|used this period.s free allowance/i;
-const ALLOWANCE_RESET = /starts on (\d{1,2} [A-Za-z]{3,9} \d{4}) at (\d{1,2}:\d{2}) UTC/i;
-const MAX_ALLOWANCE_PARK_MS = 8 * 24 * 60 * 60 * 1000;
-const AUTH_LOCKOUT = /failed authenticat|authentication attempts|invalid (api )?key|api key (is )?(invalid|revoked)/i;
 
 /** The only error the AI module throws for a failed call. `attempts`: [{ provider, model, reason }]. */
 export class AiError extends Error {
@@ -284,7 +279,8 @@ export function createAi(options = {}) {
       if (model.rpm) pair.nextAt = t + Math.ceil(60000 / model.rpm) + SPACING_MARGIN_MS;
       const formatIndex = mode === 'json' ? Math.max(opts.schema ? 0 : 1, state.formats.get(mid) ?? 0) : -1;
       const format = formatIndex >= 0 ? FORMATS[formatIndex] : null;
-      const body = requestBody(provider, model, messages, opts, format, opts.schema, maxTokens);
+      const chatBody = requestBody(provider, model, messages, opts, format, opts.schema, maxTokens);
+      const body = chatBody;
       const handle = ledger ? await ledger.begin(ledgerId(key, role), model.id, est, t) : null;
       const started = now();
 
@@ -295,12 +291,8 @@ export function createAi(options = {}) {
       let headers = null;
       let networkReason = null;
       try {
-        const response = await (transport ?? globalThis.fetch)(provider.baseUrl + '/chat/completions', {
-          method: 'POST',
-          headers: headersFor(provider, key),
-          body: JSON.stringify(body),
-          signal: opts.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), opts.signal]) : AbortSignal.timeout(timeoutMs)
-        });
+        const signal = opts.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), opts.signal]) : AbortSignal.timeout(timeoutMs);
+        const response = await (transport ?? globalThis.fetch)(provider.baseUrl + '/chat/completions', { method: 'POST', headers: headersFor(provider, key), body: JSON.stringify(body), signal });
         status = response.status;
         headers = response.headers;
         raw = await response.text().catch(() => '');
@@ -322,7 +314,7 @@ export function createAi(options = {}) {
           throw fail('unavailable', 1000);
         }
         reason = networkReason;
-        announce(pair, now() + Math.min(cfg.transientParkMs * 2 ** pair.transientFails++, cfg.transientParkMaxMs, cfg.cooldownMs), provider.name + ' ' + key.name + ' model ' + model.id + ' ' + reason);
+        announce(pair, now() + Math.min(Math.max(2 * timeoutMs, cfg.transientParkMs) * 2 ** pair.transientFails++, AI_DEFAULTS.timeoutParkMaxMs, cfg.cooldownMs), provider.name + ' ' + key.name + ' model ' + model.id + ' ' + reason);
       } else if (status < 400) {
         const choice = json?.choices?.[0];
         const text = choice ? contentText(choice.message?.content) : '';
@@ -369,19 +361,6 @@ export function createAi(options = {}) {
       } else if (status === 404 || (status === 400 && MODEL_GONE.test(raw))) {
         reason = 'http ' + status + ' (model unavailable)';
         announce(modelState(mid), now() + cfg.cooldownMs, provider.name + ' model ' + model.id + ' unavailable (HTTP ' + status + ')');
-      } else if (status === 429 && AUTH_LOCKOUT.test(raw)) {
-        // Token Harbor: after failed logins the key/IP is locked out (429 + Retry-After). Every
-        // model of this key would fail the same way and each try may extend the lockout.
-        const { delayMs } = classifyRateLimit(raw, headers, now());
-        reason = 'http 429 (auth lockout)';
-        announce(keyState(key), now() + clamp(delayMs ?? cfg.cooldownMs), key.label + ' disabled: too many failed authentications (HTTP 429)');
-      } else if (status === 429 && FREE_ALLOWANCE_DONE.test(raw)) {
-        // Retry-After says 1h, but nothing works before the stated reset: park the key until then.
-        const m = ALLOWANCE_RESET.exec(raw);
-        const resetAt = m ? Date.parse(m[1] + ' ' + m[2] + ' UTC') : NaN;
-        const wait = Number.isFinite(resetAt) ? Math.min(Math.max(resetAt - now(), 60000), MAX_ALLOWANCE_PARK_MS) : cfg.cooldownMs;
-        reason = 'http 429 (free allowance used up)';
-        announce(keyState(key), now() + wait, key.label + ' free allowance used up (HTTP 429), parked until ' + new Date(now() + wait).toISOString());
       } else if (status === 429) {
         const { daily, delayMs } = classifyRateLimit(raw, headers, now());
         const tries = retried.get(pid) ?? 0;

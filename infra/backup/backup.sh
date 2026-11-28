@@ -18,7 +18,12 @@
 # Usage: backup.sh [--once]
 set -euo pipefail
 
-ENABLED=${BACKUP_ENABLED:-false}
+# Unset = on exactly when the S3 credentials are there; BACKUP_ENABLED=false pauses it.
+if [[ -n "${BACKUP_S3_ENDPOINT:-}" && -n "${BACKUP_S3_ACCESS_KEY_ID:-}" && -n "${BACKUP_S3_SECRET_ACCESS_KEY:-}" ]]; then
+  ENABLED=${BACKUP_ENABLED:-true}
+else
+  ENABLED=${BACKUP_ENABLED:-false}
+fi
 INTERVAL=${BACKUP_INTERVAL_SECONDS:-86400}
 START_DELAY=${BACKUP_START_DELAY_SECONDS:-300}
 DIRECTORY=${BACKUP_DIR:-/backups}
@@ -26,6 +31,7 @@ KEEP_LOCAL=${BACKUP_KEEP_LOCAL:-3}
 KEEP_REMOTE=${BACKUP_KEEP_REMOTE:-14}
 PREFIX=${BACKUP_S3_PREFIX:-postgres/}
 REGION=${BACKUP_S3_REGION:-auto}
+BACKUP_S3_BUCKET=${BACKUP_S3_BUCKET:-blueflare-backups}
 ONCE=${1:-}
 
 EMPTY_SHA=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855

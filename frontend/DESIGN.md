@@ -1,5 +1,8 @@
 # Blueflare UI v2
 
+Owns: the visual direction, tokens, layout and motion rules. Not here: data, cache and playback rules
+([CLAUDE.md](CLAUDE.md)). Token values: `design/`.
+
 ## Contents
 
 - [Product direction](#product-direction)
@@ -121,12 +124,12 @@ Horizontal page gutters are fluid from 16px mobile to 4vw desktop. The content c
 ## Image and LCP strategy
 
 - Use only the `i/m` and `i/d` URLs the catalog API emits; never create new variants, and never sign or re-key an image URL client-side.
-- Build-time Hero #1: present in initial HTML with `loading="eager"`, `fetchpriority="high"`, and `decoding="async"`.
+- Hero #1: server-rendered in the initial HTML with `loading="eager"` and `fetchpriority="high"` (`components/HeroSlider.tsx`).
 - Other hero candidates are not mounted as images until active.
 - All cards and recommendations: `loading="lazy"`, `decoding="async"`.
 - Preserve 2:3 and 16:9 aspect ratios to avoid layout shift.
 - Do not add broad preload, route prefetch, video preload, or a carousel dependency.
-- The static build serializes only Hero #1 and the first rail; hydration refreshes the full cached HomeViewModel and reveals later rails progressively.
+- The home page is a Server Component over the cached home ViewModel (`getHomeServer`); there is no static build and no client refetch of it.
 
 ## Performance budget
 

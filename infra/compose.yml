@@ -40,8 +40,8 @@ services:
     memswap_limit: 1536m
     cpus: 2.0
     environment:
-      POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_DB: ${POSTGRES_DB:-blueflare}
+      POSTGRES_USER: ${POSTGRES_USER:-blueflare}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       # PostgreSQL 18+ stores PGDATA below the parent mount, so POSTGRES_MOUNT
@@ -49,7 +49,7 @@ services:
       # layout again is a dump-and-restore into a fresh volume.
       - postgres-data:${POSTGRES_MOUNT:-/var/lib/postgresql}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-blueflare} -d ${POSTGRES_DB:-blueflare}"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -107,8 +107,10 @@ services:
     cpus: 3.0
     env_file: ${BLUEFLARE_ENV_FILE:-.env}
     environment:
-      DATABASE_URL: ${DATABASE_URL}
-      REDIS_URL: ${REDIS_URL}
+      # Built from POSTGRES_* so the password lives in one key (it must be URL-safe,
+      # e.g. `openssl rand -hex`). DATABASE_URL in the stack .env still wins.
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-blueflare}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-blueflare}}
+      REDIS_URL: ${REDIS_URL:-redis://valkey:6379}
       # V8 old-space cap dưới mem_limit để cgroup không OOM-kill khi heap phình
       # (chừa ~512MB cho sharp/libvips, buffer ảnh và stack ngoài heap).
       NODE_OPTIONS: --max-old-space-size=1536
@@ -155,7 +157,8 @@ services:
       FEATURE_LOCAL_LIBRARY: ${FEATURE_LOCAL_LIBRARY:-true}
       HOME_SECTION_LIMIT: ${HOME_SECTION_LIMIT:-16}
       RAIL_SLIDE_DURATION_MS: ${RAIL_SLIDE_DURATION_MS:-300}
-      TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
+      # Public site key of the phim.bluesia.net widget (not a secret); the secret key is api-only.
+      TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-0x4AAAAAAFJ3empfh3F0NReh}
       NODE_ENV: production
       NODE_OPTIONS: --max-old-space-size=512
       # cluster.mjs: một Node chỉ dùng được ~1 core, nên chạy N worker sau một
@@ -194,8 +197,8 @@ services:
     command: ["node", "src/worker.js"]
     env_file: ${BLUEFLARE_ENV_FILE:-.env}
     environment:
-      DATABASE_URL: ${DATABASE_URL}
-      REDIS_URL: ${REDIS_URL}
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-blueflare}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-blueflare}}
+      REDIS_URL: ${REDIS_URL:-redis://valkey:6379}
       NODE_OPTIONS: --max-old-space-size=384
       FRONTEND_REVALIDATE_SECRET: ${FRONTEND_REVALIDATE_SECRET:-}
       FRONTEND_REVALIDATE_URL: http://frontend:3000/api/internal/revalidate
@@ -222,14 +225,17 @@ services:
       start_period: 2m
     networks:
       - backend
+      # Shared only with the 9router stack (/opt/stacks/9router); NINEROUTER_BASE_URL=http://9router:20128/v1.
+      # Created once by hand: docker network create blueflare-ai (compose refuses to start without it).
+      - ai
 
   backup:
     container_name: blueflare-backup
     build:
       context: ${BLUEFLARE_SRC:-/home/ubuntu/blueflare}/infra/backup
     # unless-stopped so the daemon survives a reboot: on SIGTERM the script
-    # exits 0, which `on-failure` treats as done. With BACKUP_ENABLED=false
-    # the script idles rather than exiting, so there is no restart loop.
+    # exits 0, which `on-failure` treats as done. When off (no S3 credentials, or
+    # BACKUP_ENABLED=false) the script idles rather than exiting, so there is no restart loop.
     restart: unless-stopped
     user: "1000:1000"
     # Only the keys infra/backup/*.sh reads (the script holds its own defaults, so
@@ -242,9 +248,11 @@ services:
       BACKUP_KEEP_LOCAL: ${BACKUP_KEEP_LOCAL:-}
       BACKUP_KEEP_REMOTE: ${BACKUP_KEEP_REMOTE:-}
       BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
-      BACKUP_S3_REGION: ${BACKUP_S3_REGION:-}
-      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
-      BACKUP_S3_PREFIX: ${BACKUP_S3_PREFIX:-}
+      # Defaults here as well as in backup.sh, so an older backup image (rollback)
+      # still gets them when the stack .env leaves them out.
+      BACKUP_S3_REGION: ${BACKUP_S3_REGION:-auto}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-blueflare-backups}
+      BACKUP_S3_PREFIX: ${BACKUP_S3_PREFIX:-postgres/}
       BACKUP_S3_ACCESS_KEY_ID: ${BACKUP_S3_ACCESS_KEY_ID:-}
       BACKUP_S3_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:-}
       POSTGRES_DB: ${POSTGRES_DB:-blueflare}
@@ -253,6 +261,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # Image postgres khai báo VOLUME /var/lib/postgresql; backup chỉ cần pg_dump nên dùng tmpfs để khỏi sinh volume ẩn danh mỗi lần recreate.
+    tmpfs:
+      - /var/lib/postgresql
     volumes:
       - ${BACKUP_HOST_DIR:-./backups/postgres}:/backups
     networks:
@@ -261,11 +272,15 @@ services:
 networks:
   backend:
     driver: bridge
+  ai:
+    name: blueflare-ai
+    external: true
 
 volumes:
   postgres-data:
-    # Compose keeps the logical volume name stable while POSTGRES_VOLUME lets
-    # an upgrade restore into a new physical volume and retain the old one for
-    # rollback. The default matches the existing production volume name.
-    name: ${POSTGRES_VOLUME:-blueflare_postgres-data}
+    # Compose keeps the logical volume name stable while POSTGRES_VOLUME names the
+    # physical volume, so an upgrade restores into a new one and keeps the old for
+    # rollback. No default on purpose: a wrong or missing name would start an EMPTY
+    # database (and the backup would then upload empty dumps), so compose refuses.
+    name: ${POSTGRES_VOLUME:?POSTGRES_VOLUME must name the existing PostgreSQL volume (docker volume ls)}
   valkey-data:

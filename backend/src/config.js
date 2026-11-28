@@ -79,6 +79,9 @@ export const config = Object.freeze({
   tmdbCreditsCastLimit: integer('TMDB_CREDITS_CAST_LIMIT', 12, 1),
   tmdbCreditsRefreshMs: integer('TMDB_CREDITS_REFRESH_MS', 90 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
   tmdbCreditsRetryMs: integer('TMDB_CREDITS_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
+  // New titles (created within MDBLIST_NEW_WINDOW_DAYS): TMDB often has no cast or votes yet.
+  tmdbCreditsEmptyRetryMs: integer('TMDB_CREDITS_EMPTY_RETRY_MS', 7 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
+  tmdbVoteRetryNewMs: integer('TMDB_VOTE_RETRY_NEW_MS', 2 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
 
   // TMDB user reviews for the detail page, per catalog row with a verified TMDB
   // identity. Plain text only; spoiler flag and score are computed at write time.
@@ -115,6 +118,19 @@ export const config = Object.freeze({
     ? process.env.TMDB_SEASON_INFER_MODE
     : 'off',
   tmdbSeasonInferBatch: integer('TMDB_SEASON_INFER_BATCH', 100, 1),
+  // TMDB/IMDb ids the providers publish (providerIdentitySync.js): off | dry-run (decide and record only) | apply.
+  providerTmdbMode: ['off', 'dry-run', 'apply'].includes(process.env.PROVIDER_TMDB_MODE) ? process.env.PROVIDER_TMDB_MODE : 'dry-run',
+  // Which writes apply mode may make, rolled out one at a time: fill (empty id/season, imdb), season (rewrite a
+  // stored season of the same id), overwrite (another id), merge (fold into the row already holding the id).
+  providerTmdbTiers: csv('PROVIDER_TMDB_TIERS', 'fill').filter((tier) => ['fill', 'season', 'overwrite', 'merge'].includes(tier)),
+  providerTmdbOverwritePerDay: integer('PROVIDER_TMDB_OVERWRITE_PER_DAY', 300, 0),
+  providerTmdbBatch: integer('PROVIDER_TMDB_BATCH', 2000, 1),
+  providerTmdbLookupsPerCycle: integer('PROVIDER_TMDB_LOOKUPS_PER_CYCLE', 200, 0),
+  // A fill resting on one provider (single-provider, season-unknown) is written only when the TMDB title exists and
+  // its year is within one of the row's; otherwise it is queued for the AI match as 'provider-unverified'.
+  providerTmdbVerify: boolean('PROVIDER_TMDB_VERIFY', true),
+  providerIdsPagesPerRun: integer('PROVIDER_IDS_PAGES_PER_RUN', 30, 0),
+  providerIdsRewalkDays: integer('PROVIDER_IDS_REWALK_DAYS', 30, 1),
   // Weekly catalog audit (catalogAudit.js, fifth worker loop): off | dry-run (log proposals only) | apply.
   catalogAuditMode: ['off', 'dry-run', 'apply'].includes(process.env.CATALOG_AUDIT_MODE) ? process.env.CATALOG_AUDIT_MODE : 'dry-run',
   // Weekly slot in Vietnam time (UTC+7, no DST): day 0 = Sunday, hour 0-23. A missed slot is caught up at start.
@@ -124,15 +140,20 @@ export const config = Object.freeze({
   catalogAuditBatch: integer('CATALOG_AUDIT_BATCH', 8, 1),
   catalogAuditBatchTokens: integer('CATALOG_AUDIT_BATCH_TOKENS', 16000, 1000),
   catalogAuditMaxActions: integer('CATALOG_AUDIT_MAX_ACTIONS', 500, 1),
-  tmdbMatchEnabled: boolean('TMDB_MATCH_ENABLED', false),
+  // Groups the model answered with nothing usable (no action, or every action refused by the gate) are remembered by
+  // input hash: dry-run only counts what apply would skip; apply leaves them out of the model packs for DAYS days.
+  catalogAuditMemoryMode: ['off', 'dry-run', 'apply'].includes(process.env.CATALOG_AUDIT_MEMORY_MODE) ? process.env.CATALOG_AUDIT_MEMORY_MODE : 'dry-run',
+  catalogAuditMemoryDays: integer('CATALOG_AUDIT_MEMORY_DAYS', 28, 1),
+  // Cast-verified match; also needs TMDB_ENABLED + TMDB_API_KEY (worker.js), so a stack without a key stays off.
+  tmdbMatchEnabled: boolean('TMDB_MATCH_ENABLED', true),
   tmdbMatchLimit: integer('TMDB_MATCH_LIMIT', 60, 1),
   tmdbMatchConcurrency: integer('TMDB_MATCH_CONCURRENCY', 2, 1),
   tmdbMatchRefreshMs: integer('TMDB_MATCH_REFRESH_MS', 30 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
   tmdbMatchRetryMs: integer('TMDB_MATCH_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
   // Primary-country slugs left unmatched on purpose (cast names do not transliterate).
   tmdbMatchSkipCountries: csv('TMDB_MATCH_SKIP_COUNTRIES', 'trung-quoc,hong-kong,nhat-ban,han-quoc,thai-lan'),
-  // AI candidate ranking for TMDB matching (role MATCH of src/ai: models, keys, timeout).
-  tmdbMatchAiEnabled: boolean('TMDB_MATCH_AI_ENABLED', false),
+  // AI candidate ranking for TMDB matching (role MATCH of src/ai: models, keys, timeout). Switched by
+  // TMDB_MATCH_AI_MODE alone; the old TMDB_MATCH_AI_ENABLED flag is gone (false there still means off).
   // Films are packed into one request until either limit.
   tmdbMatchAiBatchTokens: integer('TMDB_MATCH_AI_BATCH_TOKENS', 24000, 1000),
   tmdbMatchAiBatchMax: integer('TMDB_MATCH_AI_BATCH_MAX', 20, 1),
@@ -140,7 +161,13 @@ export const config = Object.freeze({
   tmdbMatchAiThinkT1: integer('TMDB_MATCH_AI_THINK_T1', 0, 0),
   tmdbMatchAiThinkT2: integer('TMDB_MATCH_AI_THINK_T2', 4096, 0),
   // Worker pass that applies the ranking: off | dry-run (audit rows only) | apply (assigns tmdb_id).
-  tmdbMatchAiMode: ['off', 'dry-run', 'apply'].includes(process.env.TMDB_MATCH_AI_MODE) ? process.env.TMDB_MATCH_AI_MODE : 'dry-run',
+  tmdbMatchAiMode: process.env.TMDB_MATCH_AI_ENABLED !== undefined && !boolean('TMDB_MATCH_AI_ENABLED')
+    ? 'off'
+    : ['off', 'dry-run', 'apply'].includes(process.env.TMDB_MATCH_AI_MODE) ? process.env.TMDB_MATCH_AI_MODE : 'off',
+  // Rows whose candidates the gate would reject whatever the model picks skip the model (provider reviews excepted).
+  tmdbMatchAiPregate: boolean('TMDB_MATCH_AI_PREGATE', true),
+  // Shadow of the deterministic one-passer rule: off | dry-run (records evidence.det). `apply` is not built yet and counts as dry-run.
+  tmdbMatchDeterministicMode: ['off', 'dry-run', 'apply'].includes(process.env.TMDB_MATCH_DETERMINISTIC_MODE) ? process.env.TMDB_MATCH_DETERMINISTIC_MODE : 'dry-run',
   tmdbMatchAiLimit: integer('TMDB_MATCH_AI_LIMIT', 100, 1),
   tmdbMatchAiRetryMs: integer('TMDB_MATCH_AI_RETRY_MS', 14 * 24 * 60 * 60 * 1000, 60 * 1000),
   tmdbMatchAiErrorRetryMs: integer('TMDB_MATCH_AI_ERROR_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
@@ -154,8 +181,8 @@ export const config = Object.freeze({
   tmdbMatchAiFreshMs: integer('TMDB_MATCH_AI_FRESH_MS', 3 * 24 * 60 * 60 * 1000, 60 * 1000),
 
   // MDBList supplies both Rotten Tomatoes critic and audience percentages shown
-  // on cards. Gated by the key list being non-empty, like TMDB above.
-  mdblistEnabled: boolean('MDBLIST_ENABLED', false),
+  // on cards. On whenever a key is set; MDBLIST_ENABLED=false pauses it without removing the keys.
+  mdblistEnabled: boolean('MDBLIST_ENABLED', true),
   mdblistApiKeys: [...new Set([
     String(process.env.MDBLIST_API_KEY || '').trim(),
     ...csv('MDBLIST_API_KEYS')
@@ -170,6 +197,9 @@ export const config = Object.freeze({
   // The API quota is counted per HTTP request and resets at 00:00 UTC.
   mdblistDailyBudget: integer('MDBLIST_DAILY_BUDGET', 1000, 0),
   mdblistBudgetReserve: integer('MDBLIST_BUDGET_RESERVE', 50, 0),
+  // The full-catalog backfill stops this many requests short of the ceiling so
+  // the visible-page pass always has quota left.
+  mdblistBackfillHeadroom: integer('MDBLIST_BACKFILL_HEADROOM', 200, 0),
   mdblistBatchLimit: integer('MDBLIST_BATCH_LIMIT', 60, 1),
   mdblistConcurrency: integer('MDBLIST_CONCURRENCY', 2, 1),
   // Matched rows refresh by title age (catalog_sort_at): new < 90 days, mid < 2 years, old beyond.
@@ -177,6 +207,16 @@ export const config = Object.freeze({
   mdblistRefreshMs: integer('MDBLIST_REFRESH_MS', 14 * 24 * 60 * 60 * 1000, 60 * 1000),
   mdblistRefreshOldMs: integer('MDBLIST_REFRESH_OLD_MS', 45 * 24 * 60 * 60 * 1000, 60 * 1000),
   mdblistMissRetryMs: integer('MDBLIST_MISS_RETRY_MS', 90 * 24 * 60 * 60 * 1000, 60 * 1000),
+  // New titles (created_at inside the window and year >= this year - 1) whose
+  // outside score may still be missing: retry sooner by age. Setting the three
+  // *_MS values to MDBLIST_MISS_RETRY_MS (7776000000) restores the 90-day cadence for unmatched /
+  // no-id rows; a matched row missing one score is capped by LEAST at its title-age cadence.
+  mdblistNewWindowDays: integer('MDBLIST_NEW_WINDOW_DAYS', 90, 1),
+  mdblistMissRetryFreshDays: integer('MDBLIST_MISS_RETRY_FRESH_DAYS', 14, 1),
+  mdblistMissRetryMidDays: integer('MDBLIST_MISS_RETRY_MID_DAYS', 45, 1),
+  mdblistMissRetryFreshMs: integer('MDBLIST_MISS_RETRY_FRESH_MS', 2 * 24 * 60 * 60 * 1000, 60 * 1000),
+  mdblistMissRetryMidMs: integer('MDBLIST_MISS_RETRY_MID_MS', 7 * 24 * 60 * 60 * 1000, 60 * 1000),
+  mdblistMissRetryNewMs: integer('MDBLIST_MISS_RETRY_NEW_MS', 14 * 24 * 60 * 60 * 1000, 60 * 1000),
   mdblistErrorRetryMs: integer('MDBLIST_ERROR_RETRY_MS', 60 * 60 * 1000, 60 * 1000),
   // Full-catalog backfill: walks the movies table by id cursor to reach rows the
   // demand-driven pass never sees. On by default; reset re-walks from the start.
@@ -252,12 +292,12 @@ export const config = Object.freeze({
   backfillStartPage: integer('BACKFILL_START_PAGE', 0, 0),
   // 0 = no ceiling; backfill runs until the provider reports it has no more pages.
   backfillEndPage: integer('BACKFILL_END_PAGE', 0, 0),
-  backfillPagesPerRun: integer('BACKFILL_PAGES_PER_RUN', 1, 1),
+  backfillPagesPerRun: integer('BACKFILL_PAGES_PER_RUN', 5, 1),
   backfillIntervalMs: integer('BACKFILL_INTERVAL_MS', 15 * 60 * 1000, 1000),
   backfillCooldownMs: integer('BACKFILL_COOLDOWN_MS', 0, 0),
   // A finished backfill walk restarts after this many days so list pages keep
   // refreshing last_seen_at / catching changed rows. 0 disables.
-  sweepCycleDays: integer('SWEEP_CYCLE_DAYS', 14, 0),
+  sweepCycleDays: integer('SWEEP_CYCLE_DAYS', 7, 0),
   // Stale-source refresh lane: re-fetch detail for sources not upserted for
   // staleSourceDays. Marking unavailable needs mode=apply and two 404s >= 7 days apart.
   // A failed attempt defers the source (stale_next_check_at), so it never holds the queue.

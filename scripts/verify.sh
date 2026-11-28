@@ -85,7 +85,7 @@ check_vitest_scope() {
 }
 
 check_compose() {
-  BLUEFLARE_ENV_FILE="$ROOT/backend/.env.example" docker compose -f infra/compose.yml config --quiet
+  BLUEFLARE_ENV_FILE="$ROOT/backend/.env.example" docker compose --env-file "$ROOT/backend/.env.example" -f infra/compose.yml config --quiet
 }
 
 # Mirrors infra/scripts/apply-env.sh: every live (uncommented) key in .env.example must exist in the stack
@@ -215,6 +215,18 @@ fi
 if [[ -r "$STACK_ENV" ]] && stray=$(stray_env_keys) && [[ -n "$stray" ]]; then
   printf 'WARN  %-13s        in the stack .env but not in .env.example: %s\n' env-stray "$stray"
   warn=$((warn + 1))
+fi
+
+# Doc lint is advice, not a gate: broken links, CLAUDE.md budgets, doc map coverage.
+if touches '\.md$'; then
+  if docs=$(cd "$ROOT" && python3 scripts/lib/check-docs.py); then
+    printf 'PASS  %-13s\n' docs; pass=$((pass + 1))
+  else
+    printf 'WARN  %-13s        %s\n' docs "$(tr '\n' ';' <<<"$docs")"
+    warn=$((warn + 1))
+  fi
+else
+  skip docs "no .md changes"
 fi
 
 # The smoke test probes the deployed containers, not the working tree.

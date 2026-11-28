@@ -1,5 +1,8 @@
 # AI module
 
+Owns: the AI module (`backend/src/ai/`): call API, roles, routing, fallback, quota, AI env.
+Not here: what the callers do with answers ([IDENTITY.md](IDENTITY.md)).
+
 Every model call in the backend goes through `backend/src/ai/`. No other file talks to
 an LLM over HTTP, reads AI env variables or implements fallback. Callers today: the TMDB AI match (role `MATCH`,
 `tmdbMatchAi.js`) and the weekly catalog audit (role `DEDUPE`, `catalogAudit.js`).
@@ -128,14 +131,7 @@ Defaults live in `src/ai/config.js` (`AI_DEFAULTS`, roles); `.env.example` mirro
 | `AI_PAID_DAILY_OUTPUT_TOKENS_<ROLE>` | role's `paidCap` (MATCH, DEDUPE: 1000000) | paid completion tokens per UTC day; 0 = no cap |
 | `AI_FAKE` | empty | `1` = canned answers, no network |
 
-Old names still work and log a deprecation warning at worker start:
-`OPENROUTER_API_KEYS`→`OPENROUTER_API_KEY`, `OPENROUTER_MATCH_MODELS`→`OPENROUTER_MODEL_MATCH`,
-`OPENROUTER_MATCH_PAID_DAILY_OUTPUT_TOKENS`→`AI_PAID_DAILY_OUTPUT_TOKENS_MATCH`,
-`TMDB_MATCH_AI_TIMEOUT_MS`→`AI_TIMEOUT_MS_MATCH`,
-`OPENROUTER_COOLDOWN_MS`→`AI_COOLDOWN_MS`. `OPENROUTER_BASE_URL` and
-`TMDB_MATCH_AI_TRANSIENT_PARK_{MS,MAX_MS}` are now constants (a set value is still used, with a
-warning); `TMDB_MATCH_AI_RESERVE_PCT` is ignored. The removed primary provider's
-`LLM_BASE_URL`, `LLM_API_KEY` and every `MODEL_*` (`MODEL_PRIMARY`, `MODEL_FALLBACK`,
-`MODEL_<ROLE>`) are no longer read and log "remove it". The same holds for the removed opencode
-sidecar's `OPENCODE_URL`, `OPENCODE_SERVER_PASSWORD`, `OPENCODE_MODEL_PRIMARY`, `OPENCODE_MODEL_<ROLE>` and
-`OPENCODE_CREDENTIALS_DIR`: a stack `.env` that still has them boots normally.
+Old names (`OPENROUTER_API_KEYS`, `OPENROUTER_MATCH_*`, `TMDB_MATCH_AI_TIMEOUT_MS`,
+`OPENROUTER_COOLDOWN_MS`, `ROUTER9_*`) still work and log a deprecation warning at worker start;
+the mapping is `RENAMED_ENV` in `src/ai/config.js`. Names of removed providers (`LLM_*`, `MODEL_*`,
+`OPENCODE_*`) are ignored with a warning, so an old stack `.env` still boots.

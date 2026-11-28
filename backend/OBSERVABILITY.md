@@ -1,104 +1,140 @@
-# Blueflare observability runbook
+# Blueflare observability
 
-## Contents
+Owns: how to debug the live stack. Covers the debug playbook, health signals, worker/api log
+lines, Postgres diagnostics, alert thresholds, and the worker-exit/host-stall runbook.
+Not here: what each job does ([SYNC.md](SYNC.md), [IDENTITY.md](IDENTITY.md)), deploy and
+rollback ([OPERATIONS.md](OPERATIONS.md)). All checks below are read-only. Never print the stack
+`.env`; give `docker inspect` a `--format`.
 
-- [Runtime signals](#runtime-signals)
-- [Background job signals](#background-job-signals)
-- [Postgres diagnostics](#postgres-diagnostics)
-- [Provider reliability](#provider-reliability)
-- [Suggested alerts](#suggested-alerts)
-- [Worker exit and host-stall response](#worker-exit-and-host-stall-response)
+## Debug playbook
+
+| Symptom | First check | Then |
+| --- | --- | --- |
+| site down, 5xx, slow | `curl -s 127.0.0.1:3200/api/health`, `docker ps -a --filter name=blueflare-` | skill `prod-health`; agent `prod-investigator` for host CPU steal/RAM/kernel stalls ([runbook](#worker-exit-and-host-stall-response)) |
+| `/api/health` 503 / worker stale | heartbeat `status`, `failure_streak`, `ageMs` in `/api/health` | `docker logs --since 1h blueflare-worker`, then the [runbook](#worker-exit-and-host-stall-response) |
+| a page shows wrong or old data | `curl 127.0.0.1:3200/api/movie/<slug>` vs the page; `x-blueflare-cache` header | skill `db-query` (one movie + sources); if the API is right, Next tags/Cloudflare ([CLOUDFLARE.md](../infra/CLOUDFLARE.md)) |
+| a title vanished | stale-source hard delete or audit hide: grep worker logs for the slug | `catalog_state`, `catalog_audit_actions`, `movie_slug_aliases` via `db-query` |
+| wrong TMDB identity / poster / cast | `tmdb_identity_changes` for the row | [IDENTITY.md](IDENTITY.md#scripts) report/undo; agent `identity-sampler` for a sample |
+| a sync step fails every cycle | the warn line below and its first occurrence | agent `bug-hunter` with the excerpt (it pins a failing test) |
+| images missing / 404 | prewarm and sweep lines; `image_host_health` | [SYNC.md](SYNC.md#images) |
+| AI match or audit idle | `tmdb ai match loop: blocked`, `[ai] attempt` lines | [AI.md](AI.md#routing-and-fallback), `ai_quota_ledger` |
+| noisy logs, need the shape | agent `digest` (clusters, counts, first/last seen) | |
+| after a deploy | agent `prod-tester` (`quick`) | `scripts/rollback.sh` only on request |
+
+Causes seen before (so check them first): host CPU steal from the hypervisor freezing the
+worker; RAM exhaustion from other sessions on the VPS; a provider CDN move leaving dead image
+links; a unique-index violation in an upsert repeating every cycle.
 
 ## Runtime signals
 
-- `https://img.bluesia.net/api/health`: PostgreSQL/Valkey latency, provider health, cache version and the sync-worker heartbeat. It is `no-store`. A missing, failed or stale worker heartbeat makes the endpoint return `503`; a fresh `degraded` heartbeat remains live but needs investigation.
-- `https://img.bluesia.net/api/metrics`: in-process request, error, latency and Valkey cache-status counters. Set `METRICS_TOKEN` and send it as `x-blueflare-metrics`; the endpoint stays `no-store` and is disabled (404) when the token is empty, which is the default. The counters live in memory and reset on every api restart.
-- API response header `x-blueflare-cache`: `VALKEY-HIT`, `VALKEY-STALE-SERVED`, `VALKEY-HIT-AFTER-LOCK`, `VALKEY-REFRESH`, or `POSTGRES`.
-- Auth rate limits: if Valkey is unavailable, `[auth] rate-limit store unavailable, using memory counters` is logged (at most once per 5 s backoff) and login/signup limits fall back to per-process memory counters. A 503 `{error:"busy"}` from `/api/auth/*` means the scrypt `HashGate` is saturated (limits and buckets: `backend/ARCHITECTURE.md`).
-- Cloudflare: track `CF-Cache-Status`/`Age` separately for Next static assets, public HTML, catalog JSON and images. Do not blend search, health, metrics or video traffic into cache-hit targets.
+- `/api/health` (`no-store`): PostgreSQL/Valkey latency, provider health, cache version, worker
+  heartbeat. A missing, failed or stale heartbeat makes it 503; a fresh `degraded` heartbeat stays
+  200 but needs a look.
+- The worker writes `catalog:worker:heartbeat` to Valkey at start and every cycle. TTL = two sync
+  intervals + 5 minutes (35 min by default). Consume it through `/api/health`, not the key.
+- `/api/metrics`: in-memory request, error, latency and cache-status counters; header
+  `x-blueflare-metrics: $METRICS_TOKEN`; 404 while the token is empty; reset on api restart.
+  `IMAGE-BUILD` dominating `IMAGE-DISK-HIT` is normal (Cloudflare holds images a year, the origin
+  sees each once); judge the image cache by the prewarm line.
+- Header `x-blueflare-cache`: `VALKEY-HIT`, `VALKEY-STALE-SERVED`, `VALKEY-HIT-AFTER-LOCK`,
+  `VALKEY-REFRESH` or `POSTGRES`.
+- Cloudflare: track `CF-Cache-Status`/`Age` separately for static assets, HTML, catalog JSON and
+  images; never blend search, health, metrics or video into a hit rate.
+- `provider_health.consecutive_failures` / `last_error`: provider outage or schema drift.
 
-## Background job signals
+## Log lines
 
-The worker publishes `catalog:worker:heartbeat` to Valkey after startup and every
-cycle. Its TTL is two sync intervals plus five minutes (35 minutes at the default
-15-minute interval), so a stopped or wedged worker becomes visible even when the
-container still exists. `/api/health` is the supported way to consume it; do not
-alert directly on the Valkey key.
+`docker logs` is the whole interface. `N` = a number; a warn is `console.warn`.
 
-The remaining signals are log lines, so `docker logs` is the whole interface.
+### Sync cycle
 
-| Log prefix | Meaning | Alert condition |
+| Line | Meaning | Look when |
 | --- | --- | --- |
-| `[worker] duplicate merge ok <drop> => <keep> evidence=… [rename=…]` | one merge applied | none |
-| `[worker] duplicate merge merged=… skipped=… remaining=… ambiguous=… evidence=… durationMs=…` | per-cycle merge summary | see the ALERT line |
-| `[worker] provider ids mode=… pages=… items=… claimsUpdated=… checked=… skipped=… assigned=… merged=… planned=… queued=… blocked=… conflict=… imdbFilled=… lookups=… deferred=… errors=… reasons=…` | per-cycle provider TMDB/IMDb id pass (`providerIdentitySync.js`) | `errors=` rising, or `deferred=` high for days (TMDB lookup budget or errors) |
-| `[worker] provider identity pass failed` / `[worker] provider ids <provider> page N failed` (warn) | pass or list walk failed | repeated: the walk is stuck |
-| `[worker] ALERT duplicate merge …` (warn) | failed/stale merges, ambiguous pairs, `remaining` above `MERGE_ALERT_PENDING` (200), or three cycles without progress | any occurrence |
-| `[worker] tmdb ai match mode=… scope=… requests=… checked=… verified=… unverifiable=… none=… error=… merged=… assigned=… tokens=prompt/output/thoughts models=…` | one ranked batch (the AI match loop, or the sync cycle when `TMDB_MATCH_AI_LOOP=false`) | none; watch `error=` rising |
-| `[worker] tmdb ai match loop: blocked\|idle` | logged only when the loop enters that state. `blocked`: the rotation has no usable key/model right now. `idle`: backlog empty | `blocked` for a long time |
-| `[worker] tmdb ai match batch failed`, `… assign failed for <slug>`, `… could not record run for <slug>`, `… loop tick failed`, `… invalidation failed` (warn) | a batch, assignment, run record, tick or invalidation failed | repeated occurrences |
-| `[worker] ai quota ledger save failed\|could not load` (warn) | the quota ledger is counted from memory until it recovers | persistent |
-| `[worker] tmdb ai match: AI quota exhausted, resuming next cycle` | AI match stopped for the cycle (loop off only) | none |
-| `[worker] tmdb identity promote checked=… assigned=… merged=… blocked=… conflict=…` | per sync cycle when `TMDB_IDENTITY_MODE=apply` promoted something | none; a rising `conflict` needs review |
-| `[worker] tmdb identity promotion failed` (warn) | promotion pass failed | any occurrence |
-| `[repository] dropped summary source provider=… slug=… hidden=…` (warn) | a detail arrived for a slug held by a summary source while its real provider id sits on another row (provider renamed the slug); the summary source was removed and `hidden=` lists the canonical slugs hidden because they had no source left (`-` if none) | repeated lines for one slug |
-| `[repository] imdb <id> dropped on type change for <slug>, held by <owner>` (warn) | an upsert changed a row's media_type into a collision on `movies_imdb_identity_idx` with another season-less row; the row's own imdb_id was cleared (still in source metadata) and the sync went on | repeated lines for one slug (a provider flip-flopping a row's type) |
-| `[worker] image prewarm selected=… cached=… warmed=… failed=… bytes=… durationMs=…` | prewarm pass. Steady state is `warmed=0` with everything `cached` in tens of milliseconds: the hot set is already on disk and no request was made. A persistently high `warmed` means the catalog is churning. `failed` names the reason (`errors=HTTP 404x3`). `declined=` means the run stood down on purpose: the cache directory was unreadable or free disk was under `IMAGE_PREWARM_MIN_FREE_BYTES` | non-zero `failed`, or `declined=` |
-| `[api] image cache sweep files=… bytes=… evicted=… freedBytes=… tmpRemoved=…` | hourly sweep. Expected to be a no-op with `evicted=0`; it only acts once the cache passes `IMAGE_CACHE_MAX_BYTES` | non-zero `tmpRemoved`: image builds are crashing between write and rename |
-| `[backup] dump … / offsite s3://… / prune local … / prune remote …` | one cycle per `BACKUP_INTERVAL_SECONDS` | `upload failed`: the dump exists only on the VPS; the container exits non-zero so it shows in `docker ps -a` |
-| `[auth] rate-limit store unavailable, using memory counters` | Valkey down, login/signup limits are per-process | repeated beyond the 5 s backoff |
+| `[worker] <provider> head imported=… skippedUnchanged=… detailFailures=… durationMs=…` | head pages of one provider | `detailFailures` high: provider trouble |
+| `[worker] <provider> backfill imported=…`, `… backfill sweep restarted at page …` | backfill step | |
+| `[worker] <provider> detail failed for <slug>` / `upsert failed for <slug>` (warn) | one item failed, the page goes on | the same slug every cycle: a bug |
+| `[worker] <provider> sync failed` / `backfill failed` (error) | the provider step failed | repeated |
+| `[worker] stale source refresh mode=… checked=… refreshed=… unchanged=… notFound=… transient=… conflicts=…` | stale lane | `conflicts` stuck above 0 |
+| `[worker] image heal pages=… changed=… fromAlternate=…` | heal walk | |
+| `[worker] image host check probed=… dead=…` | daily host verdicts | `dead` not `-` |
+| `[worker] tmdb image fallback checked=… matched=…`, `[worker] tmdb lookup checked=…` | TMDB image/lookup passes | |
+| `[worker] provider ids mode=… pages=… … assigned=… merged=… conflict=… imdbFilled=… lookups=… deferred=… errors=… reasons=…` | provider id pass | `errors` rising, `deferred` high for days |
+| `[worker] provider identity pass failed`, `[worker] provider ids <provider> page N failed` (warn) | pass or walk failed | repeated: the walk is stuck |
+| `[worker] duplicate merge ok <drop> => <keep> …`, `… merged=… skipped=… remaining=… ambiguous=…` | merge applied / cycle summary | |
+| `[worker] ALERT duplicate merge …` (warn) | failed/stale merges, ambiguous pairs, `remaining` > `MERGE_ALERT_PENDING`, or 3 cycles without progress | any |
+| `[worker] resource invalidation changed=N home precomputed` / `no canonical changes; existing cache remains active` (warn) | invalidation #1 | |
+| `[worker] mdblist ratings …`, `[worker] mdblist backfill …` | ratings passes, budget `reserved`/`spent` | `… pass failed` |
+| `[worker] tmdb recommendations\|credits\|reviews checked=… ok=… empty=… not_found=… error=…` | enrichment (`error=` is a counter) | `error` high, or `… pass failed` |
+| `[worker] tmdb match checked=…` | cast-verified match | |
+| `[worker] tmdb identity promote checked=… assigned=… merged=… blocked=… conflict=…` | promotion (apply only); `[worker] tmdb identity promotion failed` on error | `conflict` rising, any failure |
+| `[worker] tmdb season infer mode=… checked=… assigned=… blocked=… reasons=…` | season inference | |
+| `[worker] tmdb lookup corrected=N` | lookup ids fixed from cast matches | |
+| `[worker] image prewarm selected=… cached=… warmed=… failed=… bytes=… durationMs=…` | prewarm; steady state `warmed=0`, all `cached`. `declined=`: cache unreadable or free disk under `IMAGE_PREWARM_MIN_FREE_BYTES` | `failed` (reason in `errors=`) or `declined` |
+| `[worker] hero trending refreshed candidates=… matched=…` | hourly hero list | `hero trending refresh failed` |
+| `[worker] … failed` (any other warn ending in `failed`) | that step failed this cycle | repeated |
 
-`IMAGE-BUILD` versus `IMAGE-DISK-HIT` in `/api/metrics` is not a normal hit-rate:
-Cloudflare holds images for a year, so the origin mostly sees each asset once and
-`IMAGE-BUILD` legitimately dominates. Prewarming is what keeps that first request
-off a real user, so judge it by the prewarm log rather than by this ratio.
+### Repository
+
+| Line | Meaning | Look when |
+| --- | --- | --- |
+| `[repository] dropped summary source provider=… slug=… hidden=…` (warn) | a renamed slug's detail arrived; the summary source was removed and source-less movies hidden (`-` if none) | repeated for one slug |
+| `[repository] imdb <id> dropped on type change for <slug>, held by <owner>` (warn) | a media_type change collided on `movies_imdb_identity_idx`; the row's imdb_id was cleared | repeated for one slug (a provider flip-flopping the type) |
+| `[repository] identity candidate rejected provider=…` (warn) | an identity lookup refused a candidate row | |
+
+### AI match, audit and AI module
+
+| Line | Meaning | Look when |
+| --- | --- | --- |
+| `[worker] tmdb ai match mode=… scope=… requests=… checked=… verified=… unverifiable=… none=… error=… merged=… assigned=… tokens=prompt/output/thoughts models=…` | one ranked batch | `error` rising |
+| `[worker] tmdb ai match loop: blocked\|idle` | state changes only: `blocked` = no usable key/model now, `idle` = backlog empty | `blocked` for long |
+| `[worker] tmdb ai match batch failed`, `… assign failed for <slug>`, `… could not record run for <slug>`, `… loop tick failed`, `… invalidation failed` (warn) | a part of the pass failed | repeated |
+| `[worker] tmdb ai match: AI quota exhausted, resuming next cycle` | loop off only | |
+| `[worker] ai quota ledger save failed\|could not load` (warn) | ledger counted in memory until it recovers | persistent |
+| `[ai] attempt role=… provider=… model=… key=k1 error="…" status=… ms=… out=…` | one failed model attempt (successes are not logged) | the same pair failing for hours |
+| `[worker] catalog audit run=N mode=… rows=… groups=… loadMs=…` | audit started | |
+| `[worker] catalog audit run=N done\|partial\|failed statuses={…} requests=… [memory=… memorySkipped=… memoryWouldSkip=…]` | audit finished | `failed`, or `failedPacks` |
+| `[worker] catalog audit loop stopped unexpectedly` (error) | the audit loop died | any |
+
+### API, auth, backup
+
+| Line | Meaning | Look when |
+| --- | --- | --- |
+| `[api] image cache sweep files=… bytes=… evicted=… freedBytes=… tmpRemoved=…` | hourly sweep, normally `evicted=0` | `tmpRemoved` > 0: image builds crash between write and rename |
+| `[api] request failed` (error) | an unhandled request error | any |
+| `[auth] rate-limit store unavailable, using memory counters` | Valkey down; limits per process | beyond the 5 s backoff |
+| `[backup] dump … / offsite s3://… / prune local … / prune remote …` | one backup cycle | `upload failed`: the dump is only on the VPS (container exits non-zero) |
 
 ## Postgres diagnostics
 
-Migration `004_catalog_query_indexes.sql` (catalog read-path indexes plus the `pg_trgm` extension, applied by the API's migration runner at startup) must be in place first; then run these read-only checks during a low-traffic window. The pg_stat_statements query is optional and requires the extension to be enabled in PostgreSQL:
+Read-only, in a quiet window (`pg_stat_statements` is optional):
 
 ```sql
 SELECT relname, n_live_tup, n_dead_tup, last_autoanalyze, last_autovacuum
-FROM pg_stat_user_tables
-WHERE relname IN ('movies', 'movie_provider_sources')
-ORDER BY relname;
+FROM pg_stat_user_tables WHERE relname IN ('movies', 'movie_provider_sources') ORDER BY relname;
 
-SELECT calls,
-       round(total_exec_time::numeric, 1) AS total_ms,
-       round(mean_exec_time::numeric, 1) AS mean_ms,
-       rows,
-       left(query, 240) AS query
-FROM pg_stat_statements
-WHERE query ILIKE '%FROM movies%'
-ORDER BY total_exec_time DESC
-LIMIT 20;
+SELECT calls, round(total_exec_time::numeric, 1) AS total_ms, round(mean_exec_time::numeric, 1) AS mean_ms,
+       rows, left(query, 240) AS query
+FROM pg_stat_statements WHERE query ILIKE '%FROM movies%' ORDER BY total_exec_time DESC LIMIT 20;
 ```
 
-Use `EXPLAIN (ANALYZE, BUFFERS)` against representative home/list/genre/country/search queries before and after migration. Keep an index only when it reduces execution time or shared reads enough to justify write cost.
-
-## Provider reliability
-
-- `provider_health.consecutive_failures` and `last_error` identify outage/schema drift.
-- A single detail/upsert failure is logged and counted without aborting the rest of the sync page.
-- HTTP retries are limited to timeouts, 408/425/429 and 5xx; permanent 4xx responses are not retried.
-- A provider source already attached to a row stays on that row. A TMDB/IMDb identity lookup picks a row only when no source is attached; a fill that another row already holds is skipped, not written, and the provider identity pass reports it in `provider_identity_reviews`.
+Use `EXPLAIN (ANALYZE, BUFFERS)` on representative home/list/genre/country/search queries before
+and after an index change (migration 004 holds the read-path indexes and `pg_trgm`). Keep an
+index only when it pays for its write cost.
 
 ## Suggested alerts
 
-- health status != `ok` for 2 consecutive checks.
-- worker heartbeat `status=degraded` for more than 5 minutes, or worker health reason `missing`, `failed`, `stale` or `invalid` on one check.
-- provider consecutive failures >= 3.
-- API 5xx rate > 1% over 5 minutes.
-- `POSTGRES` cache builds > 5% of catalog reads after warmup.
-- image cache responses returning 5xx or repeated source fetch failures.
-- repeated `[auth] rate-limit store unavailable` lines (Valkey down) or sustained 503 `busy` from `/api/auth/*` (scrypt `HashGate` saturated).
-- host CPU steal > 10% for 5 minutes, disk await > 100 ms for 5 minutes, or any kernel `soft lockup`/Docker `restartmanger wait error` event. These need host/provider escalation, not an application restart.
+- health not `ok` for 2 consecutive checks; worker `degraded` > 5 min, or reason `missing`,
+  `failed`, `stale`, `invalid` once.
+- provider `consecutive_failures` >= 3.
+- API 5xx > 1% over 5 min; `POSTGRES` builds > 5% of catalog reads after warmup.
+- image responses 5xx or repeated source fetch failures.
+- repeated `[auth] rate-limit store unavailable`, or sustained 503 `busy` on `/api/auth/*`.
+- host CPU steal > 10% for 5 min, disk await > 100 ms for 5 min, any kernel `soft lockup` or
+  Docker `restartmanger wait error`. These need the VPS provider, not an application restart.
 
 ## Worker exit and host-stall response
 
-When the public health endpoint reports a stale worker, first preserve evidence
-before changing the host. Run the following on the VPS for the affected date
-(`DD` is the day-of-month used by sysstat):
+When the worker is stale, preserve evidence before changing anything (`DD` = sysstat day):
 
 ```bash
 cd /opt/stacks/blueflare
@@ -109,25 +145,17 @@ journalctl -k --since '2 hours ago' | grep -Ei 'soft lockup|blocked for|oom|i/o 
 sar -u ALL -d -q -f /var/log/sysstat/saDD
 ```
 
-Classify `ECONNRESET`, connection timeout/refused and PostgreSQL startup/recovery
-codes as dependency-transient: the worker now retries these with capped
-exponential backoff and writes a `degraded` heartbeat. Any other failure is
-intentional fail-fast: it writes `failed`, exits non-zero and lets Compose expose
-the bad release. Do not add a blanket catch or an infinite crash loop.
-
-A cycle that never settles is treated the same way. Each cycle has a deadline
-equal to the heartbeat TTL — past that point `/api/health` already reports the
-worker as `missing` — and each heartbeat write has a 10-second bound. On expiry
-the worker writes `failed`, closes its pools with a 5-second cap and exits
-non-zero so `restart: unless-stopped` replaces it. Before this, a promise lost
-during a host freeze (2026-09-10, CPU steal 84%) left the process alive, idle,
-and `unhealthy` indefinitely, because Docker does not restart unhealthy
-containers.
-
-If CPU steal, block-device await, soft-lockups, `containerd-shim`/`runc` stalls, or
-Docker restart-manager task conflicts coincide with the exit, open a VPS-provider
-ticket with the preserved timestamps, `sar` output and kernel/Docker excerpts.
-Do not restart `containerd` automatically: it disrupts every workload and would
-erase useful evidence. Move the workload to a different physical host only after
-the provider supplies a root-cause statement or the symptoms recur under normal
-load; validate restore and the public health endpoint after the move.
+- `ECONNRESET`, connection timeout/refused and PostgreSQL startup/recovery codes are
+  dependency-transient: the worker retries with capped backoff and writes `degraded`. Anything
+  else is fail-fast: it writes `failed`, exits non-zero, and Compose shows the bad release. Do not
+  add a blanket catch or an infinite crash loop.
+- A cycle that never settles is treated the same way. Each cycle's deadline equals the heartbeat
+  TTL and each heartbeat write is bounded at 10 s. On expiry the worker writes `failed`, closes
+  its pools (5 s cap) and exits so `restart: unless-stopped` replaces it. Why: Docker does not
+  restart an `unhealthy` container, and a promise lost in a host freeze once left the worker
+  alive and idle for good.
+- If CPU steal, block-device await, soft lockups, `containerd-shim`/`runc` stalls or Docker
+  restart-manager conflicts coincide, open a VPS-provider ticket with the timestamps, `sar` and
+  kernel/Docker excerpts. Do not restart `containerd` automatically: it disrupts every workload
+  and erases evidence. Move hosts only after a provider root cause or a recurrence under normal
+  load, then validate restore and health.

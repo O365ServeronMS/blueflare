@@ -1,139 +1,95 @@
 # Blueflare backend architecture
 
-## Contents
+Owns: the request path, who owns what, the cache layers, account internals and limits, and the
+data-store table (the only list of what is irreplaceable).
+Not here: endpoint contracts ([API.md](API.md)), the worker cycle ([SYNC.md](SYNC.md)), identity
+([IDENTITY.md](IDENTITY.md)), operations ([OPERATIONS.md](OPERATIONS.md)).
 
-- [Decision](#decision)
-- [Ownership](#ownership)
-- [Cache](#cache)
-- [Accounts](#accounts): [architecture](#accounts-architecture), [limits and env detail](#accounts-limits-and-env-detail)
-- [API contracts](#api-contracts): [people/credits](#people-and-credits), [reviews](#reviews)
-- [Deployment boundary](#deployment-boundary)
-
-## Decision
-
-The repository runs a self-hosted Next.js frontend and a Dockerized Blueflare
-origin on the VPS. Caddy is the public TLS/reverse-proxy boundary. Cloudflare
-provides normal DNS/proxy/CDN caching only; there is no frontend Worker.
+## Request path
 
 ```text
 Browser
-  -> Cloudflare proxy/CDN
-  -> Caddy
-  -> Next.js frontend :3100
-  -> Blueflare API :3200
+  -> Cloudflare proxy/CDN (DNS, TLS, cache; no Worker)
+  -> Caddy on the VPS (public TLS boundary)
+  -> Next.js frontend 127.0.0.1:3100   (phim.bluesia.net)
+  -> Blueflare API   127.0.0.1:3200    (img.bluesia.net; Server Components use INTERNAL_CATALOG_URL)
   -> Valkey final-response cache
-  -> PostgreSQL canonical catalog
-  -> background provider sync
+  -> PostgreSQL canonical catalog  <-  worker (provider sync, enrichment, identity)
 ```
+
+Video bytes are never proxied: the API returns provider embed/HLS metadata and the browser
+connects to the provider. PostgreSQL and Valkey stay private to the Compose network.
 
 ## Ownership
 
 | Surface | Owner |
 | --- | --- |
-| Pages, routing, server render cache | Next.js frontend container |
-| Home/list/detail/search ViewModels | Blueflare API |
-| Provider sync and health | backend worker |
-| TMDB identity ranking (AI match, promotion) | backend worker (own loop) |
+| Pages, routing, server render cache | Next.js frontend |
+| Home/list/detail/search ViewModels | API (`viewmodels.js`) |
+| Provider sync, provider health, enrichment | worker |
+| TMDB identity (provider ids, AI match, promotion, audit) | worker (own loops) |
 | Canonical identity and provenance | PostgreSQL |
-| Final JSON response cache | Valkey |
-| m/d image variants (path-only, keyed by `image_assets.id`) | backend API |
-| Public TLS and reverse proxy | Caddy + Cloudflare |
-| Video transport | Provider; never Blueflare |
+| Final JSON response cache, auth rate-limit counters | Valkey |
+| m/d image variants, `/data/images` (only writer) | API |
+| Public TLS and reverse proxy | Caddy, then Cloudflare |
+| Video transport | provider, never Blueflare |
 
 ## Cache
 
-- The API returns fresh Valkey entries without PostgreSQL work.
-- Stale entries are served during the configured stale window when refresh fails.
-- Successful sync increments the catalog version and precomputes home data.
-- Next server helpers use tagged render-cache entries; the protected internal
-  revalidation route invalidates only affected tags.
-- Search is request-specific and is not put in the public render cache.
-- `GET /api/cards?slugs=` is cached 60s in Valkey, keyed only by the sorted slug list.
-- `GET /api/movies/:slug/reviews` is cached 60s in Valkey, keyed `reviews:<slug>:<page>:<limit>` only.
+- The API answers a fresh Valkey entry without PostgreSQL work (`cache.js`, `getOrBuild`). A
+  stale entry is served during `RESPONSE_CACHE_STALE_SECONDS` when a refresh fails.
+- A successful sync bumps the catalog version, precomputes home data and invalidates exactly the
+  changed keys and Next render tags ([SYNC.md](SYNC.md#invalidation)).
+- Next server helpers (`lib/catalog-server.ts`) use tagged render-cache entries; the protected
+  internal revalidation route expires only the affected tags.
+- Search is request-specific and never enters the public render cache.
+- TTLs per route: [API.md](API.md); edge behaviour: [CLOUDFLARE.md](../infra/CLOUDFLARE.md).
 
 ## Accounts
 
-### Accounts architecture
+User accounts, sessions, favorites and history with the last watched episode live in PostgreSQL
+(migrations 020, 021). `auth.js` does password hashing and sessions; `meApi.js` serves
+`/api/auth/*` and `/api/me/*` ([API.md](API.md#accounts)). The browser reaches them only through
+the Next proxy on `phim.bluesia.net` (`lib/account-proxy.ts`: `bf_session` cookie HttpOnly
+SameSite=Lax, Origin check, real client IP from the Cloudflare ranges).
 
-User accounts, sessions and the last watched episode per title (`user_history`) live in PostgreSQL (migrations 020, 021). The TMDB identity audit/undo log `tmdb_identity_changes` (migration 030), `movie_merges` and the pin column `movies.tmdb_identity_pinned` (039) are irreplaceable state in the same dump; `ai_quota_ledger` (031), `provider_identity_reviews` (039) and `catalog_audit_group_memory` (041) are disposable.
-`auth.js` handles password hashing and sessions; `meApi.js` serves `/api/auth/*`
-and `/api/me/*`, never response-cached (Valkey is used only for auth rate-limit counters). Browsers reach them only through the
-Next proxy on `phim.bluesia.net` (`bf_session` cookie, HttpOnly, SameSite=Lax);
-Caddy returns 404 for these paths on `img.bluesia.net`, and refuses `/api/auth/*` on
-`phim.bluesia.net` with 403 unless the peer is a Cloudflare IP (`@authdirect`, rule text in
-`infra/CLOUDFLARE.md`).
+- `HashGate` caps concurrent scrypt at `AUTH_HASH_CONCURRENCY` (2), queue `AUTH_HASH_QUEUE` (16),
+  3 s queue wait; beyond that 503 `{error:"busy"}` + `Retry-After: 2`. scrypt shares the libuv
+  threadpool with image I/O and sharp, so `api` runs with `UV_THREADPOOL_SIZE=8`.
+- Rate limits (`authLimits.js`, 429 `rate_limited` + `Retry-After`):
 
-### Accounts limits and env detail
+  | Bucket | Limit |
+  | --- | --- |
+  | register per IP | 5/h |
+  | register global (`AUTH_REGISTER_GLOBAL_PER_HOUR`) | 300/h |
+  | login per IP | 30/15 min |
+  | login per IP+email | 10/15 min |
+  | login per email | 20/h, failures only |
 
-`HashGate` in `auth.js` caps concurrent scrypt at
-`AUTH_HASH_CONCURRENCY` (2) with a queue of `AUTH_HASH_QUEUE` (16) and a 3 s queue
-wait; beyond that the API answers 503 `{error:"busy"}` + `Retry-After: 2`.
-scrypt shares the libuv threadpool with image I/O and sharp, so `api` runs with
-`UV_THREADPOOL_SIZE=8`. Rate-limit buckets (429 `rate_limited` + `Retry-After`):
+- Counters live in Valkey (`auth:rl:<bucket>:<sha256>`). On an error or a reply slower than
+  100 ms they fall back to in-memory counters (fail-open, logged) and skip Valkey for 5 s.
+- Consecutive login failures lock the IP+email pair with 429 instead of sleeping. Known
+  limitation: someone who knows an email can lock it out of login for up to an hour.
 
-| Bucket | Limit |
-| --- | --- |
-| register per IP | 5/h |
-| register global (`AUTH_REGISTER_GLOBAL_PER_HOUR`) | 300/h |
-| login per IP | 30/15 min |
-| login per IP+email | 10/15 min |
-| login per email | 20/h, failures only |
+## Data stores
 
-Counters live in Valkey (`auth:rl:<bucket>:<sha256>`); on error or a reply slower
-than 100 ms `authLimits.js` falls back to in-memory counters (fail-open, logged)
-and skips Valkey for 5 s. Consecutive login failures lock the IP+email pair with
-429 instead of sleeping. Known limitation: an attacker who knows an email can lock
-that account out of login for up to an hour.
+PostgreSQL is the only irreplaceable state. A restore of the `backup` dump must bring back
+everything marked irreplaceable here.
 
-## API contracts
-
-### People and credits
-
-`GET /api/movie/:slug` gains a `movie.people` field: `{ cast: [], directors: [] }`,
-each entry `{ name, slug, character, photo }`. It is populated only when the
-canonical row carries a **verified** TMDB identity (`tmdb_id` + `tmdb_media_type`,
-not the looser recommendation/image-fallback ids). That identity may come from the
-provider (the sync upsert's fill of an empty tuple, or the provider id pass `providerIdentitySync.js`, source `provider`), from the worker's AI match pass (which also settles queued provider disagreements) (an OpenRouter model ranks real TMDB candidates, an
-independent gate decides, source `inferred`), or from promotion of a cast-verified
-match; `tmdbIdentity.js` assigns, merges into the row already holding it, or promotes,
-and every assign, merge and overwrite is logged in `tmdb_identity_changes` and can be undone (the sync upsert's fill of an empty row or season is written directly, without a log row); most of the catalog has empty
-arrays here, and the existing plain-text `actor`/`director` fields stay populated
-either way.
-
-`GET /api/person/:slug` — paginated filmography for one TMDB person.
-
-| Item | Contract |
-| --- | --- |
-| Query | `page` (1-based, default 1), `role` (`cast` \| `director` \| `all`, default `all`) |
-| Envelope | matches the list endpoints: `{ status: 'success', data: { titlePage, person: { name, slug, photo }, items: [...card], params: { pagination: { totalItems, totalItemsPerPage, currentPage, totalPages } } } }` |
-| Unknown slug | 404 `{ error: 'Person not found' }` (not the list endpoints' empty-array shape) |
-| Cache key | `person:<slug>:<role>:<page>` only, never `returnTo`, cookies, or user agent |
-
-### Reviews
-
-`GET /api/movie/:slug` gains `movie.reviews` (the first 2 reviews) and
-`movie.reviewCount` (total stored). Both are empty/0 when the title has no
-TMDB reviews.
-
-`GET /api/movies/:slug/reviews` — one page of TMDB user reviews.
-
-| Item | Contract |
-| --- | --- |
-| Query | `page` (1-based, default 1), `limit` (default 10, max 20) |
-| Response | no `status`/`data` envelope: `{ reviews: [...], reviewCount, page, limit, totalPages }` |
-| Review fields | `id`, `author`, `rating` (0-10 or null), `content` (plain text, English), `createdAt`, `url` (themoviedb.org or null), `hasSpoiler` |
-| Unknown slug | 404 `{ error: 'Movie not found' }` |
-| Order | `hasSpoiler` first, then score band, then a shuffle stable per slug and UTC day, so all pages of one run agree; computed per request from stored rows, TMDB is never called here |
-| Cache | key `reviews:<slug>:<page>:<limit>` only, TTL 60s; never `returnTo`, cookies or user agent. 200 sends `public, max-age=60, stale-while-revalidate/stale-if-error=<stale window>` plus `x-blueflare-cache`; 404 sends `public, max-age=30, stale-while-revalidate=60` |
-| Invalidation | when a title's reviews change the worker drops pages 1-4 for limits 2 (the "Xem thêm" page size) and 10 (the API default); other pages expire on the TTL |
-
-Notes:
-
-- `hasSpoiler` and the ordering score are computed on the English `content`.
-- `content` is plain text; clients must render it as text, not HTML.
-
-## Deployment boundary
-
-Compose binds the frontend to `127.0.0.1:3100` and the API to `127.0.0.1:3200`;
-PostgreSQL and Valkey remain private to the Compose network. `infra/`
-contains the compose file, the Caddy site blocks (inside `infra/scripts/bootstrap-vps.sh`) and the optional normal Cloudflare cache rules.
+| Store | Status | Why |
+| --- | --- | --- |
+| catalog: `movies`, `movie_provider_sources`, `image_assets`, `movie_slug_aliases`, checkpoints | irreplaceable | a re-crawl takes weeks and loses titles providers dropped |
+| `users`, `sessions`, `user_favorites`, `user_history`, `user_watch_progress` (020, 021) | irreplaceable | user data |
+| `tmdb_identity_changes` (030) | irreplaceable | identity audit log, needed for undo |
+| `movie_merges` | irreplaceable | needed to undo a duplicate merge |
+| `catalog_audit_runs`, `catalog_audit_actions` (034) | irreplaceable | needed to undo an applied audit action |
+| `movies.tmdb_identity_pinned` (039, 040) | irreplaceable | settled identities |
+| `movie_reviews` (025), `movie_credits`, `people`, `tmdb_recommendations` | re-fetchable | the worker refetches from TMDB |
+| `provider_identity_reviews` (039) | disposable | wiping makes the provider pass re-decide every row once |
+| `ai_quota_ledger` (031/032/033) | disposable | wiping resets the day's counts until a provider answers 429 |
+| `catalog_audit_group_memory` (041) | disposable | wiping makes the audit ask the model again |
+| `tmdb_match_ai_runs` (029) | disposable at a cost | wiping reopens every title to the AI match (model spend) |
+| image cache `/data/images` | disposable | rebuilds from `image_assets`, prewarm refills it |
+| Valkey | disposable | rebuilt from PostgreSQL |
+| frontend | stateless | |
+| 9router `9router-data` volume | outside this dump | own backup ([OPERATIONS.md](OPERATIONS.md#9router-stack)) |

@@ -26,7 +26,7 @@ Seven compose services. Two of them sit at `Exited (0)` or idle by design:
 | Service | Role |
 | --- | --- |
 | `frontend` | `frontend/src/server/cluster.mjs`: balancer on :3000 in front of `FRONTEND_WORKERS` (3) Next workers, published on `127.0.0.1:3100` |
-| `api` | catalog API + image cache origin, `127.0.0.1:3200`; applies migrations at boot |
+| `api` | catalog API + image cache origin, `127.0.0.1:3200`; runs migrations at boot (so does `worker`, under one advisory lock) |
 | `worker` | provider sync cycle, enrichment, identity passes, AI match loop, catalog audit, prewarm |
 | `postgres` | canonical metadata, volume `postgres-data` |
 | `valkey` | JSON response cache, `allkeys-lru`, capped |
@@ -53,7 +53,7 @@ MDBList or a model.
 Destructive or identity-changing behaviour to know before touching a job:
 
 - `STALE_SOURCE_MODE=apply` (the default) **hard-deletes** a movie left with no available source,
-  cascading to its user favorites/history/progress, reviews and aliases; only the backup undoes it.
+  cascading to its user favorites/history, reviews and aliases; only the backup undoes it.
 - Every TMDB identity write goes through `backend/src/tmdbIdentity.js` and is logged in
   `tmdb_identity_changes` (undoable); the one exception is the upsert's own provider fill.
 - Hiding (`catalog_state='unavailable'`) is the normal way a row leaves the catalog. Only stale

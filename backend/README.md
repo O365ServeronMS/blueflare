@@ -22,7 +22,7 @@ src/server.js        API + hourly image cache sweep
 src/worker.js        sync cycle and the worker loops
 src/ai/              the only model client
 src/*.js             one module per concern (source map: CLAUDE.md)
-migrations/          numbered SQL, applied by the API at boot
+migrations/          numbered SQL, applied by api and worker at boot (advisory lock)
 scripts/             DB scripts run inside the worker (not in the image; IDENTITY.md#scripts)
 tools/               offline/one-off tools
 test/                node --test; the TEST_DATABASE_URL-gated files skip their DB tests without it

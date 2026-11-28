@@ -38,7 +38,8 @@ The Docker stack directory holds runtime only; the source lives elsewhere.
 - Both print an `ACTION (by hand)` line when `frontend` is involved: purge `phim.bluesia.net` in
   the Cloudflare dashboard ([CLOUDFLARE.md](../infra/CLOUDFLARE.md#cache-boundaries)).
 - Do not replace them with a hand-run `docker compose up --build`; that skips every gate.
-- Migrations run when `api` boots, forward-only. The previous image must work on the new schema.
+- Migrations run when `api` or `worker` boots (one advisory lock serializes them), forward-only.
+  The previous image must work on the new schema.
 
 ## Environment
 

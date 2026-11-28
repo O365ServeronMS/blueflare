@@ -177,7 +177,8 @@ and models, and TMDB is on.
 `catalogAudit.js`, weekly at `CATALOG_AUDIT_DAY` / `CATALOG_AUDIT_HOUR` Vietnam time (default
 Sunday 03:00 = Saturday 20:00 UTC). It catches up immediately when the current slot has no
 finished run in the current mode (so switching dry-run to apply reruns it) and fewer than 3
-failed runs; a run cut off by a restart counts as failed. Failed runs retry hourly.
+failed runs; a run cut off by a restart counts as failed. A failed run retries after 5 min,
+then 10 min (doubling, capped at 1 h); after the third failure the slot waits for next week.
 
 - **Extract** (`catalogAuditExtract.js`): loads every ready row with sources and aliases and
   flags rows with fixed detector codes: `multi-season`, `season-marker`, `slug-season`,
@@ -187,9 +188,9 @@ failed runs; a run cut off by a restart counts as failed. Failed runs retry hour
   `PROVIDER_TMDB_MODE=apply`, skipping a row whose review the AI match settled. Rows are packed
   into groups of at most 10.
 - **Proposals:** deterministic rules (hide orphans; rename a slug or re-point an alias naming
-  another season), then the model for groups needing judgement: role `DEDUPE` (borrows MATCH's
-  models and keys unless `NINEROUTER_MODEL_DEDUPE` / `OPENROUTER_MODEL_DEDUPE` are set, own paid
-  cap). The model only names actions on ids of its group: `set_season`, `move_source`,
+  another season), then the model for groups needing judgement: role `DEDUPE` (MATCH's models unless
+  `OPENROUTER_MODEL_DEDUPE` is set, OpenRouter only by default, own paid cap;
+  [AI.md](AI.md#routing-and-fallback)). The model only names actions on ids of its group: `set_season`, `move_source`,
   `merge_rows`, `fix_alias`, `rename_slug`, `clear_tmdb`, `report`.
 - **Gate** (`catalogAuditGate.js`, pure): checks every action against the row's own titles,
   slug, sources and TMDB `/tv` facts. A refused action refuses the rest of its group's proposal.

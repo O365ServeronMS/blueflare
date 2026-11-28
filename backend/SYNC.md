@@ -16,8 +16,11 @@ and provider or rating traffic never reaches a browser:
 
 ## Cycle order
 
-`syncCycle()` in `src/worker.js`, every `SYNC_INTERVAL_MS`. A failed step logs a warning and
-the cycle goes on.
+`syncCycle()` in `src/worker.js`, every `SYNC_INTERVAL_MS`. Each step catches its own failures
+(per item, or a `.catch` around the pass), logs a warning and the cycle goes on. An error that
+escapes ends the cycle: a transient dependency error (connection reset/refused, PostgreSQL
+restarting) is retried with backoff and a `degraded` heartbeat; anything else writes `failed`
+and exits the worker ([OBSERVABILITY.md](OBSERVABILITY.md#worker-exit-and-host-stall-response)).
 
 1. **Head sync** per provider in `SYNC_PROVIDERS` (newest `SYNC_PAGES_PER_RUN` pages).
 2. **Backfill**, once per `BACKFILL_INTERVAL_MS`: older pages behind a per-provider checkpoint.
@@ -34,9 +37,10 @@ the cycle goes on.
 10. **Invalidation #2** for the slugs step 9 changed.
 11. **Image prewarm**.
 
-Separate loops in the same process: hero trending (hourly, `refreshHeroTrendingIfDue`), the
-AI match loop and the weekly catalog audit ([IDENTITY.md](IDENTITY.md)). The audit's writes and
-the sync cycle take turns on the in-process `catalogLock`.
+Before each cycle, outside `catalogLock`, `refreshHeroTrendingIfDue` rebuilds the hero list when
+the last refresh is older than `HERO_TRENDING_REFRESH_MS` (1 h). Separate loops in the same
+process: the AI match loop and the weekly catalog audit ([IDENTITY.md](IDENTITY.md)). The audit's
+writes and the sync cycle take turns on the in-process `catalogLock`.
 
 ## Crawl and storage
 
@@ -60,7 +64,8 @@ the sync cycle take turns on the in-process `catalogLock`.
   update time), then year and slug, so an old title found by backfill never shows as new.
 - PostgreSQL stores metadata, provenance, streams and image source URLs, never image bytes or
   raw provider payloads.
-- Provider HTTP retries cover timeouts, 408/425/429 and 5xx only. One failing detail/upsert is
+- Provider HTTP retries cover timeouts, network errors without a status, and 408, 425, 429, 500,
+  502, 503, 504 (`src/http.js`); any other status fails at once. One failing detail/upsert is
   counted (`provider_health`) without aborting the page. KKPhim is paced at 1 request/s.
 - Provider API docs: https://phim.nguonc.com/api-document, https://kkphim.com/api-document.
   Fixtures: `backend/test/fixtures`.
@@ -75,8 +80,8 @@ detail of sources not upserted for `STALE_SOURCE_DAYS`, `STALE_SOURCE_BATCH` per
   violation backs off the same way.
 - Apply marks a source unavailable after two 404s at least 7 days apart.
 - **Then it hard-deletes a movie left with no available source**
-  (`deleteMovieIfNoAvailableSource`). The delete cascades to that movie's user favorites,
-  history and progress, reviews and aliases. There is no undo except the backup.
+  (`deleteMovieIfNoAvailableSource`). The delete cascades to that movie's user favorites and
+  history (incl. the last watched episode), reviews and aliases. There is no undo except the backup.
 
 ## Duplicate merge
 
@@ -86,7 +91,9 @@ transaction), `MERGE_DUPLICATES_MODE=off|dry-run|apply` (default `apply`), at mo
 
 - It folds a NguonC-only row into the KKPhim-only row of the same work. A pair needs equal
   normalized original title, year and media type, a compatible season, episode totals within
-  1.5x, agreeing slug bases, and must be one-to-one.
+  1.5x, one piece of identity evidence (agreeing slugs, the NguonC slug equal to a KKPhim source
+  slug, or two shared cast/director names), and must be one-to-one in both directions; anything
+  else is reported as ambiguous and left alone.
 - The KKPhim row survives. The dropped canonical slug goes to `movie_slug_aliases`, and
   `findMovie`/`listReadyBySlugs` resolve it.
 - `movie_merges` snapshots the dropped row and its moved user rows (`dropped_row`,
@@ -109,7 +116,7 @@ is empty.
   wrong guess costs one score, never a merge.
 - **Recommendations** (`recommendations.js`): TMDB recommendation/similar id lists for the
   detail-page rail.
-- **Credits** (`people.js`): cast and director for rows with a verified TMDB identity; feeds
+- **Credits** (`tmdbCreditsSync.js`; person slugs in `people.js`): cast and director for rows with a verified TMDB identity; feeds
   `/person/<slug>` and the cast strip. The credits request also carries TMDB's vote score.
 - **Reviews** (`tmdbReviewsSync.js`, after credits): verified identities only, oldest
   `reviews_checked_at` first. Up to 2 TMDB pages (`en-US`) per title. Bodies are converted

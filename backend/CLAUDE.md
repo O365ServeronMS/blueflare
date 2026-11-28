@@ -9,8 +9,8 @@ How things work is in the topic docs ([README.md](README.md)); this file holds w
 
 | File(s) | Role |
 | --- | --- |
-| `server.js`, `keepAlive.js` | API, migrations at boot, hourly sweep; `keepAliveTimeout` 65 s (> Caddy upstream idle) |
-| `worker.js`, `workerLoop.js`, `workerHealth.js` | sync cycle (`syncCycle`), loops, heartbeat |
+| `server.js`, `keepAlive.js` | API, hourly sweep; `keepAliveTimeout` 65 s (> Caddy upstream idle) |
+| `worker.js`, `workerLoop.js`, `workerHealth.js` | sync cycle (`syncCycle`), loops, heartbeat, transient-vs-fatal error rule |
 | `repository.js`, `viewmodels.js`, `cache.js`, `db.js` | data access and `upsertCanonical`, API view models, Valkey `getOrBuild`, pool + `migrate()` |
 | `providers/`, `normalize.js`, `syncSkip.js`, `seasonSplit.js`, `staleSources.js` | NguonC/KKPhim clients and normalising, summary-fallback rule, season split, stale-source pass |
 | `images.js`, `imageStore.js`, `prewarm.js`, `imageCacheSweep.js`, `concurrency.js` | image cache origin, prewarm, sweep, helpers |
@@ -111,10 +111,12 @@ Page 1 (2 reviews) rides along in `GET /api/movie/:slug`. Contract: [API.md](API
 
 ## Migrations
 
-- `migrate()` (`src/db.js`) runs at `api` boot, in filename order, each file in its own transaction.
+- `migrate()` (`src/db.js`) runs at both `api` and `worker` boot under advisory lock 742019, in
+  filename order, each file in its own transaction.
   Forward-only: never edit or renumber a committed migration; add the next `NNN_name.sql`.
-- A migration that throws keeps `api` down. A rollback does not undo it, so the previous image must
-  still work on the new schema. Use the local `new-migration` skill.
+- A migration that throws keeps `api` down and the worker in a restart loop. A rollback does not
+  undo it, so the previous image must still work on the new schema. Use the local `new-migration`
+  skill.
 - A new table goes into the data-store table in [ARCHITECTURE.md](ARCHITECTURE.md#data-stores).
 
 ## Checklists

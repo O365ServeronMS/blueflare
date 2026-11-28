@@ -79,15 +79,17 @@ everything marked irreplaceable here.
 | Store | Status | Why |
 | --- | --- | --- |
 | catalog: `movies`, `movie_provider_sources`, `image_assets`, `movie_slug_aliases`, checkpoints | irreplaceable | a re-crawl takes weeks and loses titles providers dropped |
-| `users`, `sessions`, `user_favorites`, `user_history`, `user_watch_progress` (020, 021) | irreplaceable | user data |
+| `users`, `sessions`, `user_favorites`, `user_history` (020, 021; history carries the last watched episode) | irreplaceable | user data |
 | `tmdb_identity_changes` (030) | irreplaceable | identity audit log, needed for undo |
 | `movie_merges` | irreplaceable | needed to undo a duplicate merge |
 | `catalog_audit_runs`, `catalog_audit_actions` (034) | irreplaceable | needed to undo an applied audit action |
 | `movies.tmdb_identity_pinned` (039, 040) | irreplaceable | settled identities |
-| `movie_reviews` (025), `movie_credits`, `people`, `tmdb_recommendations` | re-fetchable | the worker refetches from TMDB |
+| `movie_reviews` (025), `movie_credits`, `people`, `tmdb_credits_sync`, `tmdb_recommendations`, `hero_trending_entries`, `hero_trending_refresh_state` | re-fetchable | the worker refetches from TMDB |
 | `provider_identity_reviews` (039) | disposable | wiping makes the provider pass re-decide every row once |
 | `ai_quota_ledger` (031/032/033) | disposable | wiping resets the day's counts until a provider answers 429 |
 | `catalog_audit_group_memory` (041) | disposable | wiping makes the audit ask the model again |
+| `provider_health`, `image_host_health`, `mdblist_budget` | disposable | operational counters; wiping resets provider failure counts, dead-host verdicts and the day's MDBList key budget |
+| `omdb_budget` | disposable | left over from the removed OMDb ratings, no code reads it |
 | `tmdb_match_ai_runs` (029) | disposable at a cost | wiping reopens every title to the AI match (model spend) |
 | image cache `/data/images` | disposable | rebuilds from `image_assets`, prewarm refills it |
 | Valkey | disposable | rebuilt from PostgreSQL |

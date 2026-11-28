@@ -142,7 +142,7 @@ copy off the machine. The 9router stack (`/opt/stacks/9router`) backs up its own
 ## Environment keys
 
 `backend/.env.example` is the only env catalogue. A live `KEY=value` line is a key the stack `.env`
-must define (secrets, hosts, paths, `*_ENABLED`, `*_MODE`, non-default values);
+must define (secrets, hosts, `POSTGRES_VOLUME`, `ADMIN_EMAILS`, the MATCH models, four identity `*_MODE`);
 `infra/scripts/apply-env.sh` fails the deploy if one is missing. A `# KEY=value` line is a knob at its
 code default: keep it out of the stack `.env` unless changing it. Make a new key live only when the
 code has no safe default. `api` and `worker` load the whole `.env`; `frontend` and `backup` get only

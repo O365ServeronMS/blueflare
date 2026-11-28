@@ -48,7 +48,8 @@ writes and the sync cycle take turns on the in-process `catalogLock`.
   after a restart.
 - A list item whose `modified` equals the stored `provider_updated_at`, with a stored source
   that has streams, is skipped without a detail fetch (head log `skippedUnchanged=`). A source
-  whose movie has no usable thumb (empty, or on an `IMAGE_DEAD_HOSTS` host) is never skipped.
+  whose movie has no usable thumb (empty or on a dead host) or a poster on a dead host is never
+  skipped; dead hosts are `IMAGE_DEAD_HOSTS` plus those the host check learned.
 - When a detail fetch fails, the list-item summary never overwrites a source that has streams.
   NguonC list items carry no provider id or category, so a NguonC summary only refreshes an
   existing streamless summary row and never creates a movie (`syncSkip.allowSummaryFallback`).
@@ -170,8 +171,8 @@ It never writes the cache; it reads it only to skip existing entries. It stands 
 `healImageSources` walks NguonC list pages (lane `image-heal`, `IMAGE_HEAL_PAGES_PER_RUN` per
 cycle) and replaces thumb/poster URLs that are empty or on a dead host with the list item's
 current ones. Providers keep the old URL when a fresh one is empty. NguonC moved its CDN from
-`phim.nguonc.com` to `img.nguonc.com`. When the walk completes, one pass copies another
-provider's stored image into movies that still have none. Re-run: delete the
+`phim.nguonc.com` to `img.nguonc.com`. Once the walk has completed, every cycle also copies
+another provider's stored image into movies that still have none. Re-run: delete the
 `crawl_checkpoints` row (nguonc / `image-heal`).
 
 ### Host check
@@ -179,10 +180,11 @@ provider's stored image into movies that still have none. Re-run: delete the
 Once per `IMAGE_HOST_CHECK_INTERVAL_MS`, ranged GETs on `IMAGE_HOST_CHECK_SAMPLES` random stored
 URLs of every `IMAGE_ALLOWED_HOSTS` host; verdicts in `image_host_health`.
 
-- Dead only when every sample is 404/410/DNS-gone. 429/5xx/timeouts are inconclusive, one live
-  sample clears it, and all hosts failing at once is treated as our own network problem.
+- Dead only when every sample is 404/410, DNS-gone or connection refused. 429/5xx/timeouts are
+  inconclusive, one live sample clears it, and all hosts failing at once is treated as our own
+  network problem.
 - After `IMAGE_HOST_DEAD_AFTER_CHECKS` dead checks the host leaves the effective allowlist (api
-  and worker reload it every few minutes).
+  reloads it every 5 minutes, worker every cycle).
 - After heal has finished, the dead host's links are cleared from `movies` (up to
   `IMAGE_HOST_PURGE_LIMIT` per run, skipping images still on disk), and its unreferenced
   `image_assets` are deleted in batches of 1000. Every column referencing `image_assets` needs

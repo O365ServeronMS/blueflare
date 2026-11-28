@@ -35,11 +35,17 @@ Every pass here runs in the worker; no request path calls TMDB or a model.
 
 0. An existing source attachment (provider + provider slug) keeps its row. The upsert never
    re-points a source attached to another row; steps 1-5 only pick a row when none is attached.
-1. Exact TMDB id + media family.
+1. Exact TMDB tuple (id, media type, season).
 2. Exact IMDb id + media family.
 3. Normalized original title + year + media family.
 4. Normalized Vietnamese title + year + media family.
 5. Token similarity >= 0.96 with the same year and media family.
+
+Steps 3-5 match only season-less rows (`tmdb_season_number IS NULL`). Before them, a NguonC
+record tries its own season: same original title, year and type, the season parsed from the
+title/slug (default 1), a single `ready` candidate with agreeing slugs and compatible episode
+totals. A candidate from steps 2-5 whose TMDB tuple contradicts the record is rejected (warn
+`[repository] identity candidate rejected`).
 
 Fill rules (the TMDB/IMDb steps only **fill**):
 

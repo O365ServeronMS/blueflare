@@ -15,10 +15,13 @@ The Docker stack directory holds runtime only; the source lives elsewhere.
 | Codebase | `/home/ubuntu/blueflare` | the git clone: the only source of Dockerfiles, code, migrations, `infra/compose.yml`, `infra/scripts/*` |
 | Runtime | `/opt/stacks/blueflare` (path chosen so dockhand finds it) | `compose.yml`, `.env` (chmod 600, secrets, never in git), `deploy/`, `data/images/`, `backups/`, `.last-deploy` |
 
-- Compose builds from the codebase through `BLUEFLARE_SRC` (context `${BLUEFLARE_SRC}/backend`;
-  frontend `${BLUEFLARE_SRC}` with `Dockerfile.frontend`). No registry or CI.
-- `infra/compose.yml` and `infra/scripts/*` are the source of truth; `infra/scripts/sync-stack.sh
-  [--dry-run]` copies them to the stack directory (`deploy/`).
+- Compose builds from the codebase through `BLUEFLARE_SRC` (contexts `${BLUEFLARE_SRC}/backend`
+  for `api` and `worker`, `${BLUEFLARE_SRC}/frontend`, `${BLUEFLARE_SRC}/infra/backup`, each with
+  its own `Dockerfile`). No registry or CI.
+- `infra/compose.yml`, `infra/scripts/*` and `infra/cloudflare/*.json` are the source of truth;
+  `infra/scripts/sync-stack.sh [--dry-run]` copies `compose.yml` and `backend/.env.example` to the
+  stack root and the scripts (except itself) and JSON files into `deploy/`. It never touches `.env`
+  or `data/`.
 - Keep `name: blueflare` in compose. Renaming the project makes Compose create new volumes and
   the Postgres data would appear lost.
 - Never run `docker compose down -v`: `-v` deletes the named volumes, i.e. all of Postgres.
@@ -47,11 +50,13 @@ The Docker stack directory holds runtime only; the source lives elsewhere.
   a `# KEY=value` line is a knob at its code default (uncomment it in `.env` only to change it).
   Full rules: its header and root `CLAUDE.md`.
 - `deploy/apply-env.sh` (from `infra/scripts/apply-env.sh`) validates `.env` against the catalogue
-  and recreates containers from existing images. It fails when a live key is missing, and when a
-  `REQUIRED` key is empty or still a `replace-with-*` placeholder.
+  and recreates containers from existing images. It fails when a live key is missing, when
+  `POSTGRES_PASSWORD`, `IMAGE_SIGNING_SECRET` or `FRONTEND_REVALIDATE_SECRET` is empty or still a
+  `replace-with-*` placeholder, and on the URL-safety rule below.
 - `api` and `worker` load the whole `.env`; `frontend` and `backup` get only the keys listed
   under their `environment:` in `infra/compose.yml`.
-- `POSTGRES_PASSWORD` must be URL-safe (hex) because compose builds `DATABASE_URL` from it.
+- `POSTGRES_PASSWORD` must be URL-safe (hex) because compose builds `DATABASE_URL` from it,
+  unless `.env` sets `DATABASE_URL` itself with the password percent-encoded.
   `IMAGE_SIGNING_SECRET` (>= 32 chars) is still required for the legacy signed-image form.
 - Third-party keys (`TMDB_API_KEY`, `OPENROUTER_API_KEY`, `MDBLIST_API_KEYS`, 9router logins)
   cannot be regenerated; keep a copy off the machine.
@@ -81,8 +86,9 @@ first `up`: `docker network create blueflare-ai`; without it compose refuses to 
 
 1. Clone the repository and run `infra/scripts/bootstrap-vps.sh` (installs Docker and Caddy,
    builds the stack directory, generates `.env` with fresh `POSTGRES_PASSWORD`,
-   `IMAGE_SIGNING_SECRET` and `FRONTEND_REVALIDATE_SECRET`, adds both Caddy site blocks; `--deploy`
-   also builds and starts; `STACK_DIR=` changes the path). Put the off-machine keys back.
+   `IMAGE_SIGNING_SECRET` and `FRONTEND_REVALIDATE_SECRET` and `BACKFILL_ENABLED=false`, adds both
+   Caddy site blocks; `--deploy` also builds and starts; `STACK_DIR=` changes the path). Put the
+   off-machine keys back; remove `BACKFILL_ENABLED=false` once the restore is done.
 2. Fill in `BACKUP_S3_*` and download the newest object under `s3://<bucket>/postgres/`.
 3. Start PostgreSQL alone and restore:
    `pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists <dump>`.
@@ -109,8 +115,9 @@ What the blocks do:
   match `CLOUDFLARE_RANGES` in `frontend/lib/account-proxy.ts`).
 - `img.bluesia.net` -> `127.0.0.1:3200`: `@account` answers 404 for `/api/auth/*`, `/api/me`,
   `/api/me/*`. Caddy holds the origin certificate, so Cloudflare Full (strict) works.
-- Both `reverse_proxy` lines use `transport http { keepalive 30s }`, below the API's 65 s
-  `keepAliveTimeout` (`keepAlive.js`), so Caddy drops idle sockets first.
+- Both `reverse_proxy` lines use `transport http { keepalive 30s }`, below the 65 s
+  `keepAliveTimeout` of the API (`keepAlive.js`) and of the frontend balancer (`cluster.mjs`), so
+  Caddy drops idle sockets first.
 - No access logs: a file log needs a writable `/var/log/caddy` owned by `caddy`, and once caused a
   silent reload failure. Use `journalctl -u caddy`.
 - A route loaded through the Caddy admin API is lost at the next restart unless the Caddyfile
@@ -152,7 +159,8 @@ postgres, api and worker.
 
 ## PgBouncer: not used
 
-`api` and `worker` each use one `pg.Pool` of at most 12 connections against a limit of 100.
+`api` and `worker` each use one `pg.Pool` of at most 12 connections (`db.js`) against
+`max_connections=50` (`infra/compose.yml`).
 Transaction pooling would also break the migration runner's session-level advisory lock.
 Reconsider only after measured connection pressure or more replicas. Migrations must then keep
 a direct connection or use transaction-scoped locks.

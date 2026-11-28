@@ -16,7 +16,7 @@ Catalog lists, search, cards and detail expose only `catalog_state='ready'` rows
 
 | Endpoint | Notes |
 | --- | --- |
-| `GET /api/health` (also `/healthz`) | PostgreSQL/Valkey latency, provider health, cache version, worker heartbeat; `no-store`; 503 when the heartbeat is missing, failed or stale |
+| `GET /api/health` (also `/healthz`) | PostgreSQL/Valkey latency, provider health, cache version, worker heartbeat; `no-store`; 503 when PostgreSQL or Valkey fails, or the heartbeat is missing, stale, unreadable or `failed` |
 | `GET /api/metrics` | in-memory counters; needs `METRICS_TOKEN` in header `x-blueflare-metrics`, 404 while the token is empty |
 | `GET /api/home-data` | home ViewModel, precomputed by the worker |
 | `GET /api/list?type=phim-le&page=1` | list ViewModel |

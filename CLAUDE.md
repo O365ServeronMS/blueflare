@@ -80,8 +80,9 @@ Frontend commands run from `frontend/` (or `npm --prefix frontend <cmd>`).
 only; it does not undo migrations or synced stack files.
 
 The repo lives at `/home/ubuntu/blueflare`; the stack runs from `/opt/stacks/blueflare` (`compose.yml`,
-`.env`, `deploy/`, `data/images/`, `backups/`). `infra/compose.yml` and `deploy/*` here are the source
-of truth; `infra/scripts/sync-stack.sh` copies them over, and Compose builds from the codebase through
+`.env`, `deploy/`, `data/images/`, `backups/`). `infra/compose.yml`, `infra/scripts/*` and
+`infra/cloudflare/*.json` here are the source of truth; `infra/scripts/sync-stack.sh` copies them over
+(scripts and JSON into `deploy/`), and Compose builds from the codebase through
 `BLUEFLARE_SRC` ([OPERATIONS.md](backend/OPERATIONS.md#runtimecodebase-split)). **Do not run a
 production restart, a sync, or a Caddy reload unless explicitly requested.**
 

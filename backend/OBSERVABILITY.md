@@ -28,8 +28,8 @@ links; a unique-index violation in an upsert repeating every cycle.
 ## Runtime signals
 
 - `/api/health` (`no-store`): PostgreSQL/Valkey latency, provider health, cache version, worker
-  heartbeat. A missing, failed or stale heartbeat makes it 503; a fresh `degraded` heartbeat stays
-  200 but needs a look.
+  heartbeat. A PostgreSQL or Valkey failure, or a missing, failed or stale heartbeat, makes it 503;
+  a fresh `degraded` heartbeat stays 200 but needs a look.
 - The worker writes `catalog:worker:heartbeat` to Valkey at start and every cycle. TTL = two sync
   intervals + 5 minutes (35 min by default). Consume it through `/api/health`, not the key.
 - `/api/metrics`: in-memory request, error, latency and cache-status counters; header
@@ -102,7 +102,7 @@ links; a unique-index violation in an upsert repeating every cycle.
 | `[api] image cache sweep files=… bytes=… evicted=… freedBytes=… tmpRemoved=…` | hourly sweep, normally `evicted=0` | `tmpRemoved` > 0: image builds crash between write and rename |
 | `[api] request failed` (error) | an unhandled request error | any |
 | `[auth] rate-limit store unavailable, using memory counters` | Valkey down; limits per process | beyond the 5 s backoff |
-| `[backup] dump … / offsite s3://… / prune local … / prune remote …` | one backup cycle | `upload failed`: the dump is only on the VPS (container exits non-zero) |
+| `[backup] dump … / offsite s3://… / prune local … / prune remote …` | one backup cycle | `upload failed`: the dump is only on the VPS; the daemon logs `backup cycle failed; retrying next interval` and keeps running (only `--once` exits non-zero) |
 
 ## Postgres diagnostics
 

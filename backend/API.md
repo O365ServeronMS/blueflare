@@ -20,10 +20,7 @@ Catalog lists, search, cards and detail expose only `catalog_state='ready'` rows
 | `GET /api/metrics` | in-memory counters; needs `METRICS_TOKEN` in header `x-blueflare-metrics`, 404 while the token is empty |
 | `GET /api/home-data` | home ViewModel, precomputed by the worker |
 | `GET /api/list?type=phim-le&page=1[&sort=rating]` | list ViewModel; `sort=rating` see [List sort](#list-sort) |
-| `GET /api/genre?slug=chinh-kich&page=1` | |
-| `GET /api/country?slug=trung-quoc&page=1` | |
 | `GET /api/search?keyword=ren%20yu&page=1` | request-specific; not in the public render cache |
-| `GET /api/categories`, `GET /api/countries` | taxonomy |
 | `GET /api/movie/:canonicalSlug` | detail; an old slug kept in `movie_slug_aliases` resolves to its row |
 | `GET /api/recommendations/:canonicalSlug` | TMDB recommendation/similar rail |
 | `GET /api/person/:slug?role=&page=` | filmography, [below](#person) |

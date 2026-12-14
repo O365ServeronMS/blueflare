@@ -134,18 +134,6 @@ export async function getList(type: string, page = 1): Promise<ListPayload> {
   return listPayload(payload, "Danh sách phim", safePage);
 }
 
-export async function getGenre(slug: string, page = 1): Promise<ListPayload> {
-  const safePage = normalizePage(page);
-  const payload = await fetchJson(`${CATALOG_BASE}/api/genre?slug=${encodeURIComponent(slug)}&page=${safePage}`);
-  return listPayload(payload, slug, safePage);
-}
-
-export async function getCountry(slug: string, page = 1): Promise<ListPayload> {
-  const safePage = normalizePage(page);
-  const payload = await fetchJson(`${CATALOG_BASE}/api/country?slug=${encodeURIComponent(slug)}&page=${safePage}`);
-  return listPayload(payload, slug, safePage);
-}
-
 export async function searchMovies(keyword: string, page = 1): Promise<ListPayload> {
   const q = keyword.trim();
   const safePage = normalizePage(page);
@@ -251,21 +239,4 @@ export async function getReviewsPage(slug: string, page = 1, limit = 2): Promise
     `${CATALOG_BASE}/api/movies/${encodeURIComponent(String(slug || "").trim())}/reviews?page=${safePage}&limit=${safeLimit}`
   );
   return normalizeReviewsPage(payload);
-}
-
-type Taxonomy = { name: string; slug: string };
-
-function taxonomyItems(payload: any): Taxonomy[] {
-  const items = Array.isArray(payload) ? payload : payload?.data?.items || payload?.items || payload?.data || [];
-  return (Array.isArray(items) ? items : [])
-    .map((item: any) => ({ name: String(item?.name || "").trim(), slug: String(item?.slug || "").trim() }))
-    .filter((item: Taxonomy) => item.name && item.slug);
-}
-
-export async function getCategories(): Promise<Taxonomy[]> {
-  return taxonomyItems(await fetchJson(`${CATALOG_BASE}/api/categories`));
-}
-
-export async function getCountries(): Promise<Taxonomy[]> {
-  return taxonomyItems(await fetchJson(`${CATALOG_BASE}/api/countries`));
 }

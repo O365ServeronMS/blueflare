@@ -126,7 +126,7 @@ SELECT calls, round(total_exec_time::numeric, 1) AS total_ms, round(mean_exec_ti
 FROM pg_stat_statements WHERE query ILIKE '%FROM movies%' ORDER BY total_exec_time DESC LIMIT 20;
 ```
 
-Use `EXPLAIN (ANALYZE, BUFFERS)` on representative home/list/genre/country/search queries before
+Use `EXPLAIN (ANALYZE, BUFFERS)` on representative home/list/search queries before
 and after an index change (migration 004 holds the read-path indexes and `pg_trgm`). Keep an
 index only when it pays for its write cost.
 

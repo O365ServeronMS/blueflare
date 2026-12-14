@@ -18,7 +18,7 @@ import { pool } from '../src/db.js';
 import { config } from '../src/config.js';
 import { normalizeKkphim } from '../src/normalize.js';
 import { KkphimProvider } from '../src/providers/KkphimProvider.js';
-import { upsertCanonical, getMovieInvalidationDimensions } from '../src/repository.js';
+import { upsertCanonical } from '../src/repository.js';
 import { invalidateResponseKeys } from '../src/cache.js';
 import { revalidateFrontend } from '../src/frontendRevalidation.js';
 import { planSeasonSplit } from '../src/seasonSplit.js';
@@ -124,7 +124,6 @@ if (apply) {
   console.log('after', JSON.stringify(await metrics()));
   if (invalidate) {
     const slugs = [...touched];
-    const movies = await getMovieInvalidationDimensions(slugs);
     const keys = ['home'];
     const tags = ['home', 'list'];
     for (const type of config.invalidateListTypes) {
@@ -135,16 +134,6 @@ if (apply) {
     for (const slug of slugs) {
       keys.push('movie:' + slug, 'recommendations:' + slug);
       tags.push('movie:' + slug);
-    }
-    for (const movie of movies) {
-      for (const [field, keyPrefix, tagPrefix] of [[movie.genres, 'genre:', 'category:'], [movie.countries, 'country:', 'country:']]) {
-        for (const item of Array.isArray(field) ? field : []) {
-          const slug = String(item?.slug || '').trim().toLowerCase();
-          if (!slug) continue;
-          tags.push(tagPrefix + slug);
-          for (let page = 1; page <= config.invalidatePageDepth; page += 1) keys.push(keyPrefix + slug + ':' + page);
-        }
-      }
     }
     const deleted = await invalidateResponseKeys(keys);
     const stats = await revalidateFrontend([...new Set(tags)]);

@@ -17,9 +17,7 @@ import {
   listPersonMovies,
   recommendationsForSlug,
   reviewsForMovie,
-  findMovieIdBySlug,
-  taxonomy,
-  taxonomyName
+  findMovieIdBySlug
 } from './repository.js';
 import { creditIdentity, normalizeCreditRole } from './people.js';
 import { orderReviews, reviewCard } from './reviewOrder.js';
@@ -166,22 +164,6 @@ export async function buildList(type, page, sort = 'new') {
   return listResponse(result, listTitle(type));
 }
 
-export async function buildGenre(slug, page) {
-  const [result, name] = await Promise.all([
-    listCanonical({ genre: slug, page, limit: 24 }),
-    taxonomyName('genres', slug)
-  ]);
-  return listResponse(result, name);
-}
-
-export async function buildCountry(slug, page) {
-  const [result, name] = await Promise.all([
-    listCanonical({ country: slug, page, limit: 24 }),
-    taxonomyName('countries', slug)
-  ]);
-  return listResponse(result, name);
-}
-
 export async function buildSearch(keyword, page) {
   const result = await listCanonical({ keyword, page, limit: 24 });
   return listResponse(result, 'Tìm kiếm: ' + keyword);
@@ -303,15 +285,6 @@ export async function buildPerson(slug, page, role) {
           totalPages: result.totalPages
         }
       }
-    }
-  };
-}
-
-export async function buildTaxonomy(field) {
-  return {
-    status: 'success',
-    data: {
-      items: await taxonomy(field)
     }
   };
 }

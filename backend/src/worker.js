@@ -54,7 +54,6 @@ import {
   countDeferredStale,
   countMdblistOverdue,
   withHeroTrendingRefreshLock,
-  getMovieInvalidationDimensions,
   getMdblistBackfillCursor,
   saveMdblistBackfillCursor,
   listStoredSourceStates,
@@ -912,15 +911,11 @@ async function syncCycle() {
  * in, then rebuild the home payload.
  *
  * Shared by provider sync and both rating passes so there is one
- * definition of that fan-out. Note the key set is intentionally not keyed by
- * which slugs changed: list, genre and country pages are paginated windows over
- * the whole catalog, so a single changed row can move any of them.
+ * definition of that fan-out. Note the list keys are intentionally not keyed by
+ * which slugs changed: list pages are paginated windows over the whole catalog,
+ * so a single changed row can move any of them.
  */
 async function invalidateForSlugs(changedSlugs) {
-  const changedMovies = await getMovieInvalidationDimensions(changedSlugs).catch((error) => {
-    console.warn("[worker] taxonomy invalidation lookup failed", error.message);
-    return [];
-  });
   const keys = ['home'];
   for (const type of config.invalidateListTypes) {
     for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) keys.push('list:' + type + ':' + currentPage);
@@ -931,30 +926,11 @@ async function invalidateForSlugs(changedSlugs) {
   // Drop the review pages clients actually request (limit 2 from the UI, 10 as the API default);
   // deeper pages simply expire on their 60s TTL.
   for (const movieSlug of changedSlugs) keys.push(...reviewsInvalidationKeys(movieSlug));
-  for (const movie of changedMovies) {
-    for (const field of [movie.genres, movie.countries]) {
-      for (const item of Array.isArray(field) ? field : []) {
-        const slug = String(item?.slug || "").trim().toLowerCase();
-        if (!slug) continue;
-        const prefix = field === movie.genres ? 'genre:' : 'country:';
-        for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) keys.push(prefix + slug + ':' + currentPage);
-      }
-    }
-  }
   await invalidateResponseKeys(keys);
   const tags = ['home', 'list'];
   for (const type of config.invalidateListTypes) tags.push('list:' + type);
   for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) tags.push('page:' + currentPage);
   tags.push(...changedSlugs.map((movieSlug) => 'movie:' + movieSlug));
-  for (const movie of changedMovies) {
-    for (const field of [movie.genres, movie.countries]) {
-      for (const item of Array.isArray(field) ? field : []) {
-        const slug = String(item?.slug || "").trim().toLowerCase();
-        if (!slug) continue;
-        tags.push((field === movie.genres ? 'category:' : 'country:') + slug);
-      }
-    }
-  }
   await revalidateFrontend([...new Set(tags)]);
   await getOrBuild('home', buildHome, { ttl: config.responseCacheTtlSeconds });
 }

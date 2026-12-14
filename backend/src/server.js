@@ -18,15 +18,12 @@ import { metricsSnapshot, observeCache, observeRequest } from './observability.j
 import { assessWorkerHeartbeat } from './workerHealth.js';
 import {
   buildCards,
-  buildCountry,
-  buildGenre,
   buildHome,
   buildList,
   buildMovie,
   buildPerson,
   buildRecommendations,
   buildSearch,
-  buildTaxonomy,
   cardsCacheKey,
   parseCardSlugs,
   buildReviews,
@@ -240,32 +237,6 @@ async function route(request, response) {
     return;
   }
 
-  if (url.pathname === '/api/genre') {
-    const slug = normalizeKeyPart(url.searchParams.get('slug'), 120);
-    const currentPage = page(url.searchParams.get('page'));
-    await cachedJson(
-      request,
-      response,
-      'genre:' + slug + ':' + currentPage,
-      () => buildGenre(slug, currentPage),
-      300
-    );
-    return;
-  }
-
-  if (url.pathname === '/api/country') {
-    const slug = normalizeKeyPart(url.searchParams.get('slug'), 120);
-    const currentPage = page(url.searchParams.get('page'));
-    await cachedJson(
-      request,
-      response,
-      'country:' + slug + ':' + currentPage,
-      () => buildCountry(slug, currentPage),
-      300
-    );
-    return;
-  }
-
   if (url.pathname === '/api/search') {
     const keyword = normalizeKeyword(url.searchParams.get('keyword'));
     const currentPage = page(url.searchParams.get('page'));
@@ -275,28 +246,6 @@ async function route(request, response) {
       'search:' + keyword.toLowerCase() + ':' + currentPage,
       () => buildSearch(keyword, currentPage),
       60
-    );
-    return;
-  }
-
-  if (url.pathname === '/api/categories') {
-    await cachedJson(
-      request,
-      response,
-      'taxonomy:genres',
-      () => buildTaxonomy('genres'),
-      3600
-    );
-    return;
-  }
-
-  if (url.pathname === '/api/countries') {
-    await cachedJson(
-      request,
-      response,
-      'taxonomy:countries',
-      () => buildTaxonomy('countries'),
-      3600
     );
     return;
   }

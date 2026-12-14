@@ -23,7 +23,6 @@ let SEED;
 
 const slugsOf = (rows) => rows.map((row) => row.canonical_slug);
 const readyMovies = () => SEED.order('phim-moi-cap-nhat');
-const seedCount = (predicate) => readyMovies().map((slug) => SEED.movie(slug)).filter(predicate).length;
 
 before(async () => {
   if (!enabled) return;
@@ -92,54 +91,15 @@ dbTest('listCanonical: inherited object keys as type behave like any unknown typ
   }
 });
 
-dbTest('listCanonical: genre, country, type and keyword filters combine with correct parameter numbering', async () => {
-  const genre = SEED.genres[1].slug;
-  const country = SEED.countries[1].slug;
+dbTest('listCanonical: type and keyword filters combine with correct parameter numbering', async () => {
   const expected = readyMovies().filter((slug) => {
     const row = SEED.movie(slug);
-    return row.media_type === 'movie' && row.genres.some((g) => g.slug === genre) &&
-      row.countries.some((c) => c.slug === country) && /thu nghiem/.test(row.title.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase());
+    return row.media_type === 'movie' && /thu nghiem/.test(row.title.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase());
   });
   assert.ok(expected.length > 0, 'the seed has rows for this combination');
-  const result = await repo.listCanonical({ type: 'phim-le', genre, country, keyword: 'Thử nghiệm', page: 1, limit: 64 });
+  const result = await repo.listCanonical({ type: 'phim-le', keyword: 'Thử nghiệm', page: 1, limit: 64 });
   assert.deepEqual(slugsOf(result.rows), expected.slice(0, 64));
   assert.equal(result.totalItems, expected.length);
-});
-
-dbTest('genre/country filters: known slugs match the seed; odd slugs answer an empty page (42P18 class)', async () => {
-  for (const genre of SEED.genres) {
-    const result = await repo.listCanonical({ genre: genre.slug, limit: 64 });
-    assert.equal(result.totalItems, seedCount((row) => row.genres.some((g) => g.slug === genre.slug)), genre.slug);
-  }
-  for (const country of SEED.countries) {
-    const result = await repo.listCanonical({ country: country.slug, limit: 64 });
-    assert.equal(result.totalItems, seedCount((row) => row.countries.some((c) => c.slug === country.slug)), country.slug);
-  }
-  for (const slug of ODD_SLUGS) {
-    for (const field of ['genre', 'country']) {
-      const result = await repo.listCanonical({ [field]: slug, page: 2 });
-      assert.deepEqual([result.totalItems, result.page, result.rows.length], [0, 1, 0],
-        field + ' ' + JSON.stringify(slug.slice(0, 20)));
-    }
-  }
-  // An empty slug is no filter at all (server.js passes '' through for a missing ?slug=).
-  assert.equal((await repo.listCanonical({ genre: '' })).totalItems, SEED.count('phim-moi-cap-nhat'));
-});
-
-dbTest('buildGenre/buildCountry: name from the taxonomy, the slug itself when unknown, same response shape', async () => {
-  const genre = await views.buildGenre('tinh-cam', 1);
-  assert.equal(genre.status, 'success');
-  assert.equal(genre.data.titlePage, 'Tình Cảm');
-  assert.equal(genre.data.params.pagination.totalItemsPerPage, 24);
-  const country = await views.buildCountry('han-quoc', 1);
-  assert.equal(country.data.titlePage, 'Hàn Quốc');
-  for (const slug of ["o'brien", '%', 'khong-ton-tai']) {
-    const unknown = await views.buildGenre(slug, 3);
-    assert.equal(unknown.data.titlePage, slug);
-    assert.deepEqual(unknown.data.items, []);
-    assert.deepEqual(unknown.data.params.pagination, { totalItems: 0, totalItemsPerPage: 24, currentPage: 1, totalPages: 1 });
-    assert.equal((await views.buildCountry(slug, 1)).data.titlePage, slug);
-  }
 });
 
 // ---- search -------------------------------------------------------------------------------------
@@ -348,22 +308,6 @@ dbTest('buildPerson: unknown null; filmography paging, role filter, invalid role
   }
   const noPhoto = SEED.people.find((person) => !person.photo);
   assert.equal((await views.buildPerson(noPhoto.slug, 1, 'all')).data.person.photo, '');
-});
-
-dbTest('taxonomy: counts per slug from ready rows, sorted by name; invalid field throws', async () => {
-  const genres = (await views.buildTaxonomy('genres')).data.items;
-  assert.deepEqual(genres.map((item) => item.name), [...genres.map((item) => item.name)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
-  for (const genre of SEED.genres) {
-    const item = genres.find((entry) => entry.slug === genre.slug);
-    assert.equal(item.count, seedCount((row) => row.genres.some((g) => g.slug === genre.slug)), genre.slug);
-  }
-  const countries = (await views.buildTaxonomy('countries')).data.items;
-  assert.equal(countries.length, SEED.countries.length);
-  await assert.rejects(repo.taxonomy('movies'), /Invalid taxonomy field/);
-  await assert.rejects(repo.taxonomyName('genres; drop', 'x'), /Invalid taxonomy field/);
-  assert.equal(await repo.taxonomyName('genres', ''), '');
-  assert.equal(await repo.taxonomyName('genres', 'hanh-dong'), 'Hành Động');
-  assert.equal(await repo.taxonomyName('countries', "o'brien"), "o'brien");
 });
 
 dbTest('buildHome: hero from the trending snapshot in order, with synopsis; rails sized 24/16/16/16', async () => {

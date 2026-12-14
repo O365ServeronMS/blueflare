@@ -111,9 +111,11 @@ cycleTest('case 1: the first cycle imports both providers, images and sources, t
     assert.ok(post.tags.length >= 1 && post.tags.length <= 32, 'batch size ' + post.tags.length);
   }
   assert.equal(new Set(tags).size, tags.length, 'no tag sent twice');
-  for (const tag of ['home', 'list', 'list:phim-bo', 'list:phim-le', 'page:1', 'category:chinh-kich', 'country:nhat-ban']) {
+  for (const tag of ['home', 'list', 'list:phim-bo', 'list:phim-le', 'page:1']) {
     assert.ok(tags.includes(tag), 'tag ' + tag);
   }
+  // The frontend tags no render with category:/country:, so the worker must not send them.
+  assert.deepEqual(tags.filter((tag) => /^(category|country|genre):/.test(tag)), [], 'no taxonomy tags');
   for (const slug of ALL) assert.ok(tags.includes('movie:' + slug), 'tag movie:' + slug);
   assert.deepEqual(logLines(worker, /frontend revalidation/), [], 'every batch accepted');
 
@@ -186,7 +188,7 @@ cycleTest('case 3: a changed `modified` re-fetches and re-upserts exactly that i
     const tags = revalidationsDuring(fake, changedCycle).flatMap((post) => post.tags);
     assert.ok(tags.includes('movie:' + CHANGED.slug));
     assert.ok(tags.includes('home') && tags.includes('list') && tags.includes('list:phim-bo'));
-    assert.ok(tags.includes('category:hai-huoc') && tags.includes('country:han-quoc'), 'its genre and country pages');
+    assert.deepEqual(tags.filter((tag) => /^(category|country|genre):/.test(tag)), [], 'no taxonomy tags');
     assert.deepEqual(tags.filter((tag) => tag.startsWith('movie:')), ['movie:' + CHANGED.slug], 'no other movie tag');
 
     valkeyAfter = {};

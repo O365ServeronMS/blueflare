@@ -77,7 +77,7 @@ dbTest('catalog endpoints answer 405 to non-GET methods and HEAD like GET withou
 dbTest('CORS: allowed origins are echoed with Vary: Origin, others get no CORS headers', async () => {
   const allowed = ['http://localhost:3000', 'https://phim.bluesia.net', 'https://img.bluesia.net', 'https://bluesia.net', 'http://127.0.0.1:5173', 'http://[::1]:3000'];
   for (const origin of allowed) {
-    const result = await get('/api/countries', { headers: { origin } });
+    const result = await get('/api/list?type=phim-bo', { headers: { origin } });
     assert.equal(result.headers.get('access-control-allow-origin'), origin, origin);
     assert.equal(result.headers.get('vary'), 'Origin');
     assert.equal(result.headers.get('access-control-allow-methods'), 'GET, OPTIONS');
@@ -88,7 +88,7 @@ dbTest('CORS: allowed origins are echoed with Vary: Origin, others get no CORS h
   }
   const refused = ['https://evil.example', 'http://phim.bluesia.net', 'https://bluesia.net.evil.example', 'https://evilbluesia.net', 'null', 'not a url', 'http://localhost.evil.example'];
   for (const origin of refused) {
-    const result = await get('/api/countries', { headers: { origin } });
+    const result = await get('/api/list?type=phim-bo', { headers: { origin } });
     assert.equal(result.status, 200);
     assert.equal(result.headers.get('access-control-allow-origin'), null, origin);
     assert.equal(result.headers.get('vary'), null, origin);
@@ -122,7 +122,7 @@ dbTest('malformed percent-encoding in a slug path is a 4xx, not a 503', async ()
 });
 
 dbTest('malformed query strings never 5xx on the list endpoints', async () => {
-  for (const path of ['/api/list?type=%E0%A4%A', '/api/search?keyword=%E0%A4%A', '/api/genre?slug=%', '/api/cards?slugs=%E0%A4%A', '/api/list?page=%', '/api/list?type[]=x&type=y']) {
+  for (const path of ['/api/list?type=%E0%A4%A', '/api/search?keyword=%E0%A4%A', '/api/cards?slugs=%E0%A4%A', '/api/list?page=%', '/api/list?type[]=x&type=y']) {
     const result = await get(path);
     assert.ok(result.status < 500, path + ' -> ' + result.status);
   }

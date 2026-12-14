@@ -1520,16 +1520,6 @@ export async function reserveMdblistBudget(keyId, requested, options = {}) {
   }
 }
 
-export async function getMovieInvalidationDimensions(slugs = []) {
-  const normalized = [...new Set(slugs.filter(Boolean).map(String))];
-  if (!normalized.length) return [];
-  const result = await pool.query(
-    "SELECT canonical_slug, genres, countries FROM movies WHERE canonical_slug = ANY($1::text[])",
-    [normalized]
-  );
-  return result.rows;
-}
-
 export async function recordProviderSuccess(provider, latencyMs, status = 200, parseFailures = 0) {
   const detailError = parseFailures > 0
     ? String(parseFailures) + ' provider detail/parse failures' : null;
@@ -1747,22 +1737,6 @@ export async function listCanonical(options = {}) {
   const mappedType = Object.hasOwn(LIST_TYPE_FILTERS, options.type) ? LIST_TYPE_FILTERS[options.type] : undefined;
   if (mappedType) {
     addListFilter(filters, values, mappedType[0] + ' = ?', mappedType[1]);
-  }
-  if (options.genre) {
-    addListFilter(
-      filters,
-      values,
-      "genres @> jsonb_build_array(jsonb_build_object('slug', ?::text))",
-      options.genre
-    );
-  }
-  if (options.country) {
-    addListFilter(
-      filters,
-      values,
-      "countries @> jsonb_build_array(jsonb_build_object('slug', ?::text))",
-      options.country
-    );
   }
   if (options.keyword) {
     const query = '%' + normalizeTitle(options.keyword) + '%';
@@ -2102,31 +2076,6 @@ export async function recommendationsForSlug(slug) {
     ? []
     : await genreFillRows(movie, [movie.id, ...ranked.map((row) => row.id)], RECOMMENDATION_LIMIT - ranked.length);
   return combineRecommendationRows(ranked, fill);
-}
-
-export async function taxonomy(field) {
-  if (!['genres', 'countries'].includes(field)) throw new Error('Invalid taxonomy field');
-  const result = await pool.query(
-    'SELECT item->>\'slug\' AS slug, max(item->>\'name\') AS name, count(*)::integer AS count ' +
-    "FROM movies, jsonb_array_elements(" + field + ") item WHERE catalog_state='ready' " +
-    'GROUP BY item->>\'slug\' ORDER BY name'
-  );
-  return result.rows;
-}
-
-/**
- * Tên hiển thị của một slug taxonomy. Trả lại chính slug nếu không tra được,
- * để trang danh sách luôn có gì đó để hiện thay vì rỗng.
- */
-export async function taxonomyName(field, slug) {
-  if (!['genres', 'countries'].includes(field)) throw new Error('Invalid taxonomy field');
-  if (!slug) return '';
-  const result = await pool.query(
-    "SELECT item->>'name' AS name FROM movies, jsonb_array_elements(" + field + ') item ' +
-    "WHERE item->>'slug' = $1::text LIMIT 1",
-    [slug]
-  );
-  return result.rows[0]?.name || slug;
 }
 
 export async function providerHealth() {

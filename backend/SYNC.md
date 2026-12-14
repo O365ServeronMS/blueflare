@@ -138,9 +138,9 @@ is empty.
 `invalidateForSlugs` drops, for the changed slugs: `home`, list pages 1..`INVALIDATE_PAGE_DEPTH`
 of every type (plus `list-rating:<type>:1..INVALIDATE_PAGE_DEPTH` for the sortable types `phim-le`/`phim-bo`/`tv-shows` that are in `INVALIDATE_LIST_TYPES`),
 `movie:<slug>`, `recommendations:<slug>`, `reviews:<slug>:{1..4}:{2,10}`
-(the page sizes clients request; deeper pages expire on the 60 s TTL), and the genre/country
-pages the movies appear in. Then it rebuilds the home payload and sends the matching Next
-render tags to `/api/internal/revalidate` in sequential batches of at most 32. The frontend
+(the page sizes clients request; deeper pages expire on the 60 s TTL). Then it rebuilds the home
+payload and sends the matching Next render tags to `/api/internal/revalidate` in sequential
+batches of at most 32. The frontend
 replays each batch to every worker process (root `CLAUDE.md`, Caching and revalidation).
 
 ## Images

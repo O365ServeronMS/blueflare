@@ -104,19 +104,6 @@ dbTest('/api/home-data: hero in seed order, Valkey MISS then HIT', async () => {
   assert.ok(!JSON.stringify(first.body).includes('seed-le-hidden'), 'hidden rows never reach the home payload');
 });
 
-dbTest('/api/categories and /api/countries: the seeded taxonomy, cached', async () => {
-  const genres = await assertMissThenHit(ctx.api.url, '/api/categories');
-  assert.equal(genres.body.status, 'success');
-  assert.deepEqual(genres.body.data.items.map((item) => item.slug).sort(), SEED.genres.map((genre) => genre.slug).sort());
-  for (const item of genres.body.data.items) {
-    assert.equal(item.name, SEED.genres.find((genre) => genre.slug === item.slug).name);
-    assert.ok(Number.isInteger(item.count) && item.count > 0);
-  }
-
-  const countries = await assertMissThenHit(ctx.api.url, '/api/countries');
-  assert.deepEqual(countries.body.data.items.map((item) => item.slug).sort(), SEED.countries.map((country) => country.slug).sort());
-});
-
 dbTest('/api/list: every type, page 1/2/last and beyond-last is clamped to the last page', async () => {
   for (const type of SEED.listTypes) {
     const total = SEED.totalPages(type);
@@ -231,42 +218,11 @@ dbTest('cache keys ignore returnTo, analytics params, cookies, authorization and
   }
 });
 
-dbTest('/api/genre and /api/country: known slug lists only matching ready rows, paged', async () => {
-  const genre = SEED.genres[2];
-  const result = await assertMissThenHit(ctx.api.url, '/api/genre?slug=' + genre.slug);
-  const pagination = assertListEnvelope(result.body, { titlePage: genre.name });
-  assert.ok(pagination.totalItems > SEED.pageSize, 'more than one page');
-  for (const item of result.body.data.items) {
-    assert.ok(item.category.some((category) => category.slug === genre.slug), item.slug);
-    assert.ok(!SEED.hiddenSlugs.includes(item.slug));
-  }
-  const second = await get('/api/genre?slug=' + genre.slug + '&page=2');
-  assert.equal(second.body.data.params.pagination.currentPage, 2);
-  assert.equal(new Set([...slugs(result.body), ...slugs(second.body)]).size, slugs(result.body).length + slugs(second.body).length);
-
-  const country = SEED.countries[3];
-  const byCountry = await assertMissThenHit(ctx.api.url, '/api/country?slug=' + country.slug);
-  assertListEnvelope(byCountry.body, { titlePage: country.name });
-  assert.ok(byCountry.body.data.items.length > 0);
-  for (const item of byCountry.body.data.items) assert.ok(item.country.some((entry) => entry.slug === country.slug), item.slug);
-  // Slugs are case-folded before the key and the query.
-  const upper = await get('/api/country?slug=' + country.slug.toUpperCase());
-  assertCatalog200(upper, HIT);
-});
-
-dbTest('/api/genre and /api/country: unknown and odd slugs answer 200 with an empty list (no 42P18 class 5xx)', async () => {
-  const odd = ['khong-ton-tai', '%', '_', "o'brien", '"quoted"', '%25%27%22', 'a'.repeat(500), '\\', 'null', '[]', '{}', 'việt-nam'];
-  for (const path of ['/api/genre', '/api/country']) {
-    const missing = await get(path);
-    assertCatalog200(missing);
-    for (const slug of odd) {
-      const result = await get(path + '?slug=' + encodeURIComponent(slug) + '&page=2');
-      assertCatalog200(result);
-      const pagination = assertListEnvelope(result.body);
-      assert.deepEqual(result.body.data.items, [], path + ' ' + slug);
-      assert.equal(pagination.totalItems, 0);
-      assert.equal(pagination.totalPages, 1);
-    }
+dbTest('removed taxonomy routes (/api/genre, /api/country, /api/categories, /api/countries) answer 404', async () => {
+  for (const path of ['/api/genre?slug=hanh-dong', '/api/country?slug=han-quoc&page=2', '/api/categories', '/api/countries']) {
+    const result = await get(path);
+    assert.equal(result.status, 404, path);
+    assert.deepEqual(result.body, { error: 'Not found' }, path);
   }
 });
 
@@ -324,6 +280,6 @@ dbTest('/api/search: empty, 500-char and SQL-meta keywords never 5xx and match l
 });
 
 dbTest('catalog 200s are public with the documented stale windows', async () => {
-  const result = await get('/api/countries');
+  const result = await get('/api/list?type=phim-le');
   assert.equal(result.headers.get('cache-control'), CACHE_200);
 });

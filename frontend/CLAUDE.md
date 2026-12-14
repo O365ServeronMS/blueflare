@@ -31,7 +31,9 @@ Tests live next to the code and must match an include glob in `vitest.config.ts`
 - Catalog data comes only from the API: server components via `lib/catalog-server.ts`
   (`INTERNAL_CATALOG_URL`), browser code via `lib/catalog.ts`. No provider calls.
 - Public list/search/detail routes keep every query parameter. Category context travels only as
-  `returnTo=<encoded path+search>` (`lib/navigation.ts`); no hash fragments.
+  `returnTo=<encoded path+search>` (`lib/navigation.ts`); no hash fragments. Exception: on
+  ?sort=rating (phim-le/phim-bo/tv-shows) country/category are dropped; sort is kept by page links
+  and returnTo.
 - Pagination follows [PAGINATION.md](PAGINATION.md); page links keep type and filters.
 - `movie`/`person` call `notFound()` only on an API 404 (`getMovieServer`/`getPersonServer` return
   `null`); any other failure throws `CatalogHttpError` to `error.tsx`. Public HTML is 200 even when a
@@ -74,4 +76,5 @@ Tests live next to the code and must match an include glob in `vitest.config.ts`
    `backend/.env.example`.
 5. If Cloudflare should cache it, add the path to `infra/cloudflare/cloudflare-html-cache-rule.json`
    ([CLOUDFLARE.md](../infra/CLOUDFLARE.md)).
-6. `npm test` and `npm run build`.
+6. `npm test` and `npm run build`; for a UI or layout change also `scripts/e2e.sh`
+   (`--update-snapshots` after an intentional change, then commit the PNGs; [TESTING.md](../TESTING.md)).

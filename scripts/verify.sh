@@ -1,19 +1,34 @@
 #!/usr/bin/env bash
 # Run the blueflare verification checklist (CLAUDE.md "Verification") and print
-# one line per check. Exit 0 only if no check failed.
+# one line per check. Exit 0 only if no check failed. Flags combine (`--ci --changed`).
 #
-#   scripts/verify.sh            every check
+#   scripts/verify.sh            the fast tier: every check
 #   scripts/verify.sh --changed  only the sections the working tree touches
+#   scripts/verify.sh --full     also the worker-cycle tests and scripts/e2e.sh
+#   scripts/verify.sh --ci       skip the checks that probe production or read /opt/stacks
 #
-# Read-only against production: it builds locally and probes the running
-# containers on 127.0.0.1, but never restarts, syncs, or reloads anything.
+# Read-only against production: it builds locally, runs tests against throwaway
+# bf-test-* containers on random loopback ports, and probes the running containers
+# on 127.0.0.1, but never restarts, syncs, or reloads anything. Heavy steps (docker-
+# backed tests, vitest coverage, next build) run one at a time across every agent
+# under flock $HEAVY_LOCK, and only with enough MemAvailable: production shares the host.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 STACK_ENV=${BLUEFLARE_STACK_DIR:-/opt/stacks/blueflare}/.env
 LOG_DIR=$(mktemp -d /tmp/blueflare-verify.XXXXXX)
-mode=all
-[[ "${1:-}" == "--changed" ]] && mode=changed
+HEAVY_LOCK=${BF_TEST_HEAVY_LOCK:-/tmp/bf-test-heavy.lock}
+RUN_START_MS=$(date +%s%3N)
+mode=all full=0 ci=0
+for arg in "$@"; do
+  case "$arg" in
+    --changed) mode=changed ;;
+    --full) full=1 ;;
+    --ci) ci=1 ;;
+    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown flag: $arg (use --changed, --full, --ci)" >&2; exit 2 ;;
+  esac
+done
 
 changed=$(cd "$ROOT" && { git diff --name-only HEAD; git ls-files --others --exclude-standard; } | sort -u)
 touches() { [[ "$mode" == all ]] || grep -Eq "$1" <<<"$changed"; }
@@ -36,48 +51,149 @@ skip() { printf 'SKIP  %-13s        %s\n' "$1" "$2"; }
 
 http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$@"; }
 
-check_backend() {
+# wait_mem <MiB>: wait up to 2 minutes for MemAvailable to reach <MiB>, else fail the step.
+wait_mem() {
+  local need=$1 avail i
+  for i in $(seq 1 24); do
+    avail=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null)
+    [[ -z "$avail" || "$avail" -ge "$need" ]] && return 0
+    ((i == 1)) && echo "MemAvailable ${avail} MiB < ${need} MiB; waiting up to 2 min"
+    sleep 5
+  done
+  echo "MemAvailable still ${avail} MiB < ${need} MiB: not running this step (production shares this host)"
+  return 1
+}
+
+# heavy <command...>: run under the shared heavy-step lock after the memory check.
+# BF_TEST_HEAVY_LOCKED=1 marks a caller that already holds the lock (flock is not
+# re-entrant across processes), so nested scripts must not take it again.
+heavy() {
+  if [[ "${BF_TEST_HEAVY_LOCKED:-}" == 1 ]]; then
+    wait_mem "${HEAVY_MIN_MIB:-1500}" && "$@"
+    return
+  fi
+  (
+    if ! flock -n 9; then
+      echo "waiting for $HEAVY_LOCK (another heavy test step is running)"
+      flock 9 || exit 1
+    fi
+    export BF_TEST_HEAVY_LOCKED=1
+    wait_mem "${HEAVY_MIN_MIB:-1500}" || exit 1
+    "$@"
+  ) 9>>"$HEAVY_LOCK"
+}
+
+# start_test_services <purpose>: throwaway PostgreSQL + Valkey named bf-test-<purpose>-*-$$ on
+# random loopback ports; exports TEST_DATABASE_URL and TEST_REDIS_URL. Call it inside a run()
+# subshell: the traps remove both containers when that subshell ends, however it ends.
+start_test_services() {
+  local pg="bf-test-$1-pg-$$" vk="bf-test-$1-valkey-$$" i pg_port vk_port
+  # shellcheck disable=SC2064 # expand the names now
+  trap "docker rm -f -v $pg $vk >/dev/null 2>&1" EXIT
+  # shellcheck disable=SC2064
+  trap "docker rm -f -v $pg $vk >/dev/null 2>&1; exit 130" INT TERM
+  # tmpfs: the image declares VOLUME /var/lib/postgresql; without it each run left an anonymous volume.
+  docker run -d --rm --name "$pg" --tmpfs /var/lib/postgresql -e POSTGRES_PASSWORD=verify -e POSTGRES_DB=bf_test \
+    -p 127.0.0.1::5432 --memory 512m "${POSTGRES_IMAGE:-postgres:18.6-trixie}" >/dev/null || return 1
+  docker run -d --rm --name "$vk" -p 127.0.0.1::6379 --memory 128m \
+    "${VALKEY_IMAGE:-valkey/valkey:9.2-trixie}" >/dev/null || return 1
+  for i in $(seq 1 60); do
+    docker exec "$pg" pg_isready -U postgres -d bf_test -h 127.0.0.1 >/dev/null 2>&1 && break
+    sleep 1
+  done
+  for i in $(seq 1 30); do
+    [[ "$(docker exec "$vk" valkey-cli ping 2>/dev/null)" == PONG ]] && break
+    sleep 1
+  done
+  pg_port=$(docker port "$pg" 5432/tcp | head -n1 | sed 's/.*://')
+  vk_port=$(docker port "$vk" 6379/tcp | head -n1 | sed 's/.*://')
+  [[ -n "$pg_port" && -n "$vk_port" ]] || { echo "throwaway postgres/valkey did not publish a port"; return 1; }
+  export TEST_DATABASE_URL="postgres://postgres:verify@127.0.0.1:$pg_port/bf_test"
+  export TEST_REDIS_URL="redis://127.0.0.1:$vk_port"
+}
+
+# c8 over backend/src (--all: files no test loads count as 0%). The summary is the ratchet's input.
+C8=(node_modules/.bin/c8 --all --src src --include 'src/**' --reporter=json-summary --reporter=text-summary
+  --reports-dir coverage --temp-directory coverage/tmp)
+
+backend_ready() {
   if [[ ! -d backend/node_modules ]]; then
     echo "backend/node_modules is missing: run 'npm ci' in backend/ (providers.test.js needs 'pg')."
     return 1
   fi
-  # The TEST_DATABASE_URL-gated files run in check_backend_db instead, so nothing here is
-  # skipped; with VERIFY_DB=0 they stay here and their DB tests skip.
+  [[ -x backend/node_modules/.bin/c8 ]] || { echo "c8 is missing: run 'npm ci' in backend/."; return 1; }
+}
+
+# Unit tests under c8 (a fresh coverage temp dir). The TEST_DATABASE_URL-gated files run in
+# check_backend_db instead, so nothing here is skipped; with VERIFY_DB=0 they stay here, their
+# DB tests skip, and this run alone writes the coverage summary.
+check_backend() {
+  backend_ready || return 1
   local files
   if [[ "${VERIFY_DB:-1}" == 0 ]]; then
     files=$(ls backend/test/*.test.js)
   else
     files=$(grep -L TEST_DATABASE_URL backend/test/*.test.js)
   fi
-  cd backend && node --test $(sed 's#^backend/##' <<<"$files")
+  cd backend || return 1
+  # shellcheck disable=SC2046 # one word per file
+  "${C8[@]}" node --test $(sed 's#^backend/##' <<<"$files") && return 0
+  rm -f coverage/coverage-summary.json  # a failed run's numbers would trip the ratchet
+  return 1
 }
 
-# The tests gated on TEST_DATABASE_URL skip in check_backend. Here they run against a
-# throwaway PostgreSQL container on a loopback port, removed afterwards; production's
-# database is never touched. The files share one database and some TRUNCATE it, so they
-# run one at a time (--test-concurrency=1). VERIFY_DB=0 skips this check.
+# The tests gated on TEST_DATABASE_URL skip in check_backend. Here they run against throwaway
+# PostgreSQL and Valkey containers (TEST_DATABASE_URL, TEST_REDIS_URL), removed afterwards;
+# production is never touched. The files share one database and some TRUNCATE it, so they run
+# one at a time (--test-concurrency=1); the http/testkit files copy their own database from a
+# template. Coverage merges into check_backend's (--clean=false), so the summary covers both.
+# VERIFY_DB=0 skips this check.
 check_backend_db() {
-  local name="bf-verify-pg-$$" port files i
+  backend_ready || return 1
+  local files
   files=$(grep -l TEST_DATABASE_URL backend/test/*.test.js)
-  trap 'docker rm -f "$name" >/dev/null 2>&1' RETURN
-  docker run -d --rm --name "$name" -e POSTGRES_PASSWORD=verify -e POSTGRES_DB=bf_test \
-    -p 127.0.0.1::5432 --memory 512m "${POSTGRES_IMAGE:-postgres:18.6-trixie}" >/dev/null || return 1
-  for i in $(seq 1 30); do
-    docker exec "$name" pg_isready -U postgres -d bf_test -h 127.0.0.1 >/dev/null 2>&1 && break
-    sleep 1
-  done
-  port=$(docker port "$name" 5432/tcp | head -n1 | sed 's/.*://')
-  [[ -n "$port" ]] || { echo "throwaway postgres did not publish a port"; return 1; }
-  cd backend && TEST_DATABASE_URL="postgres://postgres:verify@127.0.0.1:$port/bf_test" \
-    node --test --test-concurrency=1 $(sed 's#^backend/##' <<<"$files")
+  start_test_services db || return 1
+  cd backend || return 1
+  # shellcheck disable=SC2046
+  "${C8[@]}" --clean=false node --test --test-concurrency=1 $(sed 's#^backend/##' <<<"$files") && return 0
+  rm -f coverage/coverage-summary.json
+  return 1
+}
+
+# --full: backend files gated on TEST_WORKER_CYCLE spawn the real worker; outside the coverage
+# summary so the fast tier and the full tier compare against the same baseline.
+check_worker_cycle() {
+  backend_ready || return 1
+  start_test_services cycle || return 1
+  cd backend || return 1
+  # shellcheck disable=SC2046
+  TEST_WORKER_CYCLE=1 node --test --test-concurrency=1 $(sed 's#^backend/##' <<<"$1")
+}
+
+check_vitest() {
+  cd frontend || return 1
+  if [[ -d node_modules/@vitest/coverage-v8 ]]; then
+    npx vitest run --coverage && return 0
+    rm -f coverage/coverage-summary.json
+    return 1
+  fi
+  echo "notice: @vitest/coverage-v8 is not installed; running without coverage"
+  npx vitest run
+}
+
+# The ratchet's own unit test, then this run's summaries against coverage-baseline.json.
+check_coverage() {
+  node --test scripts/coverage-ratchet.test.mjs &&
+    node scripts/coverage-ratchet.mjs check --since "$RUN_START_MS"
 }
 
 # vitest only runs what vitest.config.ts includes; a test file outside those
 # globs silently never runs.
 check_vitest_scope() {
   local stray
+  # Mirrors "{lib,src}/**/*.test.{ts,tsx}" and "components/**/*.test.{ts,tsx}".
   stray=$(git ls-files -co --exclude-standard 'frontend/*.test.ts' 'frontend/*.test.tsx' \
-    | grep -Ev '^frontend/((lib|src)/.*\.test\.ts|components/.*\.test\.tsx?)$')
+    | grep -Ev '^frontend/(lib|src|components)/.*\.test\.tsx?$')
   [[ -z "$stray" ]] && return 0
   echo "Test files outside vitest.config.ts include globs (never run):"
   echo "$stray"
@@ -167,7 +283,10 @@ check_revalidate() {
 }
 
 cd "$ROOT" || exit 2
-echo "blueflare verify ($mode) — logs in $LOG_DIR"
+flags=$mode
+((full)) && flags+=" full"
+((ci)) && flags+=" ci"
+echo "blueflare verify ($flags) — logs in $LOG_DIR"
 
 run whitespace git diff --check HEAD
 
@@ -176,7 +295,7 @@ if touches '^backend/'; then
   if [[ "${VERIFY_DB:-1}" == 0 ]]; then
     skip backend-db "VERIFY_DB=0"
   else
-    run backend-db check_backend_db
+    run backend-db heavy check_backend_db
   fi
 else
   skip backend "no backend/ changes"
@@ -185,12 +304,15 @@ fi
 
 if touches '^frontend/'; then
   run vitest-scope check_vitest_scope
-  run vitest bash -c "cd frontend && npx vitest run"
-  run build bash -c "cd frontend && npm run build"
+  run vitest heavy check_vitest
+  run build heavy bash -c "cd frontend && npm run build"
 else
   skip vitest "no frontend changes"
   skip build "no frontend changes"
 fi
+
+# After backend-db and vitest: compares only the summaries this run wrote.
+run coverage check_coverage
 
 if touches '^infra/|^backend/\.env\.example$'; then
   run compose check_compose
@@ -204,7 +326,9 @@ else
   skip shell "no shell script changes"
 fi
 
-if ! touches '^backend/\.env\.example$'; then
+if ((ci)); then
+  skip env-keys "--ci: no stack .env"
+elif ! touches '^backend/\.env\.example$'; then
   skip env-keys "backend/.env.example unchanged"
 elif [[ ! -r "$STACK_ENV" ]]; then
   skip env-keys "$STACK_ENV not readable"
@@ -212,7 +336,7 @@ else
   run env-keys check_env_keys
 fi
 
-if [[ -r "$STACK_ENV" ]] && stray=$(stray_env_keys) && [[ -n "$stray" ]]; then
+if ((!ci)) && [[ -r "$STACK_ENV" ]] && stray=$(stray_env_keys) && [[ -n "$stray" ]]; then
   printf 'WARN  %-13s        in the stack .env but not in .env.example: %s\n' env-stray "$stray"
   warn=$((warn + 1))
 fi
@@ -229,18 +353,40 @@ else
   skip docs "no .md changes"
 fi
 
-# The smoke test probes the deployed containers, not the working tree.
-run smoke check_smoke
-run revalidate check_revalidate
+# The full tier: written by later phases, so a missing piece is a SKIP, not a failure.
+if ((full)); then
+  cycle_files=$(grep -l TEST_WORKER_CYCLE backend/test/*.test.js 2>/dev/null)
+  if [[ -z "$cycle_files" ]]; then
+    skip worker-cycle "no TEST_WORKER_CYCLE test files yet"
+  else
+    run worker-cycle heavy check_worker_cycle "$cycle_files"
+  fi
+  # e2e.sh checks memory and takes $HEAVY_LOCK itself; holding it here would deadlock.
+  if [[ -x scripts/e2e.sh ]]; then
+    run e2e scripts/e2e.sh
+  else
+    skip e2e "scripts/e2e.sh does not exist yet"
+  fi
+fi
 
-# Worker health describes production, not the change: a warning, not a failure.
-health=$(curl -s --max-time 10 http://127.0.0.1:3200/api/health | jq -c '{status, worker}' 2>/dev/null)
-if [[ "$(jq -r '.status' <<<"$health" 2>/dev/null)" == ok ]]; then
-  printf 'PASS  %-13s\n' api-health; pass=$((pass + 1))
+if ((ci)); then
+  skip smoke "--ci: probes production"
+  skip revalidate "--ci: probes production"
+  skip api-health "--ci: probes production"
 else
-  printf 'WARN  %-13s        production api/worker not healthy: %s (use the prod-health skill)\n' \
-    api-health "${health:-no response}"
-  warn=$((warn + 1))
+  # The smoke test probes the deployed containers, not the working tree.
+  run smoke check_smoke
+  run revalidate check_revalidate
+
+  # Worker health describes production, not the change: a warning, not a failure.
+  health=$(curl -s --max-time 10 http://127.0.0.1:3200/api/health | jq -c '{status, worker}' 2>/dev/null)
+  if [[ "$(jq -r '.status' <<<"$health" 2>/dev/null)" == ok ]]; then
+    printf 'PASS  %-13s\n' api-health; pass=$((pass + 1))
+  else
+    printf 'WARN  %-13s        production api/worker not healthy: %s (use the prod-health skill)\n' \
+      api-health "${health:-no response}"
+    warn=$((warn + 1))
+  fi
 fi
 
 echo "== $pass passed, $fail failed, $warn warnings =="

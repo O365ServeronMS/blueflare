@@ -128,3 +128,28 @@ describe("GET /api/internal/revalidate", () => {
     expect(res.headers.get("Allow")).toBe("POST");
   });
 });
+
+describe("revalidate hardening", () => {
+  test("an unset secret rejects everything, even an empty header", async () => {
+    vi.stubEnv("FRONTEND_REVALIDATE_SECRET", "");
+    const { POST } = await importRoute();
+    expect((await POST(postRequest({ tags: ["home"] }, ""))).status).toBe(401);
+    expect((await POST(postRequest({ tags: ["home"] }, "anything"))).status).toBe(401);
+    expect(mockRevalidateTag).not.toHaveBeenCalled();
+  });
+
+  test("rejects a body whose tags is not an array, and over-long tags", async () => {
+    const { POST } = await importRoute();
+    expect((await POST(postRequest({ tags: "home" }, SECRET))).status).toBe(400);
+    expect((await POST(postRequest(null, SECRET))).status).toBe(400);
+    expect((await POST(postRequest({ tags: ["a".repeat(129)] }, SECRET))).status).toBe(400);
+    expect((await POST(postRequest({ tags: ["a".repeat(128)] }, SECRET))).status).toBe(200);
+  });
+
+  test("error responses are no-store too", async () => {
+    const { POST, GET } = await importRoute();
+    expect((await POST(postRequest({ tags: ["home"] }, "bad"))).headers.get("Cache-Control")).toBe("no-store");
+    expect((await POST(postRequest({ tags: [] }, SECRET))).headers.get("Cache-Control")).toBe("no-store");
+    expect(GET().headers.get("Cache-Control")).toBe("no-store");
+  });
+});

@@ -14,7 +14,7 @@ How things work is in the topic docs ([README.md](README.md)); this file holds w
 | `worker.js`, `workerLoop.js`, `workerHealth.js` | sync cycle (`syncCycle`), loops, heartbeat, transient-vs-fatal error rule |
 | `repository.js`, `viewmodels.js`, `cache.js`, `db.js` | data access and `upsertCanonical`, API view models, Valkey `getOrBuild`, pool + `migrate()` |
 | `providers/`, `http.js`, `normalize.js`, `syncSkip.js`, `seasonSplit.js`, `staleSources.js` | NguonC/KKPhim clients, provider HTTP with retries, normalising, summary-fallback rule, season split, stale-source pass |
-| `identity.js`, `ratings.js` | title normalising, fuzzy match, season parsing, identity conflict; rating merge shared by upsert and merges |
+| `identity.js`, `ratings.js`, `ratingSort.js` | title normalising, fuzzy match, season parsing, identity conflict; rating merge shared by upsert and merges; `sort=rating` list SQL and keys |
 | `images.js`, `imageStore.js`, `prewarm.js`, `imageCacheSweep.js`, `concurrency.js` | image cache origin, prewarm, sweep, helpers |
 | `imageHeal.js`, `imageHost*.js`, `imageSource*.js` | image heal pass, image host health check, source policy |
 | `heroTrending.js`, `frontendRevalidation.js`, `observability.js` | hero trending refresh, revalidate client, metrics |

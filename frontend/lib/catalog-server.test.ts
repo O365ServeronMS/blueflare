@@ -82,3 +82,35 @@ describe("getListServer", () => {
     expect(err.message).toMatch(/^Catalog API 503: /);
   });
 });
+
+describe("getListServer sort=rating", () => {
+  function stubFetch() {
+    const fetchMock = vi.fn(async (_url: string) => reply(200, { data: { items: [] } }));
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+  function pathOf(fetchMock: ReturnType<typeof stubFetch>) {
+    const url = new URL(String(fetchMock.mock.calls[0][0]));
+    return url.pathname + url.search;
+  }
+
+  it("requests the sorted list with the plain list tags", async () => {
+    const fetchMock = stubFetch();
+    await getListServer("phim-bo", 2, { sort: "rating" });
+    expect(pathOf(fetchMock)).toBe("/api/list?type=phim-bo&page=2&sort=rating");
+    expect(cacheTag).toHaveBeenCalledWith("list", "list:phim-bo", "page:2");
+  });
+
+  it("ignores country in sort mode", async () => {
+    const fetchMock = stubFetch();
+    await getListServer("phim-le", 1, { sort: "rating", country: "han-quoc" });
+    expect(pathOf(fetchMock)).toBe("/api/list?type=phim-le&page=1&sort=rating");
+    expect(cacheTag.mock.calls[0].some((tag: string) => tag.startsWith("country:"))).toBe(false);
+  });
+
+  it("drops sort on a non-sortable type", async () => {
+    const fetchMock = stubFetch();
+    await getListServer("hoat-hinh", 1, { sort: "rating" });
+    expect(pathOf(fetchMock)).toBe("/api/list?type=hoat-hinh&page=1");
+  });
+});

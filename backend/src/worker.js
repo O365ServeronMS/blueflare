@@ -85,7 +85,17 @@ import { createUpsertIdentityGuard, formatProviderIdentityStats, refreshProvider
 
 // Year check for ids the upsert would fill into an empty row; budget and cache reset every sync cycle.
 const upsertIdentityGuard = createUpsertIdentityGuard();
-const upsertGuarded = async (normalized, options) => upsertCanonical(await upsertIdentityGuard(normalized), options);
+// The DB write of an upsert runs one at a time. Two records of one work on the same page, upserted
+// concurrently in separate READ COMMITTED transactions, each missed the other's uncommitted row:
+// a permanent duplicate movie or a 23505 on movies_imdb_identity_idx. Detail fetches and the
+// identity guard (which may call TMDB) stay concurrent; an upsert takes milliseconds.
+let upsertTail = Promise.resolve();
+function upsertSerially(record, options) {
+  const run = upsertTail.then(() => upsertCanonical(record, options));
+  upsertTail = run.catch(() => {});
+  return run;
+}
+const upsertGuarded = async (normalized, options) => upsertSerially(await upsertIdentityGuard(normalized), options);
 import { backfillMdblistRatings, formatMdblistStats, syncMdblistRatings } from './mdblistRatingsSync.js';
 import {
   fetchTmdbRecommendations,
@@ -96,6 +106,7 @@ import {
 } from './tmdb.js';
 import { buildHome, buildList } from './viewmodels.js';
 import { reviewsInvalidationKeys } from './reviewOrder.js';
+import { RATING_SORT, RATING_SORT_TYPES, ratingListCacheKey, ratingListInvalidationKeys } from './ratingSort.js';
 import { runWorkerLoop } from './workerLoop.js';
 
 const providers = [new NguoncProvider(), new KkphimProvider()];
@@ -147,7 +158,14 @@ async function syncPage(provider, page) {
     console.warn('[worker] ' + provider.name + ' touch last_seen_at failed', error.message);
   });
 
+  let interrupted = false;
   await mapLimit(items, config.syncConcurrency, async (item) => {
+    // After SIGTERM, leave the rest of the page for the next run: a paced KKPhim page of 20
+    // details would otherwise outlive Docker's 10 s stop grace and end in SIGKILL.
+    if (stopping) {
+      interrupted = true;
+      return;
+    }
     if (unchanged.has(item.slug)) {
       skipped += 1;
       return;
@@ -187,7 +205,8 @@ async function syncPage(provider, page) {
     itemCount: items.length,
     pageHash: pageHash(items),
     totalPages: totalPages(list.data),
-    changedSlugs
+    changedSlugs,
+    interrupted
   };
 }
 
@@ -242,6 +261,8 @@ async function syncBackfill(provider) {
       failed += result.failed;
       changedSlugs.push(...result.changedSlugs);
       status = result.status;
+      // A page cut short by SIGTERM keeps its checkpoint, so its remaining items are not skipped.
+      if (result.interrupted) break;
       const completed = !result.itemCount || Boolean(result.totalPages && page >= result.totalPages);
       await saveCrawlCheckpoint(provider.name, 'backfill', {
         nextPage: page + 1,
@@ -678,6 +699,15 @@ async function prewarmHotImages() {
         payloads.push(result.data);
       }
     }
+    for (const type of RATING_SORT_TYPES) {
+      if (!config.invalidateListTypes.includes(type)) continue;
+      for (let currentPage = 1; currentPage <= config.imagePrewarmPageDepth; currentPage += 1) {
+        const result = await getOrBuild(ratingListCacheKey(type, currentPage), () => buildList(type, currentPage, RATING_SORT), {
+          ttl: config.responseCacheTtlSeconds
+        });
+        payloads.push(result.data);
+      }
+    }
   } catch (error) {
     console.warn('[worker] image prewarm could not read catalog payloads', error.message);
     return;
@@ -895,6 +925,7 @@ async function invalidateForSlugs(changedSlugs) {
   for (const type of config.invalidateListTypes) {
     for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) keys.push('list:' + type + ':' + currentPage);
   }
+  keys.push(...ratingListInvalidationKeys(config.invalidateListTypes, config.invalidatePageDepth));
   for (const movieSlug of changedSlugs) keys.push('movie:' + movieSlug);
   for (const movieSlug of changedSlugs) keys.push('recommendations:' + movieSlug);
   // Drop the review pages clients actually request (limit 2 from the UI, 10 as the API default);

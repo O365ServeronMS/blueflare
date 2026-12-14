@@ -36,6 +36,9 @@ scratch/
 # it is the onboarding document, so it must survive a fresh clone.
 claude.local.md
 
+# Test coverage reports (scripts/verify.sh); the ratchet baseline is coverage-baseline.json
+backend/coverage/
+
 # Local Blueflare signed-image cache
 backend/data/images/
 
@@ -47,3 +50,6 @@ backend/data/images/
 
 # Astro content-collection cache (legacy stack)
 .astro/
+
+# Test CA private key: regenerate with backend/testkit/certs/generate.sh, never commit it.
+backend/testkit/certs/ca-key.pem

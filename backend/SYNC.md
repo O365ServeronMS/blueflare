@@ -44,6 +44,9 @@ writes and the sync cycle take turns on the in-process `catalogLock`.
 
 ## Crawl and storage
 
+- Detail fetches run `SYNC_CONCURRENCY` at a time, but upserts are written one at a time in the worker
+  (two records of one work on a page would otherwise race into a duplicate or a 23505). After SIGTERM
+  the rest of a page is left for the next run; a backfill page cut short keeps its checkpoint.
 - Backfill starts after the head pages, keeps its position in `crawl_checkpoints` and resumes
   after a restart.
 - A list item whose `modified` equals the stored `provider_updated_at`, with a stored source
@@ -62,7 +65,8 @@ writes and the sync cycle take turns on the in-process `catalogLock`.
   source. Every source keeps provider id, slug, priority, availability, raw metadata, streams
   and success timestamps. Identity rules of the upsert: [IDENTITY.md](IDENTITY.md#resolution-and-upsert).
 - Lists expose only `catalog_state='ready'` rows, ordered by `catalog_sort_at` (the provider's
-  update time), then year and slug, so an old title found by backfill never shows as new.
+  update time), then year and slug, so an old title found by backfill never shows as new. That is the
+  default order; `sort=rating` orders by score ([API.md](API.md#list-sort)).
 - PostgreSQL stores metadata, provenance, streams and image source URLs, never image bytes or
   raw provider payloads.
 - Provider HTTP retries cover timeouts, network errors without a status, and 408, 425, 429, 500,
@@ -132,7 +136,8 @@ is empty.
 ## Invalidation
 
 `invalidateForSlugs` drops, for the changed slugs: `home`, list pages 1..`INVALIDATE_PAGE_DEPTH`
-of every type, `movie:<slug>`, `recommendations:<slug>`, `reviews:<slug>:{1..4}:{2,10}`
+of every type (plus `list-rating:<type>:1..INVALIDATE_PAGE_DEPTH` for the sortable types `phim-le`/`phim-bo`/`tv-shows` that are in `INVALIDATE_LIST_TYPES`),
+`movie:<slug>`, `recommendations:<slug>`, `reviews:<slug>:{1..4}:{2,10}`
 (the page sizes clients request; deeper pages expire on the 60 s TTL), and the genre/country
 pages the movies appear in. Then it rebuilds the home payload and sends the matching Next
 render tags to `/api/internal/revalidate` in sequential batches of at most 32. The frontend
@@ -155,7 +160,7 @@ replays each batch to every worker process (root `CLAUDE.md`, Caching and revali
 
 ### Prewarm (worker, end of every cycle)
 
-`prewarm.js` reads the same home/list viewmodels the API serves, extracts the asset URLs the
+`prewarm.js` reads the same home/list viewmodels the API serves (including the `sort=rating` pages), extracts the asset URLs the
 next visitor will request, and asks the API over the Docker network to build any missing.
 It never writes the cache; it reads it only to skip existing entries. It stands down below
 `IMAGE_PREWARM_MIN_FREE_BYTES` of free disk.

@@ -102,8 +102,15 @@ export default async function MoviePage({ params, searchParams }: { params: Para
         <div className="bf-detail-overlay absolute inset-0" />
         <div className="bf-detail-content bf-content-width bf-page-gutter relative z-10 flex min-h-[74vh] flex-col justify-end pb-16 pt-24 md:min-h-[78vh] md:pb-24">
           <div className="max-w-[42rem]">
-            <h1 className="max-w-[13ch] text-[34px] font-black leading-[0.98] tracking-[-0.035em] text-white sm:text-[46px] md:text-[56px] lg:text-[64px]">{movie.name}</h1>
-            {movie.originName && movie.originName !== movie.name ? <p className="mt-3 text-body font-medium text-silver">{movie.originName}</p> : null}
+            {/* The 13ch display measure ran a long name (61 live titles are over 80 chars) to ~10 lines and
+                pushed Play below the fold: long names get a smaller, wider setting, every name at most 4 lines. */}
+            <h1
+              title={movie.name}
+              className={`${movie.name.length > 36 ? "max-w-[22ch] text-[26px] leading-[1.05] sm:text-[34px] md:text-[40px] lg:text-[46px]" : "max-w-[13ch] text-[34px] leading-[0.98] sm:text-[46px] md:text-[56px] lg:text-[64px]"} line-clamp-4 font-black tracking-[-0.035em] text-white`}
+            >
+              {movie.name}
+            </h1>
+            {movie.originName && movie.originName !== movie.name ? <p title={movie.originName} className="mt-3 line-clamp-2 text-body font-medium text-silver">{movie.originName}</p> : null}
             <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 text-control font-medium text-white">
               <ScoreBadges movie={movie} className="!text-control" reserveSpace={false} />
               {displayRating ? <span className="font-bold text-luxury-gold">{displayRating.text}</span> : null}

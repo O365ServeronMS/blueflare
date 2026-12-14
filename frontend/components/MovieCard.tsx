@@ -57,6 +57,15 @@ export function MovieCard({
   const imageSrc = primaryUrl || LOCAL_IMAGE_PLACEHOLDER;
   const displayRating = getDisplayRating(movie);
   const status = movieStatus(movie);
+  const sortRating = movie.sortRating;
+  const ratingLabel = sortRating ? (
+    <span className="font-bold text-luxury-gold">
+      {sortRating.value.toFixed(1)}
+      <span className="ml-1 font-medium text-silver">{sortRating.source === "imdb" ? "IMDb" : "TMDB"}</span>
+    </span>
+  ) : displayRating ? (
+    <span className="font-bold text-luxury-gold">{displayRating.score.toFixed(1)}</span>
+  ) : null;
   const detailHref = href || hrefWithReturnTo(`/movie/${movie.slug}`, returnTo, navSourceKey);
   const Title = headingLevel === 2 ? "h2" : "h3";
 
@@ -86,7 +95,7 @@ export function MovieCard({
                 <ScoreBadges movie={movie} className="!text-micro" reserveSpace={false} />
                 {movie.year ? <span>{movie.year}</span> : null}
                 {status ? <span>{status}</span> : null}
-                {displayRating ? <span className="font-bold text-luxury-gold">{displayRating.score.toFixed(1)}</span> : null}
+                {ratingLabel}
               </p>
             </div>
             <span className="hidden h-9 w-9 shrink-0 place-items-center rounded-full bg-netflix-red text-chalk-white transition group-hover:grid group-focus-visible:grid">
@@ -125,8 +134,10 @@ export function MovieCard({
         </div>
         <Title className={compact ? "mt-2 line-clamp-1 text-control font-medium text-chalk-white" : "mt-2 line-clamp-1 text-body font-medium text-chalk-white"}>{movie.name}</Title>
         <p className="bf-card-meta">
+          {/* On a score-sorted list the sort key leads, so a narrow card never hides it. */}
+          {sortRating ? ratingLabel : null}
           <ScoreBadges movie={movie} className="!text-caption" reserveSpace={false} />
-          {displayRating ? <span className="font-bold text-luxury-gold">{displayRating.score.toFixed(1)}</span> : null}
+          {sortRating ? null : ratingLabel}
           {status ? <span>{status}</span> : null}
           {movie.year ? <span>{movie.year}</span> : null}
         </p>

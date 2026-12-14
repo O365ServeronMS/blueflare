@@ -9,25 +9,79 @@ import {
 
 let client;
 let connecting;
+let firstConnectWaited = false;
 const inFlight = new Map();
+
+// How long the first caller after boot waits for the initial connection before falling back.
+const FIRST_CONNECT_WAIT_MS = 1000;
+const CLOSE_WAIT_MS = 2000;
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+class ValkeyUnavailable extends Error {}
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new ValkeyUnavailable(message)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * The process-wide Valkey client. Valkey is a cache, never a hard dependency: while it is
+ * unreachable this rejects promptly, so every caller takes its fall-back-to-Postgres branch
+ * instead of waiting. node-redis keeps reconnecting in the background; `disableOfflineQueue`
+ * makes commands issued meanwhile reject instead of queueing until Valkey returns.
+ */
 export async function redis() {
   if (client?.isReady) return client;
-  if (connecting) return connecting;
-
-  // redis v6 defaults to RESP3; pin RESP2 to keep the v5 wire protocol and defaults.
-  client = createClient({ url: config.redisUrl, RESP: 2 });
-  client.on('error', (error) => {
-    console.error('[valkey] connection error', error.message);
-  });
-  connecting = client.connect()
-    .then(() => client)
-    .finally(() => {
-      connecting = null;
+  if (!client) {
+    // redis v6 defaults to RESP3; pin RESP2 to keep the v5 wire protocol and defaults.
+    const created = createClient({
+      url: config.redisUrl,
+      RESP: 2,
+      disableOfflineQueue: true,
+      socket: { connectTimeout: 2000 }
     });
-  return connecting;
+    created.on('error', (error) => {
+      console.error('[valkey] connection error', error.message);
+    });
+    // Invalidations and writes fail fast while Valkey is away, so entries it kept through a blip
+    // may be stale. After any lost connection, start a new cache version: old entries just expire.
+    let lostConnection = false;
+    created.on('reconnecting', () => {
+      lostConnection = true;
+    });
+    created.on('ready', () => {
+      if (!lostConnection) return;
+      lostConnection = false;
+      // An absent key reads as version '1', and INCR of an absent key is also 1: seed it first.
+      created.set('catalog:version', '1', { NX: true })
+        .then(() => created.incr('catalog:version'))
+        .catch((error) => {
+          console.error('[valkey] version bump after reconnect failed', error.message);
+        });
+    });
+    client = created;
+    connecting = created.connect().then(() => created);
+    connecting.catch(() => {
+      // A client that gave up is closed for good: let the next call create a fresh one.
+      if (client === created && !created.isOpen) {
+        client = null;
+        connecting = null;
+      }
+    });
+  }
+  if (connecting && !firstConnectWaited) {
+    try {
+      return await withTimeout(connecting, FIRST_CONNECT_WAIT_MS, 'valkey connect timeout');
+    } finally {
+      firstConnectWaited = true;
+    }
+  }
+  if (!client?.isReady) throw new ValkeyUnavailable('valkey unavailable');
+  return client;
 }
 
 export async function cacheVersion() {
@@ -81,10 +135,13 @@ async function buildValue(versionedKey, builder, ttl, staleTtl, cached) {
     const lockKey = versionedKey + ':lock';
     const token = randomUUID();
     let lockHeld = false;
+    let valkeyFailed = false;
     try {
       try { lockHeld = Boolean(await (await redis()).set(lockKey, token, { NX: true, EX: 30 })); }
-      catch (error) { console.error('[valkey] lock acquire failed', error.message); }
-      if (!lockHeld) {
+      catch (error) { valkeyFailed = true; console.error('[valkey] lock acquire failed', error.message); }
+      // Wait for another builder only when Valkey answered that one holds the lock. When Valkey
+      // itself failed nobody can publish a result there: build from Postgres straight away.
+      if (!lockHeld && !valkeyFailed) {
         for (let attempt = 0; attempt < 60; attempt += 1) {
           await sleep(100);
           const refreshed = await readCached(versionedKey);
@@ -121,7 +178,8 @@ export async function invalidateResponseKeys(keys = []) {
   if (!normalized.length) return 0;
   try {
     const version = await cacheVersion();
-    const result = await (await redis()).del(...normalized.map((key) => 'response:v' + version + ':' + key));
+    // One array argument: node-redis sends only the first of spread arguments to DEL.
+    const result = await (await redis()).del(normalized.map((key) => 'response:v' + version + ':' + key));
     return Number(result) || 0;
   } catch (error) { console.error('[valkey] invalidation failed', error.message); return 0; }
 }
@@ -155,5 +213,18 @@ export async function redisHealth() {
 }
 
 export async function closeCache() {
-  if (client?.isOpen) await client.quit();
+  const current = client;
+  client = null;
+  connecting = null;
+  if (!current?.isOpen) return;
+  if (!current.isReady) {
+    // Never connected or reconnecting: close() would wait for a connection that may never come.
+    current.destroy();
+    return;
+  }
+  try {
+    await withTimeout(current.close(), CLOSE_WAIT_MS, 'valkey close timeout');
+  } catch {
+    current.destroy();
+  }
 }

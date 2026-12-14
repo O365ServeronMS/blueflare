@@ -38,8 +38,12 @@ connects to the provider. PostgreSQL and Valkey stay private to the Compose netw
 
 - The API answers a fresh Valkey entry without PostgreSQL work (`cache.js`, `getOrBuild`). A
   stale entry is served during `RESPONSE_CACHE_STALE_SECONDS` when a refresh fails.
-- A successful sync bumps the catalog version, precomputes home data and invalidates exactly the
-  changed keys and Next render tags ([SYNC.md](SYNC.md#invalidation)).
+- A successful sync precomputes home data and invalidates exactly the changed keys and Next render
+  tags ([SYNC.md](SYNC.md#invalidation)).
+- Valkey is disposable. While it is unreachable the API builds from PostgreSQL without waiting (the
+  first connection after boot waits at most 1 s; commands reject instead of queueing) and
+  `/api/health` answers 503. After any lost connection the client starts a new `catalog:version`,
+  since invalidations refused during the outage may have left stale entries.
 - Next server helpers (`lib/catalog-server.ts`) use tagged render-cache entries; the protected
   internal revalidation route expires only the affected tags.
 - Search is request-specific and never enters the public render cache.

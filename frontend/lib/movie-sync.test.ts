@@ -8,6 +8,7 @@ import {
   parseServerItems,
   pushGuestHistory,
   pushToHead,
+  toEpisodeBody,
   toEpisodeRef,
   toSlugEntries,
   releaseLock,
@@ -189,5 +190,35 @@ describe("episode history", () => {
     expect(payload.favorites).toEqual([{ slug: "a", savedAt: 1 }]);
     expect(payload.history[0]).toEqual({ slug: "a", savedAt: 1, ep: { serverName: "Vietsub #1", episodeKey: "tap-5", episodeName: "Tập 5" } });
     expect(payload.history[1]).toEqual({ slug: "b", savedAt: 0 });
+  });
+});
+
+describe("gaps", () => {
+  test("toEpisodeBody omits an unknown server name", () => {
+    expect(toEpisodeBody({ server: "", key: "k", name: "Tập 1" })).toEqual({ episodeKey: "k", episodeName: "Tập 1" });
+    expect(toEpisodeBody({ server: "S", key: "k", name: "Tập 1" })).toEqual({ serverName: "S", episodeKey: "k", episodeName: "Tập 1" });
+  });
+  test("server lists are capped at 500, guest-derived lists at 100", () => {
+    const items = Array.from({ length: 600 }, (_, i) => ({ slug: `s${i}`, savedAt: i }));
+    expect(parseServerItems({ items })).toHaveLength(500);
+    expect(toSlugEntries(items)).toHaveLength(100);
+  });
+  test("pushToHead caps at its limit and keeps the newest", () => {
+    const list = Array.from({ length: 5 }, (_, i) => ({ slug: `s${i}`, savedAt: i }));
+    expect(pushToHead(list, "new", 9, 3).map((e) => e.slug)).toEqual(["new", "s0", "s1"]);
+  });
+  test("a lock cannot be taken when storage refuses the write", () => {
+    const store = { getItem: () => null, setItem: () => { throw new Error("quota"); }, removeItem: () => {} };
+    expect(tryAcquireLock(store, "k", "a", 1)).toBe(false);
+  });
+  test("the same owner may re-take its own unexpired lock", () => {
+    const store = memoryStore();
+    expect(tryAcquireLock(store, "k", "a", 1, 100)).toBe(true);
+    expect(tryAcquireLock(store, "k", "a", 2, 100)).toBe(true);
+  });
+  test("ISO and numeric savedAt strings both parse", () => {
+    expect(toSavedAtMs("2026-01-02T00:00:00Z")).toBe(Date.parse("2026-01-02T00:00:00Z"));
+    expect(toSavedAtMs(Number.NaN, 4)).toBe(4);
+    expect(toSavedAtMs("", 4)).toBe(4);
   });
 });

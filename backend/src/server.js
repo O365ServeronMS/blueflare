@@ -33,6 +33,7 @@ import {
   reviewsLimit
 } from './viewmodels.js';
 import { reviewsCacheKey } from './reviewOrder.js';
+import { listCacheKey, listSort } from './ratingSort.js';
 import { normalizeCreditRole } from './people.js';
 import { createAccountHandler, isAccountPath } from './meApi.js';
 
@@ -49,6 +50,20 @@ function page(value) {
 
 function normalizeKeyPart(value, maxLength = 160) {
   return String(value || '').trim().toLowerCase().slice(0, maxLength);
+}
+
+// A slug path segment with a malformed %-escape names nothing. decodeURIComponent would throw
+// and surface as a 503; answer it like an unknown slug instead.
+function decodedSlug(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+}
+
+function slugNotFound(request, response, error) {
+  json(response, request, 404, { error }, { 'cache-control': 'public, max-age=30, stale-while-revalidate=60' });
 }
 
 function normalizeKeyword(value) {
@@ -209,13 +224,8 @@ async function route(request, response) {
   if (url.pathname === '/api/list') {
     const type = normalizeKeyPart(url.searchParams.get('type') || 'phim-moi-cap-nhat', 80) || 'phim-moi-cap-nhat';
     const currentPage = page(url.searchParams.get('page'));
-    await cachedJson(
-      request,
-      response,
-      'list:' + type + ':' + currentPage,
-      () => buildList(type, currentPage),
-      300
-    );
+    const sort = listSort(type, url.searchParams.get('sort'));
+    await cachedJson(request, response, listCacheKey(type, currentPage, sort), () => buildList(type, currentPage, sort), 300);
     return;
   }
 
@@ -293,7 +303,8 @@ async function route(request, response) {
 
   const movieMatch = url.pathname.match(/^\/api\/movie\/([^/]+)$/);
   if (movieMatch) {
-    const slug = decodeURIComponent(movieMatch[1]);
+    const slug = decodedSlug(movieMatch[1]);
+    if (slug === null) return slugNotFound(request, response, 'Movie not found');
     const result = await getOrBuild(
       'movie:' + slug,
       () => buildMovie(slug),
@@ -316,7 +327,9 @@ async function route(request, response) {
   const reviewsMatch = url.pathname.match(/^\/api\/movies\/([^/]+)\/reviews$/);
   if (reviewsMatch) {
     // Public and identical for everyone: the key is slug + page + limit only.
-    const slug = normalizeKeyPart(decodeURIComponent(reviewsMatch[1]), 160);
+    const decoded = decodedSlug(reviewsMatch[1]);
+    if (decoded === null) return slugNotFound(request, response, 'Movie not found');
+    const slug = normalizeKeyPart(decoded, 160);
     const currentPage = page(url.searchParams.get('page'));
     const limit = reviewsLimit(url.searchParams.get('limit'));
     const result = await getOrBuild(
@@ -340,7 +353,9 @@ async function route(request, response) {
 
   const personMatch = url.pathname.match(/^\/api\/person\/([^/]+)$/);
   if (personMatch) {
-    const slug = normalizeKeyPart(decodeURIComponent(personMatch[1]), 160);
+    const decoded = decodedSlug(personMatch[1]);
+    if (decoded === null) return slugNotFound(request, response, 'Person not found');
+    const slug = normalizeKeyPart(decoded, 160);
     const role = normalizeCreditRole(url.searchParams.get('role'));
     const currentPage = page(url.searchParams.get('page'));
     const result = await getOrBuild(
@@ -364,7 +379,8 @@ async function route(request, response) {
 
   const recommendationMatch = url.pathname.match(/^\/api\/recommendations\/([^/]+)$/);
   if (recommendationMatch) {
-    const slug = decodeURIComponent(recommendationMatch[1]);
+    const slug = decodedSlug(recommendationMatch[1]);
+    if (slug === null) return slugNotFound(request, response, 'Movie not found');
     await cachedJson(
       request,
       response,

@@ -27,6 +27,8 @@ export type MovieCard = {
   category?: string;
   /** Synopsis; present on detail payloads and on home hero cards only. */
   content?: string;
+  /** Raw score of the source used for ordering; only on `sort=rating` list items. */
+  sortRating?: { source: "imdb" | "tmdb"; value: number };
 };
 
 export type Episode = {

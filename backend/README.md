@@ -25,8 +25,10 @@ src/*.js             one module per concern (source map: CLAUDE.md)
 migrations/          numbered SQL, applied by api and worker at boot (advisory lock)
 scripts/             DB scripts run inside the worker (not in the image; IDENTITY.md#scripts)
 tools/               offline/one-off tools
-test/                node --test; the TEST_DATABASE_URL-gated files skip their DB tests without it
+test/                node --test; TEST_DATABASE_URL-gated files skip without it (verify.sh gives them throwaway Postgres/Valkey)
+testkit/             test kit: stack, fake upstream, seed (TESTING.md)
 ```
 
-Tests: `cd backend && node --test` (must be fully green; `npm ci` if `pg` is missing). Whole
-checklist: `scripts/verify.sh`.
+Tests: `scripts/verify.sh --changed` runs the unit and the DB/HTTP files against throwaway
+containers; `cd backend && node --test` alone skips the gated ones (must still be fully green; `npm ci`
+if `pg` is missing). Layers, kit and CI: [TESTING.md](../TESTING.md).

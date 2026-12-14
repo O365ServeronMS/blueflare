@@ -61,6 +61,14 @@ function detailLabels(value: unknown) {
 }
 
 /** Map a canonical catalog-api item with pre-signed images to a MovieCard. */
+function sortRating(raw: any): MovieCard["sortRating"] {
+  const source = raw?.source;
+  const value = raw?.value;
+  if (source !== "imdb" && source !== "tmdb") return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 10) return undefined;
+  return { source, value };
+}
+
 export function normalizeCard(raw: RawItem): MovieCard {
   const tmdbRating = num(raw?.vote_average) ?? num(raw?.tmdb?.vote_average);
   const imdbRating = num(raw?.imdb?.vote_average) ?? num(raw?.imdb?.rating);
@@ -95,7 +103,8 @@ export function normalizeCard(raw: RawItem): MovieCard {
     audienceScore: percentage(raw?.rotten?.audience),
     country: labelText(raw?.country),
     category: labelText(raw?.category),
-    content: typeof raw?.content === "string" && raw.content.trim() ? raw.content : undefined
+    content: typeof raw?.content === "string" && raw.content.trim() ? raw.content : undefined,
+    sortRating: sortRating(raw?.sort_rating)
   };
 }
 

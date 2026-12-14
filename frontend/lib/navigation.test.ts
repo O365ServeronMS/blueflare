@@ -409,3 +409,31 @@ describe("getActiveNavKey", () => {
     expect(getActiveNavKey("/unknown")).toBe("");
   });
 });
+
+describe("listSortFromQuery", () => {
+  test("rating only on the sortable list types", async () => {
+    const { listSortFromQuery } = await import("./navigation");
+    expect(listSortFromQuery("phim-le", "rating")).toBe("rating");
+    expect(listSortFromQuery("phim-bo", " RATING ")).toBe("rating");
+    expect(listSortFromQuery("tv-shows", "rating")).toBe("rating");
+    expect(listSortFromQuery("hoat-hinh", "rating")).toBe("");
+    expect(listSortFromQuery("phim-moi-cap-nhat", "rating")).toBe("");
+    expect(listSortFromQuery("phim-le", "new")).toBe("");
+    expect(listSortFromQuery("phim-le", null)).toBe("");
+    expect(listSortFromQuery("phim-le")).toBe("");
+  });
+});
+
+describe("listPageHref", () => {
+  test("sort mode keeps sort and drops country/category", async () => {
+    const { listPageHref } = await import("./navigation");
+    expect(listPageHref("phim-le", 3, { sort: "rating", country: "han-quoc", category: "hanh-dong" })).toBe("/list/phim-le?sort=rating&page=3");
+    expect(listPageHref("phim-le", 1, { sort: "rating" })).toBe("/list/phim-le?sort=rating");
+  });
+  test("default mode keeps one filter, country first", async () => {
+    const { listPageHref } = await import("./navigation");
+    expect(listPageHref("phim-bo", 2, { country: "han-quoc", category: "hanh-dong" })).toBe("/list/phim-bo?country=han-quoc&page=2");
+    expect(listPageHref("phim-bo", 2, { category: "hanh-dong" })).toBe("/list/phim-bo?category=hanh-dong&page=2");
+    expect(listPageHref("phim-bo", 1)).toBe("/list/phim-bo");
+  });
+});

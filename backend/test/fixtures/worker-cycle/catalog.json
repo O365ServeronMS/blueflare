@@ -1,0 +1,543 @@
+{
+ "//": "Synthetic worker-cycle catalog (no real titles). Image names are files in backend/testkit/images; the helper prefixes the fake HTTPS image host.",
+ "nguonc": [
+  {
+   "id": "wcng0100000000000000000000000000",
+   "slug": "wc-ng-01",
+   "name": "Phim Chu Kỳ 01",
+   "original_name": "Cycle Show 01",
+   "year": 2021,
+   "format": "Phim bộ",
+   "genre": "Hành Động",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T01:00:00.000000Z",
+   "thumb": "thumb-02.jpg",
+   "poster": "poster-02.png",
+   "description": "Mô tả tổng hợp số 01.",
+   "casts": "Diễn Viên 01 A, Diễn Viên 01 B",
+   "director": "Đạo Diễn 01",
+   "episodes": 2
+  },
+  {
+   "id": "wcng0200000000000000000000000000",
+   "slug": "wc-ng-02",
+   "name": "Phim Chu Kỳ 02",
+   "original_name": "Cycle Show 02",
+   "year": 2022,
+   "format": "Phim bộ",
+   "genre": "Hài Hước",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T02:00:00.000000Z",
+   "thumb": "thumb-03.jpg",
+   "poster": "poster-03.png",
+   "description": "Mô tả tổng hợp số 02.",
+   "casts": "Diễn Viên 02 A, Diễn Viên 02 B",
+   "director": "Đạo Diễn 02",
+   "episodes": 2
+  },
+  {
+   "id": "wcng0300000000000000000000000000",
+   "slug": "wc-ng-03",
+   "name": "Phim Chu Kỳ 03",
+   "original_name": "Cycle Show 03",
+   "year": 2023,
+   "format": "Phim lẻ",
+   "genre": "Chính Kịch",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T03:00:00.000000Z",
+   "thumb": "thumb-04.jpg",
+   "poster": "poster-04.png",
+   "description": "Mô tả tổng hợp số 03.",
+   "casts": "Diễn Viên 03 A, Diễn Viên 03 B",
+   "director": "Đạo Diễn 03",
+   "episodes": 1
+  },
+  {
+   "id": "wcng0400000000000000000000000000",
+   "slug": "wc-ng-04",
+   "name": "Phim Chu Kỳ 04",
+   "original_name": "Cycle Show 04",
+   "year": 2024,
+   "format": "Phim bộ",
+   "genre": "Hành Động",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T04:00:00.000000Z",
+   "thumb": "thumb-05.jpg",
+   "poster": "poster-05.png",
+   "description": "Mô tả tổng hợp số 04.",
+   "casts": "Diễn Viên 04 A, Diễn Viên 04 B",
+   "director": "Đạo Diễn 04",
+   "episodes": 2
+  },
+  {
+   "id": "wcng0500000000000000000000000000",
+   "slug": "wc-ng-05",
+   "name": "Phim Chu Kỳ 05",
+   "original_name": "Cycle Show 05",
+   "year": 2025,
+   "format": "Phim bộ",
+   "genre": "Hài Hước",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T05:00:00.000000Z",
+   "thumb": "thumb-06.jpg",
+   "poster": "poster-06.png",
+   "description": "Mô tả tổng hợp số 05.",
+   "casts": "Diễn Viên 05 A, Diễn Viên 05 B",
+   "director": "Đạo Diễn 05",
+   "episodes": 2
+  },
+  {
+   "id": "wcng0600000000000000000000000000",
+   "slug": "wc-ng-06",
+   "name": "Phim Chu Kỳ 06",
+   "original_name": "Cycle Show 06",
+   "year": 2020,
+   "format": "Phim lẻ",
+   "genre": "Chính Kịch",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T06:00:00.000000Z",
+   "thumb": "thumb-07.jpg",
+   "poster": "poster-07.png",
+   "description": "Mô tả tổng hợp số 06.",
+   "casts": "Diễn Viên 06 A, Diễn Viên 06 B",
+   "director": "Đạo Diễn 06",
+   "episodes": 1
+  },
+  {
+   "id": "wcng0700000000000000000000000000",
+   "slug": "wc-ng-07",
+   "name": "Phim Chu Kỳ 07",
+   "original_name": "Cycle Show 07",
+   "year": 2021,
+   "format": "Phim bộ",
+   "genre": "Hành Động",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T07:00:00.000000Z",
+   "thumb": "thumb-08.jpg",
+   "poster": "poster-08.png",
+   "description": "Mô tả tổng hợp số 07.",
+   "casts": "Diễn Viên 07 A, Diễn Viên 07 B",
+   "director": "Đạo Diễn 07",
+   "episodes": 2
+  },
+  {
+   "id": "wcng0800000000000000000000000000",
+   "slug": "wc-ng-08",
+   "name": "Phim Chu Kỳ 08",
+   "original_name": "Cycle Show 08",
+   "year": 2022,
+   "format": "Phim bộ",
+   "genre": "Hài Hước",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T08:00:00.000000Z",
+   "thumb": "thumb-01.jpg",
+   "poster": "poster-01.png",
+   "description": "Mô tả tổng hợp số 08.",
+   "casts": "Diễn Viên 08 A, Diễn Viên 08 B",
+   "director": "Đạo Diễn 08",
+   "episodes": 2
+  },
+  {
+   "id": "wcng0900000000000000000000000000",
+   "slug": "wc-ng-09",
+   "name": "Phim Chu Kỳ 09",
+   "original_name": "Cycle Show 09",
+   "year": 2023,
+   "format": "Phim lẻ",
+   "genre": "Chính Kịch",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T09:00:00.000000Z",
+   "thumb": "thumb-02.jpg",
+   "poster": "poster-02.png",
+   "description": "Mô tả tổng hợp số 09.",
+   "casts": "Diễn Viên 09 A, Diễn Viên 09 B",
+   "director": "Đạo Diễn 09",
+   "episodes": 1
+  },
+  {
+   "id": "wcng1000000000000000000000000000",
+   "slug": "wc-ng-10",
+   "name": "Phim Chu Kỳ 10",
+   "original_name": "Cycle Show 10",
+   "year": 2024,
+   "format": "Phim bộ",
+   "genre": "Hành Động",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T10:00:00.000000Z",
+   "thumb": "thumb-03.jpg",
+   "poster": "poster-03.png",
+   "description": "Mô tả tổng hợp số 10.",
+   "casts": "Diễn Viên 10 A, Diễn Viên 10 B",
+   "director": "Đạo Diễn 10",
+   "episodes": 2
+  },
+  {
+   "id": "wcng1100000000000000000000000000",
+   "slug": "wc-ng-11",
+   "name": "Phim Chu Kỳ 11",
+   "original_name": "Cycle Show 11",
+   "year": 2025,
+   "format": "Phim bộ",
+   "genre": "Hài Hước",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T11:00:00.000000Z",
+   "thumb": "thumb-04.jpg",
+   "poster": "poster-04.png",
+   "description": "Mô tả tổng hợp số 11.",
+   "casts": "Diễn Viên 11 A, Diễn Viên 11 B",
+   "director": "Đạo Diễn 11",
+   "episodes": 2
+  },
+  {
+   "id": "wcng1200000000000000000000000000",
+   "slug": "wc-ng-12",
+   "name": "Phim Chu Kỳ 12",
+   "original_name": "Cycle Show 12",
+   "year": 2020,
+   "format": "Phim lẻ",
+   "genre": "Chính Kịch",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T12:00:00.000000Z",
+   "thumb": "thumb-05.jpg",
+   "poster": "poster-05.png",
+   "description": "Mô tả tổng hợp số 12.",
+   "casts": "Diễn Viên 12 A, Diễn Viên 12 B",
+   "director": "Đạo Diễn 12",
+   "episodes": 1
+  },
+  {
+   "id": "wcng1300000000000000000000000000",
+   "slug": "wc-ng-13",
+   "name": "Phim Chu Kỳ 13",
+   "original_name": "Cycle Show 13",
+   "year": 2021,
+   "format": "Phim bộ",
+   "genre": "Hành Động",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T13:00:00.000000Z",
+   "thumb": "thumb-06.jpg",
+   "poster": "poster-06.png",
+   "description": "Mô tả tổng hợp số 13.",
+   "casts": "Diễn Viên 13 A, Diễn Viên 13 B",
+   "director": "Đạo Diễn 13",
+   "episodes": 2
+  },
+  {
+   "id": "wcng1400000000000000000000000000",
+   "slug": "wc-ng-14",
+   "name": "Phim Chu Kỳ 14",
+   "original_name": "Cycle Show 14",
+   "year": 2022,
+   "format": "Phim bộ",
+   "genre": "Hài Hước",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T14:00:00.000000Z",
+   "thumb": "thumb-07.jpg",
+   "poster": "poster-07.png",
+   "description": "Mô tả tổng hợp số 14.",
+   "casts": "Diễn Viên 14 A, Diễn Viên 14 B",
+   "director": "Đạo Diễn 14",
+   "episodes": 2
+  },
+  {
+   "id": "wcng1500000000000000000000000000",
+   "slug": "wc-ng-15",
+   "name": "Phim Chu Kỳ 15",
+   "original_name": "Cycle Show 15",
+   "year": 2023,
+   "format": "Phim lẻ",
+   "genre": "Chính Kịch",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T15:00:00.000000Z",
+   "thumb": "thumb-08.jpg",
+   "poster": "poster-08.png",
+   "description": "Mô tả tổng hợp số 15.",
+   "casts": "Diễn Viên 15 A, Diễn Viên 15 B",
+   "director": "Đạo Diễn 15",
+   "episodes": 1
+  },
+  {
+   "id": "wcng1600000000000000000000000000",
+   "slug": "wc-ng-16",
+   "name": "Phim Chu Kỳ 16",
+   "original_name": "Cycle Show 16",
+   "year": 2024,
+   "format": "Phim bộ",
+   "genre": "Hành Động",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T16:00:00.000000Z",
+   "thumb": "thumb-01.jpg",
+   "poster": "poster-01.png",
+   "description": "Mô tả tổng hợp số 16.",
+   "casts": "Diễn Viên 16 A, Diễn Viên 16 B",
+   "director": "Đạo Diễn 16",
+   "episodes": 2
+  },
+  {
+   "id": "wcng1700000000000000000000000000",
+   "slug": "wc-ng-17",
+   "name": "Phim Chu Kỳ 17",
+   "original_name": "Cycle Show 17",
+   "year": 2025,
+   "format": "Phim bộ",
+   "genre": "Hài Hước",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T17:00:00.000000Z",
+   "thumb": "thumb-02.jpg",
+   "poster": "poster-02.png",
+   "description": "Mô tả tổng hợp số 17.",
+   "casts": "Diễn Viên 17 A, Diễn Viên 17 B",
+   "director": "Đạo Diễn 17",
+   "episodes": 2
+  },
+  {
+   "id": "wcng1800000000000000000000000000",
+   "slug": "wc-ng-18",
+   "name": "Phim Chu Kỳ 18",
+   "original_name": "Cycle Show 18",
+   "year": 2020,
+   "format": "Phim lẻ",
+   "genre": "Chính Kịch",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T18:00:00.000000Z",
+   "thumb": "thumb-03.jpg",
+   "poster": "poster-03.png",
+   "description": "Mô tả tổng hợp số 18.",
+   "casts": "Diễn Viên 18 A, Diễn Viên 18 B",
+   "director": "Đạo Diễn 18",
+   "episodes": 1
+  },
+  {
+   "id": "wcng1900000000000000000000000000",
+   "slug": "wc-ng-19",
+   "name": "Phim Chu Kỳ 19",
+   "original_name": "Cycle Show 19",
+   "year": 2021,
+   "format": "Phim bộ",
+   "genre": "Hành Động",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T19:00:00.000000Z",
+   "thumb": "thumb-04.jpg",
+   "poster": "poster-04.png",
+   "description": "Mô tả tổng hợp số 19.",
+   "casts": "Diễn Viên 19 A, Diễn Viên 19 B",
+   "director": "Đạo Diễn 19",
+   "episodes": 2
+  },
+  {
+   "id": "wcng2000000000000000000000000000",
+   "slug": "wc-ng-20",
+   "name": "Phim Chu Kỳ 20",
+   "original_name": "Cycle Show 20",
+   "year": 2022,
+   "format": "Phim bộ",
+   "genre": "Hài Hước",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T20:00:00.000000Z",
+   "thumb": "thumb-05.jpg",
+   "poster": "poster-05.png",
+   "description": "Mô tả tổng hợp số 20.",
+   "casts": "Diễn Viên 20 A, Diễn Viên 20 B",
+   "director": "Đạo Diễn 20",
+   "episodes": 2
+  },
+  {
+   "id": "wcng2100000000000000000000000000",
+   "slug": "wc-ng-21",
+   "name": "Phim Chu Kỳ 21",
+   "original_name": "Cycle Show 21",
+   "year": 2023,
+   "format": "Phim lẻ",
+   "genre": "Chính Kịch",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T21:00:00.000000Z",
+   "thumb": "thumb-06.jpg",
+   "poster": "poster-06.png",
+   "description": "Mô tả tổng hợp số 21.",
+   "casts": "Diễn Viên 21 A, Diễn Viên 21 B",
+   "director": "Đạo Diễn 21",
+   "episodes": 1
+  },
+  {
+   "id": "wcng2200000000000000000000000000",
+   "slug": "wc-ng-22",
+   "name": "Phim Chu Kỳ 22",
+   "original_name": "Cycle Show 22",
+   "year": 2024,
+   "format": "Phim bộ",
+   "genre": "Hành Động",
+   "country": "Trung Quốc",
+   "modified": "2026-08-01T22:00:00.000000Z",
+   "thumb": "thumb-07.jpg",
+   "poster": "poster-07.png",
+   "description": "Mô tả tổng hợp số 22.",
+   "casts": "Diễn Viên 22 A, Diễn Viên 22 B",
+   "director": "Đạo Diễn 22",
+   "episodes": 2
+  },
+  {
+   "id": "wcng2300000000000000000000000000",
+   "slug": "wc-ng-23",
+   "name": "Phim Chu Kỳ 23",
+   "original_name": "Cycle Show 23",
+   "year": 2025,
+   "format": "Phim bộ",
+   "genre": "Hài Hước",
+   "country": "Hàn Quốc",
+   "modified": "2026-08-01T23:00:00.000000Z",
+   "thumb": "thumb-08.jpg",
+   "poster": "poster-08.png",
+   "description": "Mô tả tổng hợp số 23.",
+   "casts": "Diễn Viên 23 A, Diễn Viên 23 B",
+   "director": "Đạo Diễn 23",
+   "episodes": 2
+  },
+  {
+   "id": "wcng2400000000000000000000000000",
+   "slug": "wc-ng-24",
+   "name": "Phim Chu Kỳ 24",
+   "original_name": "Cycle Show 24",
+   "year": 2020,
+   "format": "Phim lẻ",
+   "genre": "Chính Kịch",
+   "country": "Trung Quốc",
+   "modified": "2026-08-02T00:00:00.000000Z",
+   "thumb": "thumb-01.jpg",
+   "poster": "poster-01.png",
+   "description": "Mô tả tổng hợp số 24.",
+   "casts": "Diễn Viên 24 A, Diễn Viên 24 B",
+   "director": "Đạo Diễn 24",
+   "episodes": 1
+  }
+ ],
+ "kkphim": [
+  {
+   "_id": "wckk0100000000000000000000000000",
+   "slug": "wc-kk-01",
+   "name": "Phim Dự Phòng 01",
+   "origin_name": "Fallback Work 01",
+   "year": 2019,
+   "type": "series",
+   "imdb": "tt9000001",
+   "category": [
+    {
+     "name": "Tâm Lý",
+     "slug": "tam-ly"
+    }
+   ],
+   "country": [
+    {
+     "name": "Nhật Bản",
+     "slug": "nhat-ban"
+    }
+   ],
+   "modified": "2026-07-01T01:00:00.000Z",
+   "thumb": "thumb-01.jpg",
+   "poster": "poster-01.png",
+   "content": "Nội dung dự phòng 01.",
+   "actor": [
+    "Diễn Viên KK 01"
+   ],
+   "director": [
+    "Đạo Diễn KK 01"
+   ],
+   "episodes": 2
+  },
+  {
+   "_id": "wckk0200000000000000000000000000",
+   "slug": "wc-kk-02",
+   "name": "Phim Dự Phòng 02",
+   "origin_name": "Fallback Work 02",
+   "year": 2019,
+   "type": "single",
+   "imdb": "tt9000002",
+   "category": [
+    {
+     "name": "Tâm Lý",
+     "slug": "tam-ly"
+    }
+   ],
+   "country": [
+    {
+     "name": "Nhật Bản",
+     "slug": "nhat-ban"
+    }
+   ],
+   "modified": "2026-07-01T02:00:00.000Z",
+   "thumb": "thumb-02.jpg",
+   "poster": "poster-02.png",
+   "content": "Nội dung dự phòng 02.",
+   "actor": [
+    "Diễn Viên KK 02"
+   ],
+   "director": [
+    "Đạo Diễn KK 02"
+   ],
+   "episodes": 1
+  },
+  {
+   "_id": "wckk0300000000000000000000000000",
+   "slug": "wc-kk-03",
+   "name": "Phim Dự Phòng 03",
+   "origin_name": "Fallback Work 03",
+   "year": 2019,
+   "type": "series",
+   "imdb": "tt9000003",
+   "category": [
+    {
+     "name": "Tâm Lý",
+     "slug": "tam-ly"
+    }
+   ],
+   "country": [
+    {
+     "name": "Nhật Bản",
+     "slug": "nhat-ban"
+    }
+   ],
+   "modified": "2026-07-01T03:00:00.000Z",
+   "thumb": "thumb-03.jpg",
+   "poster": "poster-03.png",
+   "content": "Nội dung dự phòng 03.",
+   "actor": [
+    "Diễn Viên KK 03"
+   ],
+   "director": [
+    "Đạo Diễn KK 03"
+   ],
+   "episodes": 2
+  },
+  {
+   "_id": "wckk0400000000000000000000000000",
+   "slug": "wc-kk-04",
+   "name": "Phim Dự Phòng 04",
+   "origin_name": "Fallback Work 04",
+   "year": 2019,
+   "type": "single",
+   "imdb": "tt9000004",
+   "category": [
+    {
+     "name": "Tâm Lý",
+     "slug": "tam-ly"
+    }
+   ],
+   "country": [
+    {
+     "name": "Nhật Bản",
+     "slug": "nhat-ban"
+    }
+   ],
+   "modified": "2026-07-01T04:00:00.000Z",
+   "thumb": "thumb-04.jpg",
+   "poster": "poster-04.png",
+   "content": "Nội dung dự phòng 04.",
+   "actor": [
+    "Diễn Viên KK 04"
+   ],
+   "director": [
+    "Đạo Diễn KK 04"
+   ],
+   "episodes": 1
+  }
+ ]
+}

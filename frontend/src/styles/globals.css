@@ -276,17 +276,27 @@ button, a { -webkit-tap-highlight-color: transparent; }
 /* Dòng meta duy nhất dưới tiêu đề thẻ poster. Chiều cao giữ vô điều kiện: phần
    lớn phim không có điểm phê bình, nên dòng co lại sẽ xô cả lưới ở đúng những
    thẻ có điểm. */
+/* Một dòng hiển thị: mục không vừa sẽ xuống dòng hai và bị chiều cao cố định
+   ẩn trọn, thay vì bị cắt ngang chữ ở mép thẻ. */
 .bf-card-meta {
   display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
   align-items: center;
-  gap: 8px;
-  min-height: 18px;
+  gap: 0 8px;
+  height: 18px;
   margin-top: 4px;
   overflow: hidden;
   white-space: nowrap;
   font-size: var(--text-caption);
   line-height: 1;
   color: var(--color-silver);
+}
+/* Mỗi mục cao đủ 18px để chữ vẫn nằm giữa dòng như trước. */
+.bf-card-meta > * {
+  display: inline-flex;
+  align-items: center;
+  min-height: 18px;
 }
 
 .bf-card-vignette { background: linear-gradient(180deg, transparent 44%, rgba(0, 0, 0, 0.86) 100%); }

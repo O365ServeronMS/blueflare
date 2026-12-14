@@ -4,6 +4,26 @@ export const NAV_SOURCE_KEYS = ["home", "phim-le", "phim-bo", "tv-shows", "hoat-
 
 export type NavSourceKey = typeof NAV_SOURCE_KEYS[number];
 
+export const LIST_RATING_SORT = "rating";
+// Mirrors RATING_SORT_TYPES in backend/src/ratingSort.js.
+export const LIST_RATING_SORT_TYPES = ["phim-le", "phim-bo", "tv-shows"] as const;
+const RATING_SORT_TYPE_SET = new Set<string>(LIST_RATING_SORT_TYPES);
+
+/** "rating" when the query asks for it on a sortable type, else "". */
+export function listSortFromQuery(type: string, value?: string | null): "rating" | "" {
+  if (!RATING_SORT_TYPE_SET.has(String(type || ""))) return "";
+  return String(value || "").trim().toLowerCase() === LIST_RATING_SORT ? LIST_RATING_SORT : "";
+}
+
+/** Href of one /list/<type> page: sort mode keeps only `sort`; otherwise country wins over category. */
+export function listPageHref(type: string, page: number, opts: { sort?: string; country?: string; category?: string } = {}) {
+  const filters = new URLSearchParams();
+  if (opts.sort) filters.set("sort", opts.sort);
+  else if (opts.country) filters.set("country", opts.country);
+  else if (opts.category) filters.set("category", opts.category);
+  return hrefWithPage(`/list/${type}`, filters.toString(), page);
+}
+
 const SITE_ORIGIN = "https://phim.bluesia.net";
 const SOURCE_KEY_SET = new Set<string>(NAV_SOURCE_KEYS);
 

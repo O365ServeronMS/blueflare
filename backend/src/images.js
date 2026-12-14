@@ -187,7 +187,14 @@ export async function serveSignedImage(request, response, pathname, searchParams
 
   const variant = match[1];
   const expectedHash = match[2];
-  const upstreamUrl = normalizedUrl(searchParams.get('url') || '');
+  let upstreamUrl;
+  try {
+    upstreamUrl = normalizedUrl(searchParams.get('url') || '');
+  } catch {
+    // Missing, unparsable or non-https `url`: a malformed signed URL, refused like a bad signature.
+    response.writeHead(403).end();
+    return true;
+  }
   const parsed = new URL(upstreamUrl);
   if (!allowedImageHost(parsed.hostname)) {
     response.writeHead(403).end();

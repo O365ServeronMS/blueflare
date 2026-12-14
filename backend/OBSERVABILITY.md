@@ -17,6 +17,7 @@ rollback ([OPERATIONS.md](OPERATIONS.md)). All checks below are read-only. Never
 | wrong TMDB identity / poster / cast | `tmdb_identity_changes` for the row | [IDENTITY.md](IDENTITY.md#scripts) report/undo; agent `identity-sampler` for a sample |
 | a sync step fails every cycle | the warn line below and its first occurrence | agent `bug-hunter` with the excerpt (it pins a failing test) |
 | images missing / 404 | prewarm and sweep lines; `image_host_health` | [SYNC.md](SYNC.md#images) |
+| Valkey down, API slower or `/api/health` 503 | `curl -s 127.0.0.1:3200/api/health` (`valkey`), `docker logs --since 15m blueflare-api \| grep '\[valkey\]'` | the API keeps answering from PostgreSQL (`x-blueflare-cache: POSTGRES`); restart Valkey only on request ([ARCHITECTURE.md](ARCHITECTURE.md#cache)) |
 | AI match or audit idle | `tmdb ai match loop: blocked`, `[ai] attempt` lines | [AI.md](AI.md#routing-and-fallback), `ai_quota_ledger` |
 | noisy logs, need the shape | agent `digest` (clusters, counts, first/last seen) | |
 | after a deploy | agent `prod-tester` (`quick`) | `scripts/rollback.sh` only on request |
@@ -103,6 +104,14 @@ links; a unique-index violation in an upsert repeating every cycle.
 | `[api] request failed` (error) | an unhandled request error | any |
 | `[auth] rate-limit store unavailable, using memory counters` | Valkey down; limits per process | beyond the 5 s backoff |
 | `[backup] dump … / offsite s3://… / prune local … / prune remote …` | one backup cycle | `upload failed`: the dump is only on the VPS; the daemon logs `backup cycle failed; retrying next interval` and keeps running (only `--once` exits non-zero) |
+
+### Cache (Valkey)
+
+| Line | Meaning | Look when |
+| --- | --- | --- |
+| `[valkey] connection error …` | the client lost or cannot reach Valkey; it keeps reconnecting in the background | beyond a restart: Valkey is down |
+| `[valkey] read failed` / `write failed` / `lock acquire failed` / `invalidation failed` (error) | one cache operation refused; the request was built from PostgreSQL | repeated outside an outage |
+| `[valkey] version bump after reconnect failed` | the new cache version after a reconnect was not written; old entries expire on their TTL | repeated |
 
 ## Postgres diagnostics
 

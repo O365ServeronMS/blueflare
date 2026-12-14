@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { config } from './config.js';
 import { hasStaleTmdbScore } from './ratings.js';
+import { listSort, RATING_SORT } from './ratingSort.js';
 
 function imageUrl(assetId, variant) {
   return assetId ? config.publicBaseUrl + '/i/' + variant + '/' + assetId + '.webp' : '';
@@ -10,6 +11,7 @@ import {
   findMovie,
   findPersonBySlug,
   getHeroTrendingMovies,
+  listByRating,
   listCanonical,
   listReadyBySlugs,
   listPersonMovies,
@@ -45,7 +47,7 @@ function seasonTitle(row) {
     delete ratings.tmdb;
     delete ratings.tmdb_count;
   }
-  return {
+  const result = {
     _id: row.id,
     name: seasonTitle(row),
     origin_name: row.original_title,
@@ -82,6 +84,12 @@ function seasonTitle(row) {
       time: row.catalog_sort_at || row.provider_updated_at || row.updated_at
     }
   };
+  // Only listByRating rows carry rating_source/rating_value; pg returns numeric as a string.
+  const sortValue = Number(row.rating_value);
+  if ((row.rating_source === 'imdb' || row.rating_source === 'tmdb') && Number.isFinite(sortValue) && sortValue > 0) {
+    result.sort_rating = { source: row.rating_source, value: sortValue };
+  }
+  return result;
 }
 
 function creditCard(row) {
@@ -93,14 +101,17 @@ function creditCard(row) {
   };
 }
 
+const LIST_TITLES = {
+  'phim-moi-cap-nhat': 'Phim mới cập nhật',
+  'phim-le': 'Phim lẻ',
+  'phim-bo': 'Phim bộ',
+  'hoat-hinh': 'Hoạt hình',
+  'tv-shows': 'TV Shows'
+};
+
 function listTitle(type) {
-  return {
-    'phim-moi-cap-nhat': 'Phim mới cập nhật',
-    'phim-le': 'Phim lẻ',
-    'phim-bo': 'Phim bộ',
-    'hoat-hinh': 'Hoạt hình',
-    'tv-shows': 'TV Shows'
-  }[type] || 'Danh sách phim';
+  // Own keys only: `type` comes from the URL (`constructor` would return a function).
+  return Object.hasOwn(LIST_TITLES, type) ? LIST_TITLES[type] : 'Danh sách phim';
 }
 
 function listResponse(result, title) {
@@ -148,8 +159,10 @@ export async function buildCards(slugs) {
   return { items: slugs.filter((slug) => bySlug.has(slug)).map((slug) => card(bySlug.get(slug))) };
 }
 
-export async function buildList(type, page) {
-  const result = await listCanonical({ type, page, limit: 24 });
+export async function buildList(type, page, sort = 'new') {
+  const result = listSort(type, sort) === RATING_SORT
+    ? await listByRating({ type, page, limit: 24 })
+    : await listCanonical({ type, page, limit: 24 });
   return listResponse(result, listTitle(type));
 }
 

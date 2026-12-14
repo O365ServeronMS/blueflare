@@ -4,6 +4,13 @@ import { deadImageHosts } from './imageHostRegistry.js';
 import { config } from './config.js';
 import { mergeRatings } from './ratings.js';
 import {
+  RATING_GROUP_SQL,
+  RATING_SCORE_SQL,
+  RATING_SORT_TYPES,
+  RATING_SOURCE_SQL,
+  RATING_VALUE_SQL
+} from './ratingSort.js';
+import {
   normalizeAllowedImageSourceUrl,
   sanitizeMovieImageSources
 } from './imageSourcePolicy.js';
@@ -1723,19 +1730,21 @@ function addListFilter(filters, values, sql, value) {
   filters.push(sql.replace('?', '$' + values.length));
 }
 
+const LIST_TYPE_FILTERS = {
+  'phim-le': ['media_type', 'movie'],
+  'phim-bo': ['display_type', 'series'],
+  'hoat-hinh': ['display_type', 'hoathinh'],
+  'tv-shows': ['display_type', 'tvshows']
+};
+
 export async function listCanonical(options = {}) {
   const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
   const limit = Math.min(64, Math.max(1, Number(options.limit) || 24));
   const filters = ["catalog_state = 'ready'"];
   const values = [];
 
-  const typeMap = {
-    'phim-le': ['media_type', 'movie'],
-    'phim-bo': ['display_type', 'series'],
-    'hoat-hinh': ['display_type', 'hoathinh'],
-    'tv-shows': ['display_type', 'tvshows']
-  };
-  const mappedType = typeMap[options.type];
+  // Own keys only: `type` comes from the URL, and `constructor`/`__proto__` are inherited.
+  const mappedType = Object.hasOwn(LIST_TYPE_FILTERS, options.type) ? LIST_TYPE_FILTERS[options.type] : undefined;
   if (mappedType) {
     addListFilter(filters, values, mappedType[0] + ' = ?', mappedType[1]);
   }
@@ -1798,6 +1807,50 @@ export async function listCanonical(options = {}) {
     totalItems,
     totalPages
   };
+}
+
+/** One list page ordered by weighted score; unscored rows excluded, one row per TV show. */
+export async function listByRating(options = {}) {
+  if (!RATING_SORT_TYPES.includes(options.type)) {
+    throw new Error('listByRating: unsupported type ' + options.type);
+  }
+  const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
+  const limit = Math.min(64, Math.max(1, Number(options.limit) || 24));
+  const [column, value] = LIST_TYPE_FILTERS[options.type];
+  // Rank on narrow rows and join the full row for the page only: sorting whole movie rows spilled
+  // ~30 MB to disk per request on the live catalog (2026-12-13). The page query also carries the
+  // total (count(*) OVER ()), so a normal page costs one scan; only a page past the end counts again.
+  const picked =
+    'WITH scored AS (SELECT id, catalog_sort_at, canonical_slug, tmdb_season_number, ' +
+    RATING_SCORE_SQL + ' AS rating_score, ' + RATING_GROUP_SQL + ' AS rating_group ' +
+    "FROM movies WHERE catalog_state = 'ready' AND " + column + ' = $1), ' +
+    'picked AS (SELECT DISTINCT ON (rating_group) id, rating_score, catalog_sort_at, canonical_slug ' +
+    'FROM scored WHERE rating_score IS NOT NULL ' +
+    'ORDER BY rating_group, tmdb_season_number ASC NULLS FIRST, id ASC) ';
+  const pageAt = (pageNumber) => pool.query(
+    picked + ', ranked AS (SELECT id, rating_score, count(*) OVER () AS rating_total FROM picked ' +
+    'ORDER BY rating_score DESC, catalog_sort_at DESC NULLS LAST, canonical_slug ASC LIMIT $2 OFFSET $3) ' +
+    'SELECT movies.*, ranked.rating_total, ' + RATING_SOURCE_SQL + ' AS rating_source, ' +
+    RATING_VALUE_SQL + ' AS rating_value FROM ranked JOIN movies ON movies.id = ranked.id ' +
+    'ORDER BY ranked.rating_score DESC, movies.catalog_sort_at DESC NULLS LAST, movies.canonical_slug ASC',
+    [value, limit, (pageNumber - 1) * limit]
+  );
+  let page = requestedPage;
+  let result = await pageAt(page);
+  let totalItems = result.rows.length ? Number(result.rows[0].rating_total) : null;
+  if (totalItems === null) {
+    // Empty list or a page past the end: count, then serve the last page like listCanonical.
+    const count = await pool.query(picked + 'SELECT count(*)::integer AS count FROM picked', [value]);
+    totalItems = count.rows[0]?.count || 0;
+    const lastPage = Math.max(1, Math.ceil(totalItems / limit));
+    if (page > lastPage) {
+      page = lastPage;
+      if (totalItems > 0) result = await pageAt(page);
+    }
+  }
+  const totalPages = Math.max(1, Math.ceil(totalItems / limit));
+  const rows = result.rows.map(({ rating_total: _total, ...row }) => row);
+  return { rows, page, limit, totalItems, totalPages };
 }
 
 

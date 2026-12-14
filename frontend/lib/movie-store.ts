@@ -66,7 +66,14 @@ export function readGuestList(list: ListKey): StoredMovie[] {
 }
 
 export function writeGuestList(list: ListKey, movies: StoredMovie[]) {
-  localStorage.setItem(KEYS[list], JSON.stringify(movies.slice(0, LIST_LIMIT)));
+  try {
+    localStorage.setItem(KEYS[list], JSON.stringify(movies.slice(0, LIST_LIMIT)));
+  } catch {
+    // Storage full or blocked: the stored list is unchanged and the UI keeps showing it.
+    // Callers fire this as `void toggleFavorite(...)`, so throwing would only surface as an
+    // unhandled rejection.
+    return;
+  }
   window.dispatchEvent(new Event(UPDATED_EVENT));
 }
 

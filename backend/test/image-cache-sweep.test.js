@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readdir, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { formatSweepStats, sweepImageCache } from '../src/imageCacheSweep.js';
 
 const HOUR = 60 * 60 * 1000;
 
+const created = [];
+// Each run used to leave its temp dirs behind (216 under /tmp, found 2026-12-14).
+after(() => Promise.all(created.map((directory) => rm(directory, { recursive: true, force: true }))));
+
 async function cacheDir() {
-  return mkdtemp(path.join(os.tmpdir(), 'blueflare-sweep-'));
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'blueflare-sweep-'));
+  created.push(directory);
+  return directory;
 }
 
 // Mirrors the real layout: /<variant>/<2 char shard>/<name>.

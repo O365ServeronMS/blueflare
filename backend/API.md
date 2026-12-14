@@ -19,7 +19,7 @@ Catalog lists, search, cards and detail expose only `catalog_state='ready'` rows
 | `GET /api/health` (also `/healthz`) | PostgreSQL/Valkey latency, provider health, cache version, worker heartbeat; `no-store`; 503 when PostgreSQL or Valkey fails, or the heartbeat is missing, stale, unreadable or `failed` |
 | `GET /api/metrics` | in-memory counters; needs `METRICS_TOKEN` in header `x-blueflare-metrics`, 404 while the token is empty |
 | `GET /api/home-data` | home ViewModel, precomputed by the worker |
-| `GET /api/list?type=phim-le&page=1` | list ViewModel |
+| `GET /api/list?type=phim-le&page=1[&sort=rating]` | list ViewModel; `sort=rating` see [List sort](#list-sort) |
 | `GET /api/genre?slug=chinh-kich&page=1` | |
 | `GET /api/country?slug=trung-quoc&page=1` | |
 | `GET /api/search?keyword=ren%20yu&page=1` | request-specific; not in the public render cache |
@@ -32,6 +32,20 @@ Catalog lists, search, cards and detail expose only `catalog_state='ready'` rows
 | `GET /i/{m\|d}/<image_assets.id>.webp` | image variant, [SYNC.md](SYNC.md#cache-layout) |
 | `/api/auth/*`, `/api/me/*` | accounts, [below](#accounts) |
 | `POST /api/internal/revalidate` | frontend route, not api: secret-protected, Docker network only, 404 through Caddy |
+
+## List sort
+
+`sort=rating` (trimmed, case-insensitive) is honoured only for `phim-le`, `phim-bo` and `tv-shows`;
+any other value or type gives the default list, same builder and key `list:<type>:<page>`, never a 400.
+
+- Score: weighted (Bayesian) IMDb score when the row has IMDb score and vote count > 0, else TMDB
+  (score and count > 0, not a stale self-fetched score). Priors live in `src/ratingSort.js`.
+- Descending only. Rows without a usable score are excluded; one row per TV show (`tmdb_media_type='tv'`
+  + `tmdb_id`), the lowest season with a score (a season-less row wins).
+- Valkey key `list-rating:<type>:<page>`, TTL 300 s; envelope and title as the default list,
+  `totalItems` counts the grouped scored rows, `page` is clamped.
+- Each item carries `sort_rating: { source: "imdb"|"tmdb", value }` (raw score of that source). No other
+  endpoint emits it.
 
 ## Detail payload
 

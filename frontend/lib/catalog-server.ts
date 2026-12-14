@@ -1,7 +1,7 @@
 import { cacheLife, cacheTag } from "next/cache";
 import { normalizedEpisodeName, normalizedEpisodeSlug } from "@/lib/episodes";
 import { normalizeCard, normalizeReviews } from "@/lib/catalog";
-import { normalizePage } from "@/lib/navigation";
+import { listSortFromQuery, normalizePage } from "@/lib/navigation";
 import type { EpisodeServer, HomePayload, ListPayload, MovieCard, MovieDetail, PersonCredit, PersonPayload } from "@/lib/types";
 
 const INTERNAL_CATALOG_BASE = (process.env.INTERNAL_CATALOG_URL || process.env.CATALOG_BASE_URL || "https://img.bluesia.net").replace(/\/$/, "");
@@ -100,17 +100,20 @@ export async function getHomeServer(): Promise<HomePayload> {
   };
 }
 
-export async function getListServer(type: string, page = 1, filters?: { country?: string; category?: string }): Promise<ListPayload> {
+export async function getListServer(type: string, page = 1, filters?: { country?: string; category?: string; sort?: string }): Promise<ListPayload> {
   "use cache";
   const safePage = normalizePage(page);
-  const country = String(filters?.country || "").trim().toLowerCase();
-  const category = String(filters?.category || "").trim().toLowerCase();
+  const sort = listSortFromQuery(type, filters?.sort);
+  // Sort mode ignores country/category (data, tags and links).
+  const country = sort ? "" : String(filters?.country || "").trim().toLowerCase();
+  const category = sort ? "" : String(filters?.category || "").trim().toLowerCase();
   cacheLife({ stale: 300, revalidate: 300, expire: 86400 });
   const tags = ["list", `list:${type}`, `page:${safePage}`];
   if (country) tags.push(`country:${country}`);
   if (category) tags.push(`category:${category}`);
   cacheTag(...tags);
   const params = new URLSearchParams({ type, page: String(safePage) });
+  if (sort) params.set("sort", sort);
   const path = country
     ? `/api/country?slug=${encodeURIComponent(country)}&page=${safePage}`
     : category

@@ -145,3 +145,15 @@ describe("normalizeCard", () => {
     expect(result.audienceScore).toBeUndefined();
   });
 });
+
+describe("normalizeCard sortRating", () => {
+  test("keeps a valid sort_rating", () => {
+    expect(normalizeCard({ slug: "a", sort_rating: { source: "imdb", value: 8.7 } }).sortRating).toEqual({ source: "imdb", value: 8.7 });
+    expect(normalizeCard({ slug: "a", sort_rating: { source: "tmdb", value: 9 } }).sortRating).toEqual({ source: "tmdb", value: 9 });
+  });
+  test("drops invalid or missing sort_rating", () => {
+    for (const sort_rating of [undefined, null, { source: "rt", value: 8 }, { source: "imdb", value: "8" }, { source: "imdb", value: 0 }, { source: "imdb", value: 11 }, { source: "tmdb", value: Number.NaN }]) {
+      expect(normalizeCard({ slug: "a", sort_rating }).sortRating).toBeUndefined();
+    }
+  });
+});

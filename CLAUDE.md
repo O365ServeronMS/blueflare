@@ -71,7 +71,8 @@ Frontend commands run from `frontend/` (or `npm --prefix frontend <cmd>`).
 | `npm run build` / `npm run start` / `npm run preview` | production build / `.next/standalone/server.js` / serve the standalone build |
 | `npm test` | vitest, frontend |
 | `cd backend && node --test` | backend suite |
-| `scripts/verify.sh [--changed]` | the whole checklist, see [Verification](#verification) |
+| `scripts/verify.sh [--changed] [--full] [--ci]` | fast tier by default, see [Verification](#verification) |
+| `scripts/e2e.sh [--update-snapshots]` | browser E2E in the pinned Playwright container ([TESTING.md](TESTING.md)) |
 | `scripts/deploy.sh [--dry-run] [svc...\|all]` | build changed services, recreate, health gate, auto-rollback; prints an `ACTION (by hand)` reminder to purge the `phim.bluesia.net` Cloudflare cache when `frontend` is involved |
 | `scripts/rollback.sh [--dry-run] [svc...]` | swap services back to their `:prev` images; same purge reminder |
 
@@ -91,7 +92,8 @@ production restart, a sync, or a Caddy reload unless explicitly requested.**
 ### Data and navigation
 
 - Catalog data comes only from the repository-owned API. Server fetches use the Docker hostname.
-- Public list/search/detail routes preserve query parameters. `returnTo=<encoded path+search>` is
+- Public list/search/detail routes preserve query parameters (one exception, `?sort=rating`:
+  [frontend/CLAUDE.md](frontend/CLAUDE.md#routing-and-data)). `returnTo=<encoded path+search>` is
   the only category-context mechanism; no hash fragments.
 - Pagination is the compact window in `frontend/PAGINATION.md`; page links keep type and filters.
 
@@ -151,25 +153,24 @@ the keys listed under their `environment:` in `infra/compose.yml`. Never print t
 
 ## Verification
 
-`scripts/verify.sh` runs the whole checklist and exits non-zero if anything failed (`--changed`
-limits it to the sections the working tree touches). The local `verifier` agent runs it and
-reports only failures.
+`scripts/verify.sh` runs the fast tier and exits non-zero if anything failed; flags combine:
+`--changed` (only touched sections), `--full` (adds worker-cycle + E2E), `--ci` (no production probes;
+GitHub Actions runs it). Layers, test kit, seed, baselines and CI: [TESTING.md](TESTING.md). The local
+`verifier` agent runs it and reports only failures.
 
 | Check | What | When |
 | --- | --- | --- |
 | `whitespace` | `git diff --check HEAD` | always |
-| `backend` | `node --test` on every test file except the `TEST_DATABASE_URL`-gated ones (fails without `backend/node_modules`) | `backend/` changed |
-| `backend-db` | the gated files against a throwaway `postgres` container on a loopback port; `VERIFY_DB=0` skips it | `backend/` changed |
-| `vitest-scope` | every frontend test file is inside a `vitest.config.ts` include glob | `frontend/` changed |
-| `vitest` / `build` | `npx vitest run` / `npm run build` in `frontend/` | `frontend/` changed |
-| `compose` | `docker compose --env-file backend/.env.example -f infra/compose.yml config --quiet` with an absolute `BLUEFLARE_ENV_FILE=$PWD/backend/.env.example` | `infra/` or `.env.example` changed |
-| `shell` | `bash -n` on `scripts/*.sh`, `scripts/lib/*.sh`, `infra/scripts/*.sh`, `infra/backup/*.sh` | a shell script changed |
-| `env-keys` | every live key of `backend/.env.example` exists in the stack `.env` | `.env.example` changed |
-| `env-stray` | warning: a stack `.env` key `.env.example` documents neither live nor as `# KEY=` | always |
-| `docs` | warning: broken doc links/anchors, a CLAUDE.md over budget, a live doc missing from the map | a `.md` changed |
-| `smoke` | `/healthz`, `/list/phim-le?page=2` and `=3`, a missing `/person/<slug>` (404 ok, 5xx fails), `/api/movie/<slug>` and `/movie/<slug>`, a real `/person/<slug>` | always |
-| `revalidate` | unauthenticated POST to `/api/internal/revalidate` answers 401/403/404 | always |
-| `api-health` | `/api/health` status and worker; warning only | always |
+| `backend` | non-gated `node --test` files under c8 | `backend/` changed |
+| `backend-db` | `TEST_DATABASE_URL`-gated files (DB, Valkey, HTTP contract on a spawned `server.js`) against throwaway `bf-test-*` containers; `VERIFY_DB=0` skips | `backend/` changed |
+| `vitest-scope` / `vitest` / `build` | test files inside the include globs; `vitest --coverage`; `npm run build` | `frontend/` changed |
+| `coverage` | `scripts/coverage-ratchet.mjs check` against `coverage-baseline.json` | always (skips a side with no fresh summary) |
+| `compose` | `docker compose … -f infra/compose.yml config --quiet` with `backend/.env.example` | `infra/` or `.env.example` changed |
+| `shell` | `bash -n` on `scripts/`, `scripts/lib/`, `infra/scripts/`, `infra/backup/` | a shell script changed |
+| `env-keys` / `env-stray` | live `.env.example` keys exist in the stack `.env` / warning for undocumented stack keys | `.env.example` changed / always |
+| `docs` | warning: broken links/anchors, CLAUDE.md over budget, doc missing from the map | a `.md` changed |
+| `worker-cycle` / `e2e` | real `worker.js` against fake providers / `scripts/e2e.sh` (Playwright container) | `--full` |
+| `smoke` / `revalidate` / `api-health` | live `/healthz`, list, movie, person pages; unauthenticated revalidate rejected; `/api/health` (warning) | always, not `--ci` |
 
 `node --test` must be fully green; if `providers.test.js` fails with `Cannot find package 'pg'`,
 run `npm ci` in `backend/`, never skip or delete the test. Production checks are separate and
@@ -187,6 +188,7 @@ Each fact has one home. Every doc opens with "Owns / Not here".
 | `backend/CLAUDE.md` | backend source map, identity/AI/reviews/account rules, change checklists |
 | `frontend/CLAUDE.md` | frontend source map, routing, cache, playback rules, change checklist |
 | `README.md` | project overview for humans |
+| `TESTING.md` | test layers, test kit, seed, coverage ratchet, E2E baselines, CI |
 | `backend/README.md` | index of the backend docs and layout |
 | `backend/ARCHITECTURE.md` | request path, cache layers, accounts, data stores |
 | `backend/API.md` | endpoint contracts |

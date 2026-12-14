@@ -20,6 +20,7 @@ import { normalizeKkphim } from '../src/normalize.js';
 import { KkphimProvider } from '../src/providers/KkphimProvider.js';
 import { upsertCanonical } from '../src/repository.js';
 import { invalidateResponseKeys } from '../src/cache.js';
+import { requestSnapshotBuild } from '../src/listSnapshot.js';
 import { revalidateFrontend } from '../src/frontendRevalidation.js';
 import { planSeasonSplit } from '../src/seasonSplit.js';
 
@@ -135,6 +136,9 @@ if (apply) {
       keys.push('movie:' + slug, 'recommendations:' + slug);
       tags.push('movie:' + slug);
     }
+    // The list snapshot first, so pages rebuilt after the invalidation see the change. The swap is
+    // ordered by snapshot time, so running beside the worker is safe.
+    await requestSnapshotBuild({ minGapMs: 0 });
     const deleted = await invalidateResponseKeys(keys);
     const stats = await revalidateFrontend([...new Set(tags)]);
     console.log('invalidated touched=' + slugs.length + ' keysDeleted=' + deleted + ' ' + JSON.stringify(stats));

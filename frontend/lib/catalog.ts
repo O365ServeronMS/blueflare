@@ -11,7 +11,7 @@
  * only by `sha256(upstreamUrl)+variant`, so phim.bluesia.net and film.bluesia.net
  * reuse the exact same `/m` and `/d` objects.
  */
-import type { EpisodeServer, HomePayload, ListPayload, MovieCard, MovieDetail, Review, ReviewsPage } from "@/lib/types";
+import type { CardView, EpisodeServer, HomePayload, ListPayload, MovieCard, MovieDetail, Review, ReviewsPage } from "@/lib/types";
 import { normalizedEpisodeName, normalizedEpisodeSlug } from "@/lib/episodes";
 import { normalizePage } from "@/lib/navigation";
 
@@ -106,6 +106,26 @@ export function normalizeCard(raw: RawItem): MovieCard {
     content: typeof raw?.content === "string" && raw.content.trim() ? raw.content : undefined,
     sortRating: sortRating(raw?.sort_rating)
   };
+}
+
+const CARD_VIEW_OPTIONAL = ["year", "quality", "episodeCurrent", "imdbRating", "tomatometer", "audienceScore", "sortRating"] as const satisfies readonly (keyof CardView)[];
+
+/**
+ * Display-only copy of a card for a client rail (see `CardView`). Absent fields
+ * are left out rather than set to undefined, which the RSC payload would spell
+ * out as "$undefined". Never pass the result to anything that stores a card.
+ */
+export function toCardView(card: MovieCard): CardView {
+  const view: CardView = { name: card.name, slug: card.slug, thumb: card.thumb, poster: card.poster };
+  for (const key of CARD_VIEW_OPTIONAL) {
+    if (card[key] !== undefined) Object.assign(view, { [key]: card[key] });
+  }
+  return view;
+}
+
+/** The first `limit` cards as `CardView`s: a rail never shows more than its limit. */
+export function toCardViews(cards: readonly MovieCard[], limit = cards.length): CardView[] {
+  return cards.slice(0, limit).map(toCardView);
 }
 
 function listData(payload: any) {

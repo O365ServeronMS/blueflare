@@ -257,7 +257,7 @@ test('buildReviews: API shape, paging, empty array, unknown movie', async () => 
   const original = pool.query;
   let stored = rows;
   pool.query = async (sql) => {
-    if (/FROM movies m WHERE/.test(sql)) return { rows: [{ id: 'mid' }] };
+    if (/FROM candidates c JOIN movies m/.test(sql)) return { rows: [{ id: 'mid' }] };
     if (/FROM movie_slug_aliases/.test(sql)) return { rows: [] };
     if (/FROM movie_provider_sources WHERE/.test(sql)) return { rows: [] };
     if (/FROM movie_reviews/.test(sql)) return { rows: stored };

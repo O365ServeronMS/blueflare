@@ -1,5 +1,5 @@
 import { describe, test, expect } from "vitest";
-import { normalizeCard } from "./catalog";
+import { normalizeCard, toCardView, toCardViews } from "./catalog";
 
 describe("normalizeCard", () => {
   test("maps standard fields", () => {
@@ -155,5 +155,70 @@ describe("normalizeCard sortRating", () => {
     for (const sort_rating of [undefined, null, { source: "rt", value: 8 }, { source: "imdb", value: "8" }, { source: "imdb", value: 0 }, { source: "imdb", value: 11 }, { source: "tmdb", value: Number.NaN }]) {
       expect(normalizeCard({ slug: "a", sort_rating }).sortRating).toBeUndefined();
     }
+  });
+});
+
+describe("toCardView", () => {
+  const full = normalizeCard({
+    name: "Phim A",
+    origin_name: "Movie A",
+    slug: "phim-a",
+    thumb_url: "https://img.test/i/m/a.webp",
+    poster_url: "https://img.test/i/d/a.webp",
+    year: 2026,
+    quality: "FHD",
+    lang: "Vietsub",
+    type: "single",
+    status: "completed",
+    episode_current: "Full",
+    time: "98 phút",
+    tmdb: { id: 7, type: "movie", vote_average: 7.3, vote_count: 175 },
+    imdb: { id: "tt1", vote_average: 8.1, vote_count: 900 },
+    rotten: { tomatometer: 0, audience: 88 },
+    category: [{ name: "Hành Động" }],
+    country: [{ name: "Anh" }],
+    content: "Tóm tắt",
+    sort_rating: { source: "imdb", value: 8.1 },
+  });
+
+  test("keeps exactly the fields MovieCard reads, with the same values", () => {
+    expect(toCardView(full)).toEqual({
+      name: "Phim A",
+      slug: "phim-a",
+      thumb: "https://img.test/i/m/a.webp",
+      poster: "https://img.test/i/d/a.webp",
+      year: 2026,
+      quality: "FHD",
+      episodeCurrent: "Full",
+      imdbRating: 8.1,
+      tomatometer: 0,
+      audienceScore: 88,
+      sortRating: { source: "imdb", value: 8.1 },
+    });
+  });
+
+  test("imdbRating carries the same value normalizeCard puts in imdb.rating", () => {
+    expect(full.imdb?.rating).toBe(full.imdbRating);
+    expect(normalizeCard({ slug: "b", imdb: { rating: 6.4 } }).imdbRating).toBe(6.4);
+  });
+
+  test("leaves absent fields out instead of setting them to undefined", () => {
+    const view = toCardView(normalizeCard({ name: "B", slug: "b" }));
+    expect(Object.keys(view).sort()).toEqual(["name", "poster", "slug", "thumb"]);
+    expect(Object.values(view)).not.toContain(undefined);
+  });
+
+  test("never adds a field the source card lacks and does not touch the source", () => {
+    const before = structuredClone(full);
+    const view = toCardView(full);
+    for (const key of Object.keys(view)) expect(full).toHaveProperty(key);
+    expect(full).toEqual(before);
+  });
+
+  test("toCardViews keeps order and stops at the limit", () => {
+    const cards = ["a", "b", "c"].map((slug) => normalizeCard({ name: slug, slug }));
+    expect(toCardViews(cards, 2).map((card) => card.slug)).toEqual(["a", "b"]);
+    expect(toCardViews(cards).map((card) => card.slug)).toEqual(["a", "b", "c"]);
+    expect(cards).toHaveLength(3);
   });
 });

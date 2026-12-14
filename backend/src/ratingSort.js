@@ -1,4 +1,14 @@
 export const RATING_SORT = 'rating';
+// List SQL shared by the live queries (repository.js) and the order snapshot (listSnapshot.js):
+// one definition, so the snapshot can never order or filter differently from the SQL fallback.
+export const LIST_TYPE_FILTERS = Object.freeze({
+  'phim-le': Object.freeze(['media_type', 'movie']),
+  'phim-bo': Object.freeze(['display_type', 'series']),
+  'hoat-hinh': Object.freeze(['display_type', 'hoathinh']),
+  'tv-shows': Object.freeze(['display_type', 'tvshows'])
+});
+export const LIST_ORDER_SQL = 'catalog_sort_at DESC NULLS LAST, year DESC NULLS LAST, canonical_slug ASC';
+
 export const RATING_SORT_TYPES = Object.freeze(['phim-le', 'phim-bo', 'tv-shows']);
 // Priors measured on the live catalog 2026-12-13 (IMDb mean 6.82, median votes 3,954;
 // TMDB mean 6.70, median votes 74). Weighted = (v*R + m*C) / (v + m).
@@ -53,3 +63,18 @@ export const RATING_SCORE_SQL =
   ' WHEN ' + TMDB_OK + ' THEN (' + TC + ' * ' + T + ' + ' + TMDB_PRIOR_VOTES + ' * ' + TMDB_PRIOR_MEAN + ') / (' + TC + ' + ' + TMDB_PRIOR_VOTES + ') END';
 export const RATING_GROUP_SQL =
   "CASE WHEN tmdb_media_type = 'tv' AND tmdb_id IS NOT NULL THEN 'tv:' || tmdb_id::text ELSE 'row:' || id::text END";
+
+/**
+ * The `scored`/`picked` CTEs of one sortable type (`$1` = the type's filter value): every scored
+ * row, one per TV show. Ranked by RATING_ORDER_SQL.
+ */
+export function ratingPickedSql(type) {
+  const [column] = LIST_TYPE_FILTERS[type];
+  return 'WITH scored AS (SELECT id, catalog_sort_at, canonical_slug, tmdb_season_number, ' +
+    RATING_SCORE_SQL + ' AS rating_score, ' + RATING_GROUP_SQL + ' AS rating_group ' +
+    "FROM movies WHERE catalog_state = 'ready' AND " + column + ' = $1), ' +
+    'picked AS (SELECT DISTINCT ON (rating_group) id, rating_score, catalog_sort_at, canonical_slug ' +
+    'FROM scored WHERE rating_score IS NOT NULL ' +
+    'ORDER BY rating_group, tmdb_season_number ASC NULLS FIRST, id ASC) ';
+}
+export const RATING_ORDER_SQL = 'rating_score DESC, catalog_sort_at DESC NULLS LAST, canonical_slug ASC';

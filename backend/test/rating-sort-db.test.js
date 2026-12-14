@@ -18,6 +18,8 @@ async function setup() {
   const { pool, migrate } = await import('../src/db.js');
   const repo = await import('../src/repository.js');
   const views = await import('../src/viewmodels.js');
+  // Rows change between calls here; a leftover order snapshot would answer instead of the SQL.
+  (await import('../src/listSnapshot.js')).setListSnapshotEnabled(false);
   await migrate();
   const cleanup = () => pool.query("DELETE FROM movies WHERE canonical_slug LIKE 'ratingsort-%'");
   await cleanup();

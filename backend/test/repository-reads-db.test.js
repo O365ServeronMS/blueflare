@@ -35,6 +35,8 @@ before(async () => {
   ({ pool } = await import('../src/db.js'));
   repo = await import('../src/repository.js');
   views = await import('../src/viewmodels.js');
+  // The plain SQL path: list-snapshot-db.test.js proves the snapshot path returns the same.
+  (await import('../src/listSnapshot.js')).setListSnapshotEnabled(false);
   await seed.seedCatalog(pool, { imageBaseUrl: 'https://localhost:9/img' });
 });
 

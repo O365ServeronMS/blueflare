@@ -8,6 +8,7 @@ import { applyRecordedGroup } from '../src/catalogAudit.js';
 import { createTmdbClient } from '../src/tmdbMatchAi.js';
 import { upsertCanonical } from '../src/repository.js';
 import { invalidateResponseKeys } from '../src/cache.js';
+import { requestSnapshotBuild } from '../src/listSnapshot.js';
 import { revalidateFrontend } from '../src/frontendRevalidation.js';
 import { reviewsInvalidationKeys } from '../src/reviewOrder.js';
 import { KkphimProvider } from '../src/providers/KkphimProvider.js';
@@ -23,6 +24,9 @@ try {
   const tmdb = config.tmdbEnabled && config.tmdbApiKey ? createTmdbClient({ concurrency: 2 }) : null;
   const { results, slugs } = await applyRecordedGroup(groupKey, { tmdb, providers, upsert: upsertCanonical });
   if (slugs.length) {
+    // The list snapshot first, so pages rebuilt after the invalidation see the change. The swap is
+    // ordered by snapshot time, so running beside the worker is safe.
+    await requestSnapshotBuild({ minGapMs: 0 });
     await invalidateResponseKeys(['home', ...slugs.flatMap((s) => ['movie:' + s, 'recommendations:' + s, ...reviewsInvalidationKeys(s)])]);
     await revalidateFrontend(['home', ...slugs.map((s) => 'movie:' + s)]);
   }

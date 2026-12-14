@@ -202,11 +202,29 @@ cycleTest('case 3: a changed `modified` re-fetches and re-upserts exactly that i
 });
 
 // Regression: invalidateResponseKeys used to delete only the first key (fixed in cache.js).
-cycleTest('case 3 (Valkey): the changed slug and the list pages, incl. list-rating:*, are dropped', () => {
+// Since 2026-12-14 the list pages (to INVALIDATE_PAGE_DEPTH) are rebuilt right after the drop.
+cycleTest('case 3 (Valkey): the changed slug is dropped; list pages, incl. list-rating:*, are dropped and rebuilt', () => {
   assert.ok(valkeyAfter, 'case 3 ran');
-  for (const key of ['movie:' + CHANGED.slug, 'list:phim-bo:1', 'list-rating:phim-bo:1', 'list-rating:phim-le:2']) {
-    assert.equal(valkeyAfter[key], null, key + ' dropped');
+  assert.equal(valkeyAfter['movie:' + CHANGED.slug], null, 'movie key dropped');
+  for (const key of ['list:phim-bo:1', 'list-rating:phim-bo:1', 'list-rating:phim-le:2']) {
+    assert.ok(valkeyAfter[key], key + ' rebuilt');
+    assert.notEqual(valkeyAfter[key], MARKER, key + ' no longer the planted value');
   }
+});
+
+cycleTest('list snapshot: built at startup before the first cycle, before each invalidation, and at the end of every cycle', () => {
+  const { worker } = parts;
+  const logs = worker.logs();
+  const firstSnapshot = logs.findIndex((line) => /\[worker\] list snapshot gen=\d+ ms=\d+ counts=/.test(line));
+  const firstHead = logs.findIndex((line) => /\[worker\] nguonc head imported=/.test(line));
+  assert.ok(firstSnapshot >= 0, 'a snapshot was built');
+  assert.ok(firstSnapshot < firstHead, 'the startup snapshot precedes the first cycle');
+  assert.ok(logs.some((line) => /\[worker\] postgres jit=off/.test(line)));
+  assert.ok(logLines(worker, /\[worker\] invalidate slugs=1 snapshot_ms=\d+ rebuild_ms=\d+/).length >= 1, 'case 3 invalidation measured');
+  // One at startup, one per invalidation and one at the end of each of the (at least) three cycles.
+  const invalidations = logLines(worker, /\[worker\] invalidate slugs=/).length;
+  assert.ok(logLines(worker, /\[worker\] list snapshot gen=/).length >= 1 + invalidations + 3);
+  assert.deepEqual(logLines(worker, /list snapshot failed|temp key was missing/), []);
 });
 
 cycleTest('the worker survives every cycle and stops cleanly on SIGTERM', async () => {

@@ -253,4 +253,5 @@ A single file can also be piped: `docker exec -i -w /app blueflare-worker node
 row; dry run by default, `--apply`).
 
 **Undo scripts write to the database only.** Invalidate the printed slugs afterwards (Valkey
-keys and Next render tags, as the worker does), or readers keep the old page.
+keys and Next render tags, as the worker does), or readers keep the old page. Restored or moved rows join the
+list pages at the worker's next list snapshot (end of the next cycle, [SYNC.md](SYNC.md#invalidation)).

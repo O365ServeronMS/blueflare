@@ -4,12 +4,20 @@ import { deadImageHosts } from './imageHostRegistry.js';
 import { config } from './config.js';
 import { mergeRatings } from './ratings.js';
 import {
-  RATING_GROUP_SQL,
-  RATING_SCORE_SQL,
+  LIST_ORDER_SQL,
+  LIST_TYPE_FILTERS,
+  RATING_ORDER_SQL,
   RATING_SORT_TYPES,
   RATING_SOURCE_SQL,
-  RATING_VALUE_SQL
+  RATING_VALUE_SQL,
+  ratingPickedSql
 } from './ratingSort.js';
+import {
+  listSnapshotName,
+  ratingSnapshotName,
+  readSnapshotPage,
+  searchSnapshotPage
+} from './listSnapshot.js';
 import {
   normalizeAllowedImageSourceUrl,
   sanitizeMovieImageSources
@@ -1081,10 +1089,15 @@ export async function reviewsForMovie(movieId) {
   return result.rows;
 }
 
-/** Canonical slug, provider slug or merge alias to the catalog row id. */
+/** Canonical slug, provider slug or merge alias to the catalog row id; same precedence as findMovie. */
 export async function findMovieIdBySlug(slug) {
-  const found = await findMovie(slug);
-  return found ? found.movie.id : null;
+  const direct = await pool.query(FIND_MOVIE_ID_SQL, [slug]);
+  if (direct.rows[0]) return direct.rows[0].id;
+  const aliased = await pool.query(
+    "SELECT m.id FROM movie_slug_aliases a JOIN movies m ON m.id=a.movie_id WHERE a.slug=$1 AND m.catalog_state='ready'",
+    [slug]
+  );
+  return aliased.rows[0]?.id || null;
 }
 
 /**
@@ -1215,16 +1228,18 @@ export async function listPersonMovies(personId, options = {}) {
   }
 
   // Two equijoins instead of one OR join so each keeps its index: provider
-  // identities (tmdb_id) and cast-verified matches on rows that have none.
+  // identities (tmdb_id) and cast-verified matches on rows that have none. Only narrow columns
+  // travel through the dedupe and sort; the full row is joined for the page alone.
+  const narrow = 'm.id, m.tmdb_season_number, m.catalog_sort_at, m.year, m.canonical_slug';
   const hits =
     'WITH joined AS (' +
-    '  SELECT c.media_type AS credit_media_type, c.tmdb_id AS credit_tmdb_id, m.* FROM movie_credits c ' +
+    '  SELECT c.media_type AS credit_media_type, c.tmdb_id AS credit_tmdb_id, ' + narrow + ' FROM movie_credits c ' +
     '  JOIN movies m ON m.tmdb_id=c.tmdb_id AND m.tmdb_media_type=c.media_type ' +
     '  WHERE c.person_id=$1' + roleFilter +
     "    AND m.catalog_state='ready' AND m.canonical_slug<>'' " +
     '    AND ' + imagePresent('m') + ' AND ' + playableSourceExists('m') +
     '  UNION ALL ' +
-    '  SELECT c.media_type, c.tmdb_id, m.* FROM movie_credits c ' +
+    '  SELECT c.media_type, c.tmdb_id, ' + narrow + ' FROM movie_credits c ' +
     "  JOIN movies m ON m.tmdb_match_status='verified' AND m.tmdb_id IS NULL " +
     '    AND m.tmdb_match_id=c.tmdb_id AND m.tmdb_match_media_type=c.media_type ' +
     '  WHERE c.person_id=$1' + roleFilter +
@@ -1236,24 +1251,31 @@ export async function listPersonMovies(personId, options = {}) {
     '    catalog_sort_at DESC NULLS LAST' +
     ') ';
 
-  const count = await pool.query(hits + 'SELECT count(*)::integer AS count FROM hits', values);
-  const totalItems = count.rows[0]?.count || 0;
-  const totalPages = Math.max(1, Math.ceil(totalItems / limit));
-  const page = Math.min(requestedPage, totalPages);
-
-  const pageValues = [...values, limit, (page - 1) * limit];
-  const rows = await pool.query(
-    hits + 'SELECT * FROM hits ORDER BY catalog_sort_at DESC NULLS LAST, year DESC NULLS LAST, canonical_slug ASC ' +
-    'LIMIT $' + (values.length + 1) + ' OFFSET $' + (values.length + 2),
-    pageValues
+  // The page query carries the total (count(*) OVER ()), so a normal page is one query; only a
+  // page past the end counts again, then serves the last page (listByRating does the same).
+  const pageAt = (pageNumber) => pool.query(
+    hits + ', paged AS (SELECT credit_media_type, credit_tmdb_id, id, catalog_sort_at, year, canonical_slug, ' +
+    'count(*) OVER () AS person_total FROM hits ORDER BY ' + LIST_ORDER_SQL +
+    ' LIMIT $' + (values.length + 1) + ' OFFSET $' + (values.length + 2) + ') ' +
+    'SELECT paged.credit_media_type, paged.credit_tmdb_id, m.*, paged.person_total FROM paged JOIN movies m ON m.id = paged.id ' +
+    'ORDER BY paged.catalog_sort_at DESC NULLS LAST, paged.year DESC NULLS LAST, paged.canonical_slug ASC',
+    [...values, limit, (pageNumber - 1) * limit]
   );
-  return {
-    rows: rows.rows,
-    page,
-    limit,
-    totalItems,
-    totalPages
-  };
+  let page = requestedPage;
+  let result = await pageAt(page);
+  let totalItems = result.rows.length ? Number(result.rows[0].person_total) : null;
+  if (totalItems === null) {
+    const count = await pool.query(hits + 'SELECT count(*)::integer AS count FROM hits', values);
+    totalItems = count.rows[0]?.count || 0;
+    const lastPage = Math.max(1, Math.ceil(totalItems / limit));
+    if (page > lastPage) {
+      page = lastPage;
+      if (totalItems > 0) result = await pageAt(page);
+    }
+  }
+  const totalPages = Math.max(1, Math.ceil(totalItems / limit));
+  const rows = result.rows.map(({ person_total: _total, ...row }) => row);
+  return { rows, page, limit, totalItems, totalPages };
 }
 
 export async function recordTmdbImageFallback(movieId, match) {
@@ -1720,12 +1742,29 @@ function addListFilter(filters, values, sql, value) {
   filters.push(sql.replace('?', '$' + values.length));
 }
 
-const LIST_TYPE_FILTERS = {
-  'phim-le': ['media_type', 'movie'],
-  'phim-bo': ['display_type', 'series'],
-  'hoat-hinh': ['display_type', 'hoathinh'],
-  'tv-shows': ['display_type', 'tvshows']
-};
+/**
+ * Ready rows for snapshot ids, in snapshot order. A row hidden or deleted since the build is
+ * dropped, so a page can miss a card until the next build.
+ */
+async function readyRowsInOrder(ids, extraColumns = '') {
+  if (!ids.length) return [];
+  const result = await pool.query(
+    'SELECT *' + extraColumns + " FROM movies WHERE id = ANY($1::uuid[]) AND catalog_state = 'ready'",
+    [ids]
+  );
+  const byId = new Map(result.rows.map((row) => [row.id, row]));
+  return ids.map((id) => byId.get(id)).filter(Boolean);
+}
+
+async function snapshotResult(snapshot, limit, extraColumns) {
+  return {
+    rows: await readyRowsInOrder(snapshot.ids, extraColumns),
+    page: snapshot.page,
+    limit,
+    totalItems: snapshot.totalItems,
+    totalPages: snapshot.totalPages
+  };
+}
 
 export async function listCanonical(options = {}) {
   const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
@@ -1735,6 +1774,13 @@ export async function listCanonical(options = {}) {
 
   // Own keys only: `type` comes from the URL, and `constructor`/`__proto__` are inherited.
   const mappedType = Object.hasOwn(LIST_TYPE_FILTERS, options.type) ? LIST_TYPE_FILTERS[options.type] : undefined;
+  if (!options.includePlayable) {
+    // The order snapshot (listSnapshot.js) answers when it can; null means run the SQL below.
+    let snapshot = null;
+    if (!options.keyword) snapshot = await readSnapshotPage(listSnapshotName(options.type), requestedPage, limit);
+    else if (!mappedType) snapshot = searchSnapshotPage(normalizeTitle(options.keyword), requestedPage, limit);
+    if (snapshot) return snapshotResult(snapshot, limit, '');
+  }
   if (mappedType) {
     addListFilter(filters, values, mappedType[0] + ' = ?', mappedType[1]);
   }
@@ -1770,7 +1816,7 @@ export async function listCanonical(options = {}) {
 
   const rows = await pool.query(
     select + where +
-    ' ORDER BY catalog_sort_at DESC NULLS LAST, year DESC NULLS LAST, canonical_slug ASC ' +
+    ' ORDER BY ' + LIST_ORDER_SQL + ' ' +
     'LIMIT $' + (values.length + 1) + ' OFFSET $' + (values.length + 2),
     queryValues
   );
@@ -1790,20 +1836,17 @@ export async function listByRating(options = {}) {
   }
   const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
   const limit = Math.min(64, Math.max(1, Number(options.limit) || 24));
-  const [column, value] = LIST_TYPE_FILTERS[options.type];
+  const ratingColumns = ', ' + RATING_SOURCE_SQL + ' AS rating_source, ' + RATING_VALUE_SQL + ' AS rating_value';
+  const snapshot = await readSnapshotPage(ratingSnapshotName(options.type), requestedPage, limit);
+  if (snapshot) return snapshotResult(snapshot, limit, ratingColumns);
+  const value = LIST_TYPE_FILTERS[options.type][1];
   // Rank on narrow rows and join the full row for the page only: sorting whole movie rows spilled
   // ~30 MB to disk per request on the live catalog (2026-12-13). The page query also carries the
   // total (count(*) OVER ()), so a normal page costs one scan; only a page past the end counts again.
-  const picked =
-    'WITH scored AS (SELECT id, catalog_sort_at, canonical_slug, tmdb_season_number, ' +
-    RATING_SCORE_SQL + ' AS rating_score, ' + RATING_GROUP_SQL + ' AS rating_group ' +
-    "FROM movies WHERE catalog_state = 'ready' AND " + column + ' = $1), ' +
-    'picked AS (SELECT DISTINCT ON (rating_group) id, rating_score, catalog_sort_at, canonical_slug ' +
-    'FROM scored WHERE rating_score IS NOT NULL ' +
-    'ORDER BY rating_group, tmdb_season_number ASC NULLS FIRST, id ASC) ';
+  const picked = ratingPickedSql(options.type);
   const pageAt = (pageNumber) => pool.query(
     picked + ', ranked AS (SELECT id, rating_score, count(*) OVER () AS rating_total FROM picked ' +
-    'ORDER BY rating_score DESC, catalog_sort_at DESC NULLS LAST, canonical_slug ASC LIMIT $2 OFFSET $3) ' +
+    'ORDER BY ' + RATING_ORDER_SQL + ' LIMIT $2 OFFSET $3) ' +
     'SELECT movies.*, ranked.rating_total, ' + RATING_SOURCE_SQL + ' AS rating_source, ' +
     RATING_VALUE_SQL + ' AS rating_value FROM ranked JOIN movies ON movies.id = ranked.id ' +
     'ORDER BY ranked.rating_score DESC, movies.catalog_sort_at DESC NULLS LAST, movies.canonical_slug ASC',
@@ -1961,16 +2004,26 @@ export async function withHeroTrendingRefreshLock(callback) {
   }
 }
 
-export async function findMovie(slug) {
-  const movieResult = await pool.query(
-    'SELECT m.*, (m.canonical_slug=$1) AS canonical_slug_match, ' +
+/**
+ * The best ready row for a canonical or provider slug. Candidates come from two index lookups
+ * (canonical_slug, and the (provider, provider_slug) key by skip scan): the former
+ * `canonical_slug=$1 OR EXISTS (...)` filter scanned the whole table (47 ms vs 0.25 ms, 2026-12-14).
+ */
+function movieBySlugSql(columns) {
+  return 'WITH candidates AS (SELECT id FROM movies WHERE canonical_slug=$1 ' +
+    'UNION SELECT movie_id FROM movie_provider_sources WHERE provider_slug=$1) ' +
+    'SELECT ' + columns + ', (m.canonical_slug=$1) AS canonical_slug_match, ' +
     'EXISTS (SELECT 1 FROM movie_provider_sources t WHERE t.movie_id=m.id AND t.provider_slug=$1 ' +
-    "AND t.metadata->>'tmdb_season' = m.tmdb_season_number::text) AS season_match FROM movies m " +
-    "WHERE m.catalog_state='ready' AND (m.canonical_slug=$1 OR EXISTS " +
-    '(SELECT 1 FROM movie_provider_sources s WHERE s.movie_id=m.id AND s.provider_slug=$1)) ' +
-    'ORDER BY season_match DESC, canonical_slug_match DESC, m.catalog_sort_at DESC NULLS LAST, m.canonical_slug ASC LIMIT 1',
-    [slug]
-  );
+    "AND t.metadata->>'tmdb_season' = m.tmdb_season_number::text) AS season_match " +
+    "FROM candidates c JOIN movies m ON m.id=c.id WHERE m.catalog_state='ready' " +
+    'ORDER BY season_match DESC, canonical_slug_match DESC, m.catalog_sort_at DESC NULLS LAST, m.canonical_slug ASC LIMIT 1';
+}
+
+export const FIND_MOVIE_SQL = movieBySlugSql('m.*');
+export const FIND_MOVIE_ID_SQL = movieBySlugSql('m.id');
+
+export async function findMovie(slug) {
+  const movieResult = await pool.query(FIND_MOVIE_SQL, [slug]);
   let movie = movieResult.rows[0];
   if (!movie) {
     const aliased = await pool.query(

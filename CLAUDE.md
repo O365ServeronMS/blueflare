@@ -29,7 +29,7 @@ Seven compose services. Two of them sit at `Exited (0)` or idle by design:
 | `api` | catalog API + image cache origin, `127.0.0.1:3200`; runs migrations at boot (so does `worker`, under one advisory lock) |
 | `worker` | provider sync cycle, enrichment, identity passes, AI match loop, catalog audit, prewarm |
 | `postgres` | canonical metadata, volume `postgres-data` |
-| `valkey` | JSON response cache, `allkeys-lru`, capped |
+| `valkey` | JSON response cache and the list-order snapshot (`catalog:snapshot:*`, [backend/ARCHITECTURE.md](backend/ARCHITECTURE.md#cache)); `allkeys-lru`, capped |
 | `image-cache-init` | one-shot `mkdir`+`chown` of the image cache dir, then `Exited (0)` |
 | `backup` | offsite dump when the `BACKUP_S3_*` endpoint and keys are set (`BACKUP_ENABLED=false` pauses it); idles otherwise |
 

@@ -30,12 +30,14 @@ and exits the worker ([OBSERVABILITY.md](OBSERVABILITY.md#worker-exit-and-host-s
    search for rows with neither artwork nor `tmdb_id`).
 6. **Provider ids pass** (`providerIdentitySync.js`, [IDENTITY.md](IDENTITY.md#provider-tmdbimdb-ids)).
 7. **Duplicate merge** (`reconcileDuplicates`).
-8. **Invalidation #1** for every slug changed by steps 1-7, plus the home precompute.
+8. **Invalidation #1** for every slug changed by steps 1-7 (list snapshot, keys, rebuild, tags).
 9. **Enrichment**: MDBList ratings, TMDB id lookup, recommendations, credits, reviews,
    cast-verified match, AI match (only when `TMDB_MATCH_AI_LOOP=false`), identity promotion
    (`TMDB_IDENTITY_MODE=apply`), season inference, lookup-id correction, MDBList backfill.
 10. **Invalidation #2** for the slugs step 9 changed.
-11. **Image prewarm**.
+11. **List snapshot**, always, in a `finally` around steps 1-10: it also runs when a pass without
+    its own catch ended the cycle early, and never replaces that pass's error.
+12. **Image prewarm**.
 
 Before each cycle, outside `catalogLock`, `refreshHeroTrendingIfDue` rebuilds the hero list when
 the last refresh is older than `HERO_TRENDING_REFRESH_MS` (1 h). Separate loops in the same
@@ -135,13 +137,32 @@ is empty.
 
 ## Invalidation
 
-`invalidateForSlugs` drops, for the changed slugs: `home`, list pages 1..`INVALIDATE_PAGE_DEPTH`
-of every type (plus `list-rating:<type>:1..INVALIDATE_PAGE_DEPTH` for the sortable types `phim-le`/`phim-bo`/`tv-shows` that are in `INVALIDATE_LIST_TYPES`),
-`movie:<slug>`, `recommendations:<slug>`, `reviews:<slug>:{1..4}:{2,10}`
-(the page sizes clients request; deeper pages expire on the 60 s TTL). Then it rebuilds the home
-payload and sends the matching Next render tags to `/api/internal/revalidate` in sequential
-batches of at most 32. The frontend
-replays each batch to every worker process (root `CLAUDE.md`, Caching and revalidation).
+`invalidateForSlugs` (`src/invalidation.js`) runs these steps in order:
+
+0. **Drop the per-movie keys** of the changed slugs: `movie:<slug>`, `recommendations:<slug>`,
+   `reviews:<slug>:{1..4}:{2,10}` (the page sizes clients request; deeper pages expire on the 60 s
+   TTL). They do not depend on the list order, so they go before the wait in step 1, which a
+   shutdown could otherwise cut short.
+1. **List snapshot** (`requestSnapshotBuild`, [ARCHITECTURE.md](ARCHITECTURE.md#cache)): a build
+   that *starts after* the call, so it sees the change. One build per process at a time; requests
+   that arrive while one runs share the next. In `syncCycle` the gap is 0; the AI match loop and the
+   catalog audit (both outside `catalogLock`) ask for at most one build per 30 s. When that build
+   fails or is refused, the stored snapshot predates the change, so its `catalog:snapshot:meta` is
+   deleted: lists and search run SQL until the next good build instead of caching the old order.
+2. **Drop** the page keys: `home` and list pages 1..`INVALIDATE_PAGE_DEPTH` of every type (plus
+   `list-rating:<type>:1..INVALIDATE_PAGE_DEPTH` for the sortable types `phim-le`/`phim-bo`/`tv-shows`
+   that are in `INVALIDATE_LIST_TYPES`).
+3. **Rebuild** home and those list and `list-rating` pages (the same helper as the image prewarm,
+   at depth `INVALIDATE_PAGE_DEPTH` instead of `IMAGE_PREWARM_PAGE_DEPTH`).
+4. **Revalidate** the matching Next render tags through `/api/internal/revalidate` in sequential
+   batches of at most 32; the re-render finds the API warm. The frontend replays each batch to
+   every worker process (root `CLAUDE.md`, Caching and revalidation).
+
+A failing step 1 or 3 is logged and the other steps still run. The snapshot is also built once in
+the worker's startup (after `migrate()`, before the loops start) and at the end of every cycle;
+`scripts/catalog-audit-apply.mjs` and `tools/split-kk-seasons.mjs` build it before their own
+invalidation. Undo scripts that do not touch Valkey rely on the end-of-cycle build and the 50 min
+age limit of the read path.
 
 ## Images
 
@@ -160,9 +181,10 @@ replays each batch to every worker process (root `CLAUDE.md`, Caching and revali
 
 ### Prewarm (worker, end of every cycle)
 
-`prewarm.js` reads the same home/list viewmodels the API serves (including the `sort=rating` pages), extracts the asset URLs the
+The worker first builds any missing home/list/rating payloads through `getOrBuild` (`warmCatalogPayloads`,
+`invalidation.js`). `prewarm.js` then reads those viewmodels (including the `sort=rating` pages), extracts the asset URLs the
 next visitor will request, and asks the API over the Docker network to build any missing.
-It never writes the cache; it reads it only to skip existing entries. It stands down below
+It never writes the image cache; it reads it only to skip existing entries. It stands down below
 `IMAGE_PREWARM_MIN_FREE_BYTES` of free disk.
 
 ### Sweep (api, hourly)

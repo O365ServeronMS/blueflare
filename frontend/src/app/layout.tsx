@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Be_Vietnam_Pro } from "next/font/google";
 import { GlobalNav } from "@/components/GlobalNav";
+import { ScoreIconSprite } from "@/components/ScoreBadges";
 import { ImageFallbackHandler } from "@/src/app/image-fallback-handler";
 import { readFrontendFeatures } from "@/lib/features";
 import "@/src/styles/globals.css";
@@ -44,6 +45,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
         <GlobalNav featureSearch={features.searchSuggest} featureLocalLibrary={features.localLibrary} />
         <ImageFallbackHandler />
         <main>{children}</main>
+        <ScoreIconSprite />
       </body>
     </html>
   );

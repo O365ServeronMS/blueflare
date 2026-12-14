@@ -13,6 +13,7 @@ rollback ([OPERATIONS.md](OPERATIONS.md)). All checks below are read-only. Never
 | site down, 5xx, slow | `curl -s 127.0.0.1:3200/api/health`, `docker ps -a --filter name=blueflare-` | skill `prod-health`; agent `prod-investigator` for host CPU steal/RAM/kernel stalls ([runbook](#worker-exit-and-host-stall-response)) |
 | `/api/health` 503 / worker stale | heartbeat `status`, `failure_streak`, `ageMs` in `/api/health` | `docker logs --since 1h blueflare-worker`, then the [runbook](#worker-exit-and-host-stall-response) |
 | a page shows wrong or old data | `curl 127.0.0.1:3200/api/movie/<slug>` vs the page; `x-blueflare-cache` header | skill `db-query` (one movie + sources); if the API is right, Next tags/Cloudflare ([CLOUDFLARE.md](../infra/CLOUDFLARE.md)) |
+| a list or search page misses a new title, or lists/search got slow | snapshot age: `docker exec blueflare-valkey valkey-cli GET catalog:snapshot:meta` (`builtAt` is ms since epoch) | `list snapshot` lines in the worker log; rebuild by hand below ([ARCHITECTURE.md](ARCHITECTURE.md#cache)) |
 | a title vanished | stale-source hard delete or audit hide: grep worker logs for the slug | `catalog_state`, `catalog_audit_actions`, `movie_slug_aliases` via `db-query` |
 | wrong TMDB identity / poster / cast | `tmdb_identity_changes` for the row | [IDENTITY.md](IDENTITY.md#scripts) report/undo; agent `identity-sampler` for a sample |
 | a sync step fails every cycle | the warn line below and its first occurrence | agent `bug-hunter` with the excerpt (it pins a failing test) |
@@ -37,6 +38,12 @@ links; a unique-index violation in an upsert repeating every cycle.
   `x-blueflare-metrics: $METRICS_TOKEN`; 404 while the token is empty; reset on api restart.
   `IMAGE-BUILD` dominating `IMAGE-DISK-HIT` is normal (Cloudflare holds images a year, the origin
   sees each once); judge the image cache by the prewarm line.
+- List order snapshot: `catalog:snapshot:meta` holds `{gen, builtAt, counts, searchHash}`;
+  `valkey-cli LLEN catalog:snapshot:list:phim-le` must equal `counts["list:phim-le"]`. A missing or stale
+  snapshot only costs speed (lists and search run SQL). Rebuild by hand, on request only (it writes
+  Valkey): `docker exec blueflare-worker node --input-type=module -e "const s = await
+  import('./src/listSnapshot.js'); console.log(await s.buildListSnapshots()); process.exit(0)"`.
+  The `api` reloads its search index within 5 s.
 - Header `x-blueflare-cache`: `VALKEY-HIT`, `VALKEY-STALE-SERVED`, `VALKEY-HIT-AFTER-LOCK`,
   `VALKEY-REFRESH` or `POSTGRES`.
 - Cloudflare: track `CF-Cache-Status`/`Age` separately for static assets, HTML, catalog JSON and
@@ -64,6 +71,13 @@ links; a unique-index violation in an upsert repeating every cycle.
 | `[worker] duplicate merge ok <drop> => <keep> …`, `… merged=… skipped=… remaining=… ambiguous=…` | merge applied / cycle summary | |
 | `[worker] ALERT duplicate merge …` (warn) | failed/stale merges, ambiguous pairs, `remaining` > `MERGE_ALERT_PENDING`, or 3 cycles without progress | any |
 | `[worker] resource invalidation changed=N home precomputed` / `no canonical changes; existing cache remains active` (warn) | invalidation #1 | |
+| `[worker] invalidate slugs=N snapshot_ms=… rebuild_ms=…` | one `invalidateForSlugs` call, in or outside the cycle: time waiting for the list snapshot, time rebuilding home and list pages | `snapshot_ms` above ~30 000 from the AI loop is its 30 s gap; otherwise a slow build |
+| `[worker] list snapshot gen=… ms=… counts=list:phim-moi-cap-nhat=…,…` | list order snapshot swapped in ([ARCHITECTURE.md](ARCHITECTURE.md#cache)); `gen` is its read time in µs; `[script]` instead of `[worker]` when a catalog script built it | `ms` above a few seconds |
+| `[worker] list snapshot gen=… ms=… skipped: a newer snapshot is already stored` | another build (script or loop) stored a newer read; nothing to do | |
+| `[worker] list snapshot gen=… ms=… skipped: a temp key was missing …` (warn) / `[worker] list snapshot failed: <msg>` (warn) | a build was refused or failed; the stored snapshot stays, reads fall back to SQL once it is 50 min old | repeated: Valkey memory (`evicted_keys`) or PostgreSQL trouble |
+| `[worker] list snapshot before invalidation failed` / `after cycle failed` / `invalidation rebuild failed` (warn) | a step of invalidation or the end-of-cycle build threw; the rest ran | repeated |
+| `[worker] list snapshot not refreshed before invalidation; …` / `list snapshot discard failed` (warn) | the build an invalidation waited for failed or was refused, so the snapshot meta was dropped: lists and search run SQL until the next good build | repeated: see the `list snapshot failed` / `skipped` lines |
+| `[worker] postgres jit=off` / `[api] postgres jit=off` | boot check of the pool's `-c jit=off`; a warn with another value means `DATABASE_URL` carries `?options=` that overrides it | any value but `off` |
 | `[worker] mdblist ratings …`, `[worker] mdblist backfill …` | ratings passes, budget `reserved`/`spent` | `… pass failed` |
 | `[worker] tmdb recommendations\|credits\|reviews checked=… ok=… empty=… not_found=… error=…` | enrichment (`error=` is a counter) | `error` high, or `… pass failed` |
 | `[worker] tmdb match checked=…` | cast-verified match | |
@@ -102,6 +116,8 @@ links; a unique-index violation in an upsert repeating every cycle.
 | --- | --- | --- |
 | `[api] image cache sweep files=… bytes=… evicted=… freedBytes=… tmpRemoved=…` | hourly sweep, normally `evicted=0` | `tmpRemoved` > 0: image builds crash between write and rename |
 | `[api] request failed` (error) | an unhandled request error | any |
+| `[api]` or `[worker] list snapshot stale gen=… age=…s → SQL` (warn) | the list snapshot (or the search index loaded from it) is older than 50 min; lists and search run SQL until the next build. Once per `gen` | the worker is not completing cycles |
+| `[api] search index refresh failed: …` (warn) | the 5 s search-index poller threw | repeated |
 | `[auth] rate-limit store unavailable, using memory counters` | Valkey down; limits per process | beyond the 5 s backoff |
 | `[backup] dump … / offsite s3://… / prune local … / prune remote …` | one backup cycle | `upload failed`: the dump is only on the VPS; the daemon logs `backup cycle failed; retrying next interval` and keeps running (only `--once` exits non-zero) |
 

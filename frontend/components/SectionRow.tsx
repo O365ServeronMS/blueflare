@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import type { MovieCard as MovieCardType } from "@/lib/types";
+import type { CardView } from "@/lib/types";
 import { getRailSlideTarget, type RailDirection } from "@/lib/rail-motion";
 import { MovieCard } from "@/components/MovieCard";
 
@@ -22,7 +22,8 @@ export function SectionRow({
 }: {
   title: string;
   href?: string;
-  items: MovieCardType[];
+  /** Display-only cards; build them with `toCardViews` (lib/catalog.ts). */
+  items: CardView[];
   returnTo?: string;
   spotlight?: boolean;
   itemLimit?: number;

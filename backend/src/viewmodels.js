@@ -23,6 +23,8 @@ import { creditIdentity, normalizeCreditRole } from './people.js';
 import { orderReviews, reviewCard } from './reviewOrder.js';
 
 export const DETAIL_REVIEW_COUNT = 2;
+// Valkey TTL of the home and list payloads, for the API and the worker's rebuilds alike.
+export const CATALOG_PAGE_TTL_SECONDS = 300;
 const REVIEWS_MAX_LIMIT = 20;
 const REVIEWS_DEFAULT_LIMIT = 10;
 

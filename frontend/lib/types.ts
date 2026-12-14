@@ -31,6 +31,18 @@ export type MovieCard = {
   sortRating?: { source: "imdb" | "tmdb"; value: number };
 };
 
+/**
+ * The card fields `components/MovieCard` reads. Rails and grids that only display
+ * a card get this shape (`toCardView` in lib/catalog.ts) so the RSC payload does
+ * not carry ids, labels or synopses nobody renders. Anything that stores a card
+ * (favorites, history, the account card cache) needs the full `MovieCard`.
+ * `imdbRating` stands in for `imdb.rating`: normalizeCard sets both to one value.
+ */
+export type CardView = Pick<
+  MovieCard,
+  "name" | "slug" | "thumb" | "poster" | "year" | "quality" | "episodeCurrent" | "imdbRating" | "tomatometer" | "audienceScore" | "sortRating"
+>;
+
 export type Episode = {
   name: string;
   slug?: string;

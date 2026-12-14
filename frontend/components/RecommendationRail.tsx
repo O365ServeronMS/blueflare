@@ -1,4 +1,5 @@
 import { SectionRow } from "@/components/SectionRow";
+import { toCardViews } from "@/lib/catalog";
 import { getRecommendationsServer } from "@/lib/catalog-server";
 import type { MovieCard } from "@/lib/types";
 
@@ -11,5 +12,6 @@ export async function RecommendationRail({ slug, returnTo }: { slug: string; ret
     return null;
   }
   if (!items.length) return null;
-  return <SectionRow title="Có thể bạn cũng thích" items={items} returnTo={returnTo} />;
+  // SectionRow shows at most 16 (its default itemLimit) and only the display fields.
+  return <SectionRow title="Có thể bạn cũng thích" items={toCardViews(items, 16)} returnTo={returnTo} />;
 }

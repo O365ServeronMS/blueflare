@@ -9,7 +9,7 @@ import { config } from './config.js';
 import { mapLimit } from './concurrency.js';
 import { syncTmdbReviews } from './tmdbReviewsSync.js';
 import { refreshTmdbCredits } from './tmdbCreditsSync.js';
-import { closeDatabase, migrate } from './db.js';
+import { closeDatabase, logPostgresJit, migrate } from './db.js';
 import { revalidateFrontend } from './frontendRevalidation.js';
 import { normalizeKkphim, normalizeNguonc } from './normalize.js';
 import { collectHeroTrending } from './heroTrending.js';
@@ -103,13 +103,38 @@ import {
   searchTmdbIdByTitle,
   searchTmdbImagesByTitle
 } from './tmdb.js';
-import { buildHome, buildList } from './viewmodels.js';
-import { reviewsInvalidationKeys } from './reviewOrder.js';
-import { RATING_SORT, RATING_SORT_TYPES, ratingListCacheKey, ratingListInvalidationKeys } from './ratingSort.js';
+import { buildHome, buildList, CATALOG_PAGE_TTL_SECONDS } from './viewmodels.js';
+import { createInvalidator, runWithSnapshotAfter, warmCatalogPayloads } from './invalidation.js';
+import { discardSnapshotMeta, requestSnapshotBuild } from './listSnapshot.js';
 import { runWorkerLoop } from './workerLoop.js';
 
 const providers = [new NguoncProvider(), new KkphimProvider()];
 let stopping = false;
+// Off-cycle callers (AI match loop, catalog audit) rebuild the list snapshot at most this often.
+const OFF_CYCLE_SNAPSHOT_GAP_MS = 30000;
+
+const warmCatalog = (depth) => warmCatalogPayloads({
+  getOrBuild,
+  buildHome,
+  buildList,
+  listTypes: config.invalidateListTypes,
+  depth,
+  ttl: CATALOG_PAGE_TTL_SECONDS
+});
+
+/**
+ * Drop every cached response and render tag a set of changed movies can appear in, after a fresh
+ * list snapshot, and rebuild home and the first list pages (src/invalidation.js). Shared by
+ * provider sync, the rating passes and both off-cycle loops.
+ */
+const invalidateForSlugs = createInvalidator({
+  requestSnapshotBuild,
+  discardSnapshot: () => discardSnapshotMeta(),
+  invalidateResponseKeys,
+  warm: warmCatalog,
+  revalidateFrontend,
+  settings: { listTypes: config.invalidateListTypes, depth: config.invalidatePageDepth }
+});
 let lastBackfillRunAt = 0;
 let lastMdblistBackfillRunAt = 0;
 let mdblistBackfillResetDone = false;
@@ -377,7 +402,7 @@ async function refreshHeroTrendingIfDue() {
         await replaceHeroTrendingSnapshot(matches, { candidateCount: candidateIds.length });
         await invalidateResponseKeys(['home']);
         await revalidateFrontend(['home']);
-        await getOrBuild('home', buildHome, { ttl: config.responseCacheTtlSeconds });
+        await getOrBuild('home', buildHome, { ttl: CATALOG_PAGE_TTL_SECONDS });
         console.log('[worker] hero trending refreshed candidates=' + candidateIds.length + ' matched=' + matches.length);
       } catch (error) {
         await recordHeroTrendingRefreshFailure(error, {
@@ -686,27 +711,9 @@ async function refreshTmdbMatches() {
  */
 async function prewarmHotImages() {
   if (!config.imagePrewarmEnabled) return;
-  const payloads = [];
+  let payloads;
   try {
-    payloads.push((await getOrBuild('home', buildHome, { ttl: config.responseCacheTtlSeconds })).data);
-    for (const type of config.invalidateListTypes) {
-      for (let currentPage = 1; currentPage <= config.imagePrewarmPageDepth; currentPage += 1) {
-        const key = 'list:' + type + ':' + currentPage;
-        const result = await getOrBuild(key, () => buildList(type, currentPage), {
-          ttl: config.responseCacheTtlSeconds
-        });
-        payloads.push(result.data);
-      }
-    }
-    for (const type of RATING_SORT_TYPES) {
-      if (!config.invalidateListTypes.includes(type)) continue;
-      for (let currentPage = 1; currentPage <= config.imagePrewarmPageDepth; currentPage += 1) {
-        const result = await getOrBuild(ratingListCacheKey(type, currentPage), () => buildList(type, currentPage, RATING_SORT), {
-          ttl: config.responseCacheTtlSeconds
-        });
-        payloads.push(result.data);
-      }
-    }
+    payloads = await warmCatalog(config.imagePrewarmPageDepth);
   } catch (error) {
     console.warn('[worker] image prewarm could not read catalog payloads', error.message);
     return;
@@ -772,7 +779,14 @@ async function reconcileDuplicates() {
   return slugs;
 }
 
+// The list snapshot is built at the end of every cycle, also when a pass threw: several passes
+// have no catch, and a cycle cut short would otherwise leave the snapshot behind its changes.
 async function syncCycle() {
+  await runWithSnapshotAfter(syncCycleBody, requestSnapshotBuild);
+  if (!stopping) await prewarmHotImages();
+}
+
+async function syncCycleBody() {
   upsertIdentityGuard.resetBudget();
   const headResults = [];
   if (config.syncEnabled) {
@@ -903,36 +917,6 @@ async function syncCycle() {
       console.warn('[worker] rating invalidation failed', error.message);
     });
   }
-  if (!stopping) await prewarmHotImages();
-}
-
-/**
- * Drop every cached response and render tag a set of changed movies can appear
- * in, then rebuild the home payload.
- *
- * Shared by provider sync and both rating passes so there is one
- * definition of that fan-out. Note the list keys are intentionally not keyed by
- * which slugs changed: list pages are paginated windows over the whole catalog,
- * so a single changed row can move any of them.
- */
-async function invalidateForSlugs(changedSlugs) {
-  const keys = ['home'];
-  for (const type of config.invalidateListTypes) {
-    for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) keys.push('list:' + type + ':' + currentPage);
-  }
-  keys.push(...ratingListInvalidationKeys(config.invalidateListTypes, config.invalidatePageDepth));
-  for (const movieSlug of changedSlugs) keys.push('movie:' + movieSlug);
-  for (const movieSlug of changedSlugs) keys.push('recommendations:' + movieSlug);
-  // Drop the review pages clients actually request (limit 2 from the UI, 10 as the API default);
-  // deeper pages simply expire on their 60s TTL.
-  for (const movieSlug of changedSlugs) keys.push(...reviewsInvalidationKeys(movieSlug));
-  await invalidateResponseKeys(keys);
-  const tags = ['home', 'list'];
-  for (const type of config.invalidateListTypes) tags.push('list:' + type);
-  for (let currentPage = 1; currentPage <= config.invalidatePageDepth; currentPage += 1) tags.push('page:' + currentPage);
-  tags.push(...changedSlugs.map((movieSlug) => 'movie:' + movieSlug));
-  await revalidateFrontend([...new Set(tags)]);
-  await getOrBuild('home', buildHome, { ttl: config.responseCacheTtlSeconds });
 }
 
 /**
@@ -950,14 +934,14 @@ async function refreshMdblistRatings() {
   try {
     for (const bucket of config.mdblistRatingTypes) {
       if (bucket === 'trending') {
-        const home = await getOrBuild('home', buildHome, { ttl: config.responseCacheTtlSeconds });
+        const home = await getOrBuild('home', buildHome, { ttl: CATALOG_PAGE_TTL_SECONDS });
         sources.push({ bucket, payload: home.data });
         continue;
       }
       for (let currentPage = 1; currentPage <= config.mdblistPageDepth; currentPage += 1) {
         const key = 'list:' + bucket + ':' + currentPage;
         const result = await getOrBuild(key, () => buildList(bucket, currentPage), {
-          ttl: config.responseCacheTtlSeconds
+          ttl: CATALOG_PAGE_TTL_SECONDS
         });
         sources.push({ bucket, payload: result.data });
       }
@@ -1049,7 +1033,7 @@ function startTmdbMatchAiLoop() {
   if (aiLoop || !aiLoopEnabled(config)) return;
   aiLoop = runTmdbMatchAiLoop({
     signal: stopController.signal,
-    onChanged: (slugs) => invalidateForSlugs(slugs)
+    onChanged: (slugs) => invalidateForSlugs(slugs, { minGapMs: OFF_CYCLE_SNAPSHOT_GAP_MS })
   }).catch((error) => console.error('[worker] tmdb ai match loop stopped unexpectedly', error));
 }
 
@@ -1061,14 +1045,21 @@ function startCatalogAuditLoop() {
     signal: stopController.signal,
     providers: new Map(providers.map((provider) => [provider.name.toLowerCase(), provider])),
     upsert: upsertGuarded,
-    onChanged: (slugs) => invalidateForSlugs(slugs)
+    onChanged: (slugs) => invalidateForSlugs(slugs, { minGapMs: OFF_CYCLE_SNAPSHOT_GAP_MS })
   }).catch((error) => console.error('[worker] catalog audit loop stopped unexpectedly', error));
 }
 
 try {
   await runWorkerLoop({
     // The loop needs the migrated schema (ai_quota_ledger); it is started once, after the first successful migrate.
-    initialize: async () => { await migrate(); startTmdbMatchAiLoop(); startCatalogAuditLoop(); },
+    // The list snapshot is built before the loops start; requestSnapshotBuild never rejects.
+    initialize: async () => {
+      await migrate();
+      await logPostgresJit('worker');
+      await requestSnapshotBuild({ minGapMs: 0 });
+      startTmdbMatchAiLoop();
+      startCatalogAuditLoop();
+    },
     runCycle: async () => {
       await refreshHeroTrendingIfDue();
       if (!stopping) await catalogLock.run(syncCycle);

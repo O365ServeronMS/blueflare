@@ -1,5 +1,5 @@
 import { Play } from "lucide-react";
-import type { MovieCard as MovieCardType } from "@/lib/types";
+import type { CardView } from "@/lib/types";
 import { hrefWithReturnTo } from "@/lib/navigation";
 import { getDisplayRating } from "@/lib/utils";
 import { ScoreBadges } from "@/components/ScoreBadges";
@@ -16,7 +16,7 @@ function validHttpImage(value?: string) {
   }
 }
 
-function movieStatus(movie: MovieCardType) {
+function movieStatus(movie: CardView) {
   const episode = String(movie.episodeCurrent || "").trim();
   if (/trailer/i.test(episode)) return "TRAILER";
   const episodeMatch = episode.match(/t(?:ập|ap)\s*([0-9]+(?:\.[0-9]+)?)/i);
@@ -36,7 +36,8 @@ export function MovieCard({
   badge,
   href
 }: {
-  movie: MovieCardType;
+  /** Only the displayed fields; a full MovieCard fits too (see `CardView`). */
+  movie: CardView;
   compact?: boolean;
   headingLevel?: 2 | 3;
   priority?: boolean;
@@ -55,6 +56,9 @@ export function MovieCard({
   const primaryUrl = variant === "landscape" ? landscape || portrait : portrait || landscape;
   const fallbackUrl = variant === "landscape" ? portrait : landscape;
   const imageSrc = primaryUrl || LOCAL_IMAGE_PLACEHOLDER;
+  // Spread rather than `fetchPriority={undefined}`: a server-rendered grid would
+  // otherwise send `"fetchPriority":"$undefined"` per card in the RSC payload.
+  const priorityHint = priority ? { fetchPriority: "high" as const } : {};
   const displayRating = getDisplayRating(movie);
   const status = movieStatus(movie);
   const sortRating = movie.sortRating;
@@ -79,7 +83,7 @@ export function MovieCard({
             width={640}
             height={360}
             loading={priority ? "eager" : "lazy"}
-            fetchPriority={priority ? "high" : undefined}
+            {...priorityHint}
             decoding="async"
             data-movie-poster
             data-fallback-src={fallbackUrl || undefined}
@@ -117,7 +121,7 @@ export function MovieCard({
             width={400}
             height={600}
             loading={priority ? "eager" : "lazy"}
-            fetchPriority={priority ? "high" : undefined}
+            {...priorityHint}
             decoding="async"
             data-movie-poster
             data-fallback-src={fallbackUrl || undefined}

@@ -9,7 +9,7 @@ import {
   redisHealth
 } from './cache.js';
 import { config } from './config.js';
-import { closeDatabase, migrate, postgresHealth } from './db.js';
+import { closeDatabase, logPostgresJit, migrate, postgresHealth } from './db.js';
 import { formatSweepStats, sweepImageCache } from './imageCacheSweep.js';
 import { serveSignedImage } from './images.js';
 import { setLearnedDeadHosts } from './imageHostRegistry.js';
@@ -27,8 +27,10 @@ import {
   cardsCacheKey,
   parseCardSlugs,
   buildReviews,
+  CATALOG_PAGE_TTL_SECONDS,
   reviewsLimit
 } from './viewmodels.js';
+import { startSearchIndexPoller } from './listSnapshot.js';
 import { reviewsCacheKey } from './reviewOrder.js';
 import { listCacheKey, listSort } from './ratingSort.js';
 import { normalizeCreditRole } from './people.js';
@@ -214,7 +216,7 @@ async function route(request, response) {
   }
 
   if (url.pathname === '/api/home-data') {
-    await cachedJson(request, response, 'home', buildHome, 300);
+    await cachedJson(request, response, 'home', buildHome, CATALOG_PAGE_TTL_SECONDS);
     return;
   }
 
@@ -222,7 +224,7 @@ async function route(request, response) {
     const type = normalizeKeyPart(url.searchParams.get('type') || 'phim-moi-cap-nhat', 80) || 'phim-moi-cap-nhat';
     const currentPage = page(url.searchParams.get('page'));
     const sort = listSort(type, url.searchParams.get('sort'));
-    await cachedJson(request, response, listCacheKey(type, currentPage, sort), () => buildList(type, currentPage, sort), 300);
+    await cachedJson(request, response, listCacheKey(type, currentPage, sort), () => buildList(type, currentPage, sort), CATALOG_PAGE_TTL_SECONDS);
     return;
   }
 
@@ -344,6 +346,7 @@ async function route(request, response) {
 }
 
 await migrate();
+await logPostgresJit('api');
 
 const server = http.createServer((request, response) => {
   const started = Date.now();
@@ -413,6 +416,8 @@ function scheduleImageCacheSweep() {
 
 scheduleImageHostRegistry();
 scheduleImageCacheSweep();
+// Search in RAM from the worker's list snapshot (listSnapshot.js); SQL until it loads.
+startSearchIndexPoller();
 
 async function shutdown(signal) {
   console.log('[api] received ' + signal + ', shutting down');

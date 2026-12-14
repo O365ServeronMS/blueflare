@@ -28,6 +28,7 @@ product contracts the tests assert ([backend/API.md](backend/API.md), [frontend/
 | `scripts/e2e.sh [--update-snapshots] [--grep X] [--no-build]` | the E2E layer alone |
 | `node scripts/coverage-ratchet.mjs check\|update` | compare with / raise `coverage-baseline.json` |
 | `cd frontend && npx vitest run <file>` | one frontend file |
+| `node scripts/latency-bench.mjs [--compare old.json] [--skip-next]` | latency of the API (cold = `x-blueflare-cache: POSTGRES`, warm = `VALKEY-HIT`) and the Next pages against production; read-only GETs, sequential, ≤ 1000 requests, ≤ 3 min; report `~/.claude/reports/blueflare/latency-<ts>.{json,md}`. Not part of `verify.sh` |
 
 To run one backend DB file by hand, give it throwaway services (the kit starts its own `bf-test-*`
 containers when `TEST_DATABASE_URL`/`TEST_REDIS_URL` are unset, if MemAvailable allows):

@@ -47,6 +47,25 @@ connects to the provider. PostgreSQL and Valkey stay private to the Compose netw
 - Next server helpers (`lib/catalog-server.ts`) use tagged render-cache entries; the protected
   internal revalidation route expires only the affected tags.
 - Search is request-specific and never enters the public render cache.
+- **List order snapshot** (`listSnapshot.js`). The worker keeps the ordered ids of every list
+  (`catalog:snapshot:list:<type>`), every `sort=rating` list (`catalog:snapshot:rating:<type>`) and
+  the search columns (`catalog:snapshot:search:{ids,titles,origs}`, newline-joined) in Valkey, with
+  `catalog:snapshot:meta` = `{gen, builtAt, counts, searchHash}`. A build reads everything in one
+  `REPEATABLE READ` transaction and one Lua script swaps it in only when its `gen` (snapshot time
+  in µs) is newer than the stored one, after checking every temp key. These keys sit outside
+  `response:v*`, so a version bump keeps them. When builds happen: [SYNC.md](SYNC.md#invalidation).
+- A cache miss on `/api/list` (no keyword), `sort=rating` and the `phim-bo`/`hoat-hinh` home rails
+  reads one page of ids with `GET meta` + `LLEN` + `LRANGE` in one `MULTI`, then fetches those rows
+  by id (`catalog_state='ready'`; a row hidden since the build drops off its page until the next
+  one). It runs the old SQL instead when the meta is missing or unparseable, `builtAt` is older than
+  `SYNC_INTERVAL_MS` + the heartbeat TTL (50 min; one warning per `gen`), the list key is gone, or
+  Valkey errors. The `includePlayable` home rails always use SQL.
+- **Search in RAM** (`api` only). A poller (every 5 s) reloads the three search columns when
+  `searchHash` changes; `/api/search` filters them with `includes` in list order, which matches the
+  SQL `LIKE '%q%'` exactly because `normalizeTitle` leaves only letters, digits and spaces. A
+  missing or inconsistent snapshot drops the index (SQL); a Valkey error keeps it until it is too old.
+- PostgreSQL sessions from `src/db.js` run with `jit=off` (pool `options`); JIT cost 30–50 ms per
+  catalog query. `api` and `worker` log `postgres jit=<v>` at boot.
 - TTLs per route: [API.md](API.md); edge behaviour: [CLOUDFLARE.md](../infra/CLOUDFLARE.md).
 
 ## Accounts
@@ -97,5 +116,6 @@ everything marked irreplaceable here.
 | `tmdb_match_ai_runs` (028) | disposable at a cost | wiping reopens every title to the AI match (model spend) |
 | image cache `/data/images` | disposable | rebuilds from `image_assets`, prewarm refills it |
 | Valkey | disposable | rebuilt from PostgreSQL |
+| Valkey `catalog:snapshot:*` | disposable | the worker rebuilds it at start, on every invalidation and at the end of every cycle; reads fall back to SQL meanwhile |
 | frontend | stateless | |
 | 9router `9router-data` volume | outside this dump | own backup ([OPERATIONS.md](OPERATIONS.md#9router-stack)) |

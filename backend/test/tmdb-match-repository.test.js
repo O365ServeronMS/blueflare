@@ -10,7 +10,11 @@ import {
 function capture(rows = []) {
   const calls = [];
   const original = pool.query;
-  pool.query = async (sql, params) => { calls.push({ sql, params }); return { rows }; };
+  // Prepared statements arrive as one `{ name, text, values }` argument.
+  pool.query = async (sql, params) => {
+    calls.push(typeof sql === 'string' ? { sql, params } : { sql: sql.text, params: sql.values });
+    return { rows };
+  };
   return { calls, restore: () => { pool.query = original; } };
 }
 

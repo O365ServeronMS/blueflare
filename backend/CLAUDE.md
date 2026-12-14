@@ -120,6 +120,9 @@ Page 1 (2 reviews) rides along in `GET /api/movie/:slug`. Contract: [API.md](API
 - A migration that throws keeps `api` down and the worker in a restart loop. A rollback does not
   undo it, so the previous image must still work on the new schema. Use the local `new-migration`
   skill.
+- Prepared statements (`queryPrepared`, e.g. `CARD_COLUMNS`) fail on every pooled connection when a
+  column they select changes type or is dropped. Change such a column in two deploys: stop reading
+  it first, then migrate.
 - A new table goes into the data-store table in [ARCHITECTURE.md](ARCHITECTURE.md#data-stores).
 
 ## Checklists

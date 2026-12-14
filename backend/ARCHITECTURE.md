@@ -54,18 +54,25 @@ connects to the provider. PostgreSQL and Valkey stay private to the Compose netw
   `REPEATABLE READ` transaction and one Lua script swaps it in only when its `gen` (snapshot time
   in µs) is newer than the stored one, after checking every temp key. These keys sit outside
   `response:v*`, so a version bump keeps them. When builds happen: [SYNC.md](SYNC.md#invalidation).
-- A cache miss on `/api/list` (no keyword), `sort=rating` and the `phim-bo`/`hoat-hinh` home rails
-  reads one page of ids with `GET meta` + `LLEN` + `LRANGE` in one `MULTI`, then fetches those rows
-  by id (`catalog_state='ready'`; a row hidden since the build drops off its page until the next
-  one). It runs the old SQL instead when the meta is missing or unparseable, `builtAt` is older than
+- A cache miss on `/api/list` (no keyword), `sort=rating` and every home rail reads one page of ids
+  with `GET meta` + `LLEN` + `LRANGE` in one `MULTI`, then fetches those rows by id
+  (`catalog_state='ready'`; a row hidden since the build drops off its page until the next one). It
+  runs the old SQL instead when the meta is missing or unparseable, `builtAt` is older than
   `SYNC_INTERVAL_MS` + the heartbeat TTL (50 min; one warning per `gen`), the list key is gone, or
-  Valkey errors. The `includePlayable` home rails always use SQL.
+  Valkey errors. The `newMovies`/`phimLe` rails add `overview` and `has_playable_source` (an
+  `EXISTS … OFFSET 0`: without the fence the planner hashes every source, 329 ms vs 1.2 ms).
 - **Search in RAM** (`api` only). A poller (every 5 s) reloads the three search columns when
   `searchHash` changes; `/api/search` filters them with `includes` in list order, which matches the
   SQL `LIKE '%q%'` exactly because `normalizeTitle` leaves only letters, digits and spaces. A
   missing or inconsistent snapshot drops the index (SQL); a Valkey error keeps it until it is too old.
 - PostgreSQL sessions from `src/db.js` run with `jit=off` (pool `options`); JIT cost 30–50 ms per
   catalog query. `api` and `worker` log `postgres jit=<v>` at boot.
+- Reads that only feed cards (list, rating, search, home rails, person, recommendations,
+  `/api/cards`) select `CARD_COLUMNS` (28 of the 66 `movies` columns), not `*`; the fixed-text ones
+  (rows by id, cards by slug, person, the recommendation source lookup and ranked rail) run as named
+  prepared statements (`queryPrepared`), so each pooled connection plans them once. The genre fill
+  stays unprepared: a common and a rare genre need different plans. A field `card()` reads must be
+  in `CARD_COLUMNS` (`test/card-columns.test.js`).
 - TTLs per route: [API.md](API.md); edge behaviour: [CLOUDFLARE.md](../infra/CLOUDFLARE.md).
 
 ## Accounts

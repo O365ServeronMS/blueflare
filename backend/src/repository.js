@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { pool } from './db.js';
 import { planImageHeal } from './imageHeal.js';
 import { deadImageHosts } from './imageHostRegistry.js';
@@ -1254,15 +1255,17 @@ export async function listPersonMovies(personId, options = {}) {
   // One query for every page: `total` counts the hits once, and the page's OFFSET is clamped in SQL
   // to the last page, so a page past the end costs no extra round trip (it used to count again and
   // query a third time). An empty list still yields one row (LEFT JOIN) that carries the total 0.
+  // Two texts only (with or without the role filter), so it runs as a prepared statement: planning
+  // took ~1.7 ms of a 0.2 ms query, and the generic plan is no slower for the most credited person.
   const limitParam = '$' + (values.length + 1);
   const offsetParam = '$' + (values.length + 2);
-  const result = await pool.query(
+  const result = await queryPrepared(
     hits + ', total AS (SELECT count(*)::integer AS n FROM hits), ' +
     'paged AS (SELECT h.credit_media_type, h.credit_tmdb_id, h.id, h.catalog_sort_at, h.year, h.canonical_slug ' +
     'FROM total CROSS JOIN LATERAL (SELECT * FROM hits ORDER BY ' + LIST_ORDER_SQL +
     ' LIMIT ' + limitParam + '::integer OFFSET LEAST(' + offsetParam + '::integer, ' +
     'GREATEST(total.n - 1, 0) / ' + limitParam + '::integer * ' + limitParam + '::integer)) h) ' +
-    'SELECT total.n AS person_total, paged.credit_media_type, paged.credit_tmdb_id, m.* ' +
+    'SELECT total.n AS person_total, paged.credit_media_type, paged.credit_tmdb_id, ' + cardColumnsSql('m') + ' ' +
     'FROM total LEFT JOIN (paged JOIN movies m ON m.id = paged.id) ON true ' +
     'ORDER BY paged.catalog_sort_at DESC NULLS LAST, paged.year DESC NULLS LAST, paged.canonical_slug ASC',
     [...values, limit, (requestedPage - 1) * limit]
@@ -1739,13 +1742,59 @@ function addListFilter(filters, values, sql, value) {
 }
 
 /**
+ * The `movies` columns `card()` (viewmodels.js) reads. Reads that only feed cards select these
+ * instead of `*` (28 of 66 columns): a 24-row page took 2.65 ms with `*`, 1.85 ms with these and
+ * 1.32 ms with these as a prepared statement (live catalog, 2026-12-15).
+ * `test/card-columns.test.js` fails when card() and this list disagree.
+ */
+export const CARD_COLUMNS = Object.freeze([
+  'id', 'title', 'original_title', 'canonical_slug', 'display_type', 'media_type', 'year',
+  'tmdb_thumb_asset_id', 'thumb_asset_id', 'poster_asset_id', 'tmdb_poster_asset_id',
+  'quality', 'language', 'status', 'episode_current', 'duration', 'genres', 'countries',
+  'tmdb_id', 'tmdb_media_type', 'tmdb_season_number', 'imdb_id', 'ratings',
+  'mdblist_tomatoes', 'mdblist_audience', 'catalog_sort_at', 'provider_updated_at', 'updated_at'
+]);
+
+function cardColumnsSql(alias = '') {
+  return CARD_COLUMNS.map((column) => (alias ? alias + '.' : '') + column).join(', ');
+}
+
+/**
+ * Home rails: the hero fallback (buildHome) also reads the synopsis and whether a source plays.
+ * OFFSET 0 keeps the EXISTS a per-row index probe; without it the planner hashed every one of
+ * ~64k sources to answer 24 rows (329 ms vs 1.2 ms on the live catalog, 2026-12-15).
+ */
+const PLAYABLE_COLUMNS = ', overview, EXISTS (SELECT 1 FROM movie_provider_sources source ' +
+  'WHERE source.movie_id=movies.id AND source.availability=true ' +
+  "AND jsonb_typeof(source.streams)='array' AND jsonb_array_length(source.streams)>0 OFFSET 0) " +
+  'AS has_playable_source';
+
+const statementNames = new Map();
+
+/**
+ * `pool.query` as a named prepared statement: each connection parses and plans the text once, and
+ * after five runs Postgres keeps a generic plan when it costs no more. Planning took 1.5–2.3 ms of
+ * these 0.2–0.8 ms queries (live catalog, 2026-12-15). Only for SQL built from module constants:
+ * every distinct text stays prepared on every pooled connection.
+ */
+function queryPrepared(text, values) {
+  let name = statementNames.get(text);
+  if (!name) {
+    name = 'bf_' + createHash('sha1').update(text).digest('hex').slice(0, 16);
+    statementNames.set(text, name);
+  }
+  return pool.query({ name, text, values });
+}
+
+/**
  * Ready rows for snapshot ids, in snapshot order. A row hidden or deleted since the build is
  * dropped, so a page can miss a card until the next build.
  */
 async function readyRowsInOrder(ids, extraColumns = '') {
   if (!ids.length) return [];
-  const result = await pool.query(
-    'SELECT *' + extraColumns + " FROM movies WHERE id = ANY($1::uuid[]) AND catalog_state = 'ready'",
+  const result = await queryPrepared(
+    'SELECT ' + cardColumnsSql() + extraColumns +
+    " FROM movies WHERE id = ANY($1::uuid[]) AND catalog_state = 'ready'",
     [ids]
   );
   const byId = new Map(result.rows.map((row) => [row.id, row]));
@@ -1770,13 +1819,14 @@ export async function listCanonical(options = {}) {
 
   // Own keys only: `type` comes from the URL, and `constructor`/`__proto__` are inherited.
   const mappedType = Object.hasOwn(LIST_TYPE_FILTERS, options.type) ? LIST_TYPE_FILTERS[options.type] : undefined;
-  if (!options.includePlayable) {
-    // The order snapshot (listSnapshot.js) answers when it can; null means run the SQL below.
-    let snapshot = null;
-    if (!options.keyword) snapshot = await readSnapshotPage(listSnapshotName(options.type), requestedPage, limit);
-    else if (!mappedType) snapshot = searchSnapshotPage(normalizeTitle(options.keyword), requestedPage, limit);
-    if (snapshot) return snapshotResult(snapshot, limit, '');
+  const extraColumns = options.includePlayable ? PLAYABLE_COLUMNS : '';
+  // The order snapshot (listSnapshot.js) answers when it can; null means run the SQL below.
+  let snapshot = null;
+  if (!options.keyword) snapshot = await readSnapshotPage(listSnapshotName(options.type), requestedPage, limit);
+  else if (!mappedType && !options.includePlayable) {
+    snapshot = searchSnapshotPage(normalizeTitle(options.keyword), requestedPage, limit);
   }
+  if (snapshot) return snapshotResult(snapshot, limit, extraColumns);
   if (mappedType) {
     addListFilter(filters, values, mappedType[0] + ' = ?', mappedType[1]);
   }
@@ -1802,16 +1852,8 @@ export async function listCanonical(options = {}) {
   const totalPages = Math.max(1, Math.ceil(totalItems / limit));
   const page = Math.min(requestedPage, totalPages);
   const queryValues = [...values, limit, (page - 1) * limit];
-  const select = options.includePlayable
-    ? 'SELECT movies.*, EXISTS (' +
-      'SELECT 1 FROM movie_provider_sources source ' +
-      "WHERE source.movie_id=movies.id AND source.availability=true " +
-      "AND jsonb_typeof(source.streams)='array' " +
-      'AND jsonb_array_length(source.streams)>0) AS has_playable_source FROM movies'
-    : 'SELECT * FROM movies';
-
   const rows = await pool.query(
-    select + where +
+    'SELECT ' + cardColumnsSql() + extraColumns + ' FROM movies' + where +
     ' ORDER BY ' + LIST_ORDER_SQL + ' ' +
     'LIMIT $' + (values.length + 1) + ' OFFSET $' + (values.length + 2),
     queryValues
@@ -1843,7 +1885,7 @@ export async function listByRating(options = {}) {
   const pageAt = (pageNumber) => pool.query(
     picked + ', ranked AS (SELECT id, rating_score, count(*) OVER () AS rating_total FROM picked ' +
     'ORDER BY ' + RATING_ORDER_SQL + ' LIMIT $2 OFFSET $3) ' +
-    'SELECT movies.*, ranked.rating_total, ' + RATING_SOURCE_SQL + ' AS rating_source, ' +
+    'SELECT ' + cardColumnsSql('movies') + ', ranked.rating_total, ' + RATING_SOURCE_SQL + ' AS rating_source, ' +
     RATING_VALUE_SQL + ' AS rating_value FROM ranked JOIN movies ON movies.id = ranked.id ' +
     'ORDER BY ranked.rating_score DESC, movies.catalog_sort_at DESC NULLS LAST, movies.canonical_slug ASC',
     [value, limit, (pageNumber - 1) * limit]
@@ -1869,15 +1911,15 @@ export async function listByRating(options = {}) {
 
 export async function listReadyBySlugs(slugs) {
   if (!slugs.length) return [];
-  const result = await pool.query(
-    "SELECT * FROM movies WHERE catalog_state = 'ready' AND canonical_slug = ANY($1::text[])",
+  const result = await queryPrepared(
+    'SELECT ' + cardColumnsSql() + " FROM movies WHERE catalog_state = 'ready' AND canonical_slug = ANY($1::text[])",
     [slugs]
   );
   const found = new Set(result.rows.map((row) => row.canonical_slug));
   const missing = slugs.filter((slug) => !found.has(slug));
   if (!missing.length) return result.rows;
-  const aliased = await pool.query(
-    'SELECT a.slug AS alias_slug, m.* FROM movie_slug_aliases a JOIN movies m ON m.id=a.movie_id ' +
+  const aliased = await queryPrepared(
+    'SELECT a.slug AS alias_slug, ' + cardColumnsSql('m') + ' FROM movie_slug_aliases a JOIN movies m ON m.id=a.movie_id ' +
     "WHERE m.catalog_state='ready' AND a.slug = ANY($1::text[])",
     [missing]
   );
@@ -2052,22 +2094,26 @@ const imagePresent = (alias) =>
  * Catalog rows matching a ranked TMDB id list, one row per TMDB id (a series
  * resolves to its latest season), in TMDB's order. Matches through the two
  * guessed-id columns only on rows without a verified tmdb_id, the same
- * precedence `recommendationSource` uses.
+ * precedence `recommendationSource` uses. Fixed text, so a prepared statement:
+ * planning took 2.1–2.3 ms of a 0.6–0.8 ms run (live catalog, 2026-12-15).
  */
 async function rankedRecommendationRows(ids, mediaType, sourceMovieId) {
   if (!ids.length) return [];
-  const result = await pool.query(
+  // Hits carry card columns only, so `catalog_state` is checked in each branch.
+  const branch = (join) => 'SELECT ' + cardColumnsSql('m') + ', ranked.position FROM ranked JOIN movies m ON ' +
+    join + " AND m.catalog_state='ready'";
+  const result = await queryPrepared(
     'WITH ranked(tmdb_id, position) AS (SELECT * FROM unnest($1::bigint[]) WITH ORDINALITY), ' +
     'hits AS (' +
-    '  SELECT m.*, ranked.position FROM ranked JOIN movies m ON m.tmdb_id=ranked.tmdb_id AND m.tmdb_media_type=$2 ' +
+    '  ' + branch('m.tmdb_id=ranked.tmdb_id AND m.tmdb_media_type=$2') +
     '  UNION ALL ' +
-    '  SELECT m.*, ranked.position FROM ranked JOIN movies m ON m.tmdb_lookup_id=ranked.tmdb_id AND m.tmdb_id IS NULL AND m.media_type=$2 ' +
+    '  ' + branch('m.tmdb_lookup_id=ranked.tmdb_id AND m.tmdb_id IS NULL AND m.media_type=$2') +
     '  UNION ALL ' +
-    '  SELECT m.*, ranked.position FROM ranked JOIN movies m ON m.tmdb_image_fallback_id=ranked.tmdb_id AND m.tmdb_id IS NULL AND m.media_type=$2' +
+    '  ' + branch('m.tmdb_image_fallback_id=ranked.tmdb_id AND m.tmdb_id IS NULL AND m.media_type=$2') +
     '), ' +
     'best AS (' +
     '  SELECT DISTINCT ON (hits.position) hits.* FROM hits ' +
-    "  WHERE hits.catalog_state='ready' AND hits.canonical_slug<>'' AND hits.id<>$3 " +
+    "  WHERE hits.canonical_slug<>'' AND hits.id<>$3 " +
     '  AND ' + imagePresent('hits') + ' AND ' + playableSourceExists('hits') +
     '  ORDER BY hits.position, hits.tmdb_season_number DESC NULLS LAST, hits.catalog_sort_at DESC NULLS LAST' +
     ') ' +
@@ -2077,7 +2123,11 @@ async function rankedRecommendationRows(ids, mediaType, sourceMovieId) {
   return result.rows;
 }
 
-/** Newest playable titles sharing the source's first genre and media family. */
+/**
+ * Newest playable titles sharing the source's first genre and media family. Not prepared on
+ * purpose: a common genre walks the sort index, a rare one ("talk", 6 rows) a GIN bitmap; one
+ * generic plan for both would serve some genres badly.
+ */
 async function genreFillRows(movie, excludeIds, limit) {
   const values = [movie.media_type, excludeIds, limit];
   let genreFilter = '';
@@ -2092,7 +2142,7 @@ async function genreFillRows(movie, excludeIds, limit) {
     seriesFilter = ' AND tmdb_id IS DISTINCT FROM $' + values.length + '::bigint';
   }
   const result = await pool.query(
-    "SELECT * FROM movies WHERE catalog_state='ready' AND canonical_slug<>'' AND media_type=$1 " +
+    'SELECT ' + cardColumnsSql() + " FROM movies WHERE catalog_state='ready' AND canonical_slug<>'' AND media_type=$1 " +
     'AND NOT (id = ANY($2::uuid[]))' + genreFilter + seriesFilter +
     ' AND ' + imagePresent('movies') +
     // OFFSET 0 stops the planner flattening this into a hash semi-join over all
@@ -2107,22 +2157,29 @@ async function genreFillRows(movie, excludeIds, limit) {
   return result.rows;
 }
 
+/**
+ * The source row and, in the same round trip, the stored TMDB lists of each identity
+ * `recommendationSource` may pick (verified id, then the two guesses): at most three rows, one per
+ * list found. The choice stays in recommendationSource; SQL only fetches the candidates.
+ */
+const RECOMMENDATION_TARGET_SQL =
+  'SELECT m.id, m.media_type, m.genres, m.tmdb_id, m.tmdb_media_type, m.tmdb_lookup_id, m.tmdb_image_fallback_id, ' +
+  'r.media_type AS list_media_type, r.tmdb_id AS list_tmdb_id, r.recommended_ids, r.similar_ids ' +
+  'FROM (SELECT id, media_type, genres, tmdb_id, tmdb_media_type, tmdb_lookup_id, tmdb_image_fallback_id ' +
+  "FROM movies WHERE catalog_state='ready' AND canonical_slug=$1 LIMIT 1) m " +
+  'LEFT JOIN tmdb_recommendations r ON (r.media_type, r.tmdb_id) IN ' +
+  '((m.tmdb_media_type, m.tmdb_id), (m.media_type, m.tmdb_lookup_id), (m.media_type, m.tmdb_image_fallback_id))';
+
 export async function recommendationsForSlug(slug) {
-  const target = await pool.query(
-    "SELECT * FROM movies WHERE catalog_state='ready' AND canonical_slug=$1 LIMIT 1",
-    [slug]
-  );
+  const target = await queryPrepared(RECOMMENDATION_TARGET_SQL, [slug]);
   const movie = target.rows[0];
   if (!movie) return [];
 
   let ranked = [];
   const source = recommendationSource(movie);
   if (source) {
-    const stored = await pool.query(
-      'SELECT recommended_ids, similar_ids FROM tmdb_recommendations WHERE media_type=$1 AND tmdb_id=$2',
-      [source.mediaType, source.tmdbId]
-    );
-    const lists = stored.rows[0];
+    const lists = target.rows.find((row) => row.list_media_type === source.mediaType &&
+      Number(row.list_tmdb_id) === source.tmdbId);
     if (lists) {
       const ids = mergeRecommendationIds(lists.recommended_ids, lists.similar_ids, source.tmdbId);
       ranked = await rankedRecommendationRows(ids, source.mediaType, movie.id);

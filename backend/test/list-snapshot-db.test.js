@@ -201,6 +201,45 @@ dbTest('list snapshot: buildList and buildHome payloads byte-identical to SQL', 
   }
   const home = await bothWays(() => views.buildHome());
   assert.equal(JSON.stringify(home.fromSnapshot), JSON.stringify(home.sql));
+  assert.ok(!home.texts.some((text) => /count\(\*\)/.test(text)), 'home rails are served by the snapshot');
+  assert.ok(home.texts.some((text) => /has_playable_source/.test(text)), 'the playable rails still read has_playable_source');
+});
+
+dbTest('home rails: the has_playable_source EXISTS is never a hashed subplan, snapshot or SQL path', async () => {
+  // The hashed form scanned all ~64k live sources for 24 rows (329 ms vs 1.2 ms per probe).
+  const calls = [];
+  const original = db.pool.query;
+  db.pool.query = function recorded(text, values, ...rest) {
+    if (typeof text === 'string') calls.push({ text, values });
+    else calls.push({ text: text.text, values: text.values });
+    return original.call(this, text, values, ...rest);
+  };
+  try {
+    await views.buildHome();
+    snap.setListSnapshotEnabled(false);
+    await views.buildHome();
+  } finally {
+    snap.setListSnapshotEnabled(true);
+    db.pool.query = original;
+  }
+  const playable = calls.filter((call) => /has_playable_source/.test(call.text));
+  assert.equal(playable.length, 4, 'two playable rails, each way');
+  // On the small seed a per-row probe is cheap anyway; with index scans off the planner hashes any
+  // EXISTS it is allowed to (checked: the unfenced text fails here), so only the fence passes.
+  const client = await db.pool.connect();
+  try {
+    await client.query('SET enable_indexscan = off');
+    await client.query('SET enable_bitmapscan = off');
+    for (const { text, values } of playable) {
+      const plan = (await client.query('EXPLAIN (VERBOSE, COSTS OFF) ' + text, values))
+        .rows.map((row) => row['QUERY PLAN']).join('\n');
+      assert.doesNotMatch(plan, /hashed SubPlan/, plan);
+    }
+  } finally {
+    await client.query('RESET enable_indexscan').catch(() => {});
+    await client.query('RESET enable_bitmapscan').catch(() => {});
+    client.release();
+  }
 });
 
 dbTest('rating snapshot = listByRating SQL: pages, past the end, payloads; unsupported type still throws', async () => {
@@ -434,6 +473,12 @@ async function legacyPersonMovies(personId, { role = 'all', page: requested = 1,
 }
 
 dbTest('listPersonMovies in one query returns exactly the old two-query result, past-the-end pages included', async () => {
+  // Person rows carry the credit tuple and CARD_COLUMNS only (not `m.*`): compare exactly those.
+  const keys = ['credit_media_type', 'credit_tmdb_id', ...repo.CARD_COLUMNS];
+  const project = (result) => ({
+    ...result,
+    rows: result.rows.map((row) => Object.fromEntries(keys.map((key) => [key, row[key]])))
+  });
   let compared = 0;
   for (const person of SEED.people) {
     const found = await repo.findPersonBySlug(person.slug);
@@ -443,11 +488,125 @@ dbTest('listPersonMovies in one query returns exactly the old two-query result, 
         for (const page of [1, 2, 3, 99]) {
           const expected = await legacyPersonMovies(found.id, { role, page, limit });
           const actual = await repo.listPersonMovies(found.id, { role, page, limit });
-          assert.deepEqual(actual, expected, person.slug + ' ' + role + ' p' + page + ' l' + limit);
+          for (const row of actual.rows) assert.deepEqual(Object.keys(row).sort(), [...keys].sort());
+          assert.deepEqual(project(actual), project(expected), person.slug + ' ' + role + ' p' + page + ' l' + limit);
           compared += expected.rows.length;
         }
       }
     }
   }
   assert.ok(compared > 20, 'the seed has credited rows to compare');
+});
+
+// ---- recommendations ------------------------------------------------------------------------------
+
+/** recommendationsForSlug as it was before 2026-12-15 (`m.*`, two lookups, unprepared), the reference. */
+async function legacyRecommendations(slug) {
+  const rec = await import('../src/recommendations.js');
+  const image = (a) => 'COALESCE(' + a + '.tmdb_thumb_asset_id, ' + a + '.thumb_asset_id, ' + a + '.poster_asset_id) IS NOT NULL';
+  const playable = (a, fence = '') => 'EXISTS (SELECT 1 FROM movie_provider_sources source WHERE source.movie_id=' + a + '.id AND source.availability=true ' +
+    "AND jsonb_typeof(source.streams)='array' AND jsonb_array_length(source.streams)>0" + fence + ')';
+  const movie = (await db.pool.query("SELECT * FROM movies WHERE catalog_state='ready' AND canonical_slug=$1 LIMIT 1", [slug])).rows[0];
+  if (!movie) return [];
+  let ranked = [];
+  const source = rec.recommendationSource(movie);
+  if (source) {
+    const lists = (await db.pool.query('SELECT recommended_ids, similar_ids FROM tmdb_recommendations WHERE media_type=$1 AND tmdb_id=$2',
+      [source.mediaType, source.tmdbId])).rows[0];
+    if (lists) {
+      const ids = rec.mergeRecommendationIds(lists.recommended_ids, lists.similar_ids, source.tmdbId);
+      if (ids.length) {
+        ranked = (await db.pool.query(
+          'WITH ranked(tmdb_id, position) AS (SELECT * FROM unnest($1::bigint[]) WITH ORDINALITY), hits AS (' +
+          '  SELECT m.*, ranked.position FROM ranked JOIN movies m ON m.tmdb_id=ranked.tmdb_id AND m.tmdb_media_type=$2 UNION ALL ' +
+          '  SELECT m.*, ranked.position FROM ranked JOIN movies m ON m.tmdb_lookup_id=ranked.tmdb_id AND m.tmdb_id IS NULL AND m.media_type=$2 UNION ALL ' +
+          '  SELECT m.*, ranked.position FROM ranked JOIN movies m ON m.tmdb_image_fallback_id=ranked.tmdb_id AND m.tmdb_id IS NULL AND m.media_type=$2' +
+          '), best AS (SELECT DISTINCT ON (hits.position) hits.* FROM hits ' +
+          "  WHERE hits.catalog_state='ready' AND hits.canonical_slug<>'' AND hits.id<>$3 AND " + image('hits') + ' AND ' + playable('hits') +
+          '  ORDER BY hits.position, hits.tmdb_season_number DESC NULLS LAST, hits.catalog_sort_at DESC NULLS LAST) ' +
+          'SELECT * FROM best ORDER BY position LIMIT $4',
+          [ids, source.mediaType, movie.id, rec.RECOMMENDATION_LIMIT]
+        )).rows;
+      }
+    }
+  }
+  let fill = [];
+  if (ranked.length < rec.RECOMMENDATION_LIMIT) {
+    const values = [movie.media_type, [movie.id, ...ranked.map((row) => row.id)], rec.RECOMMENDATION_LIMIT - ranked.length];
+    let genreFilter = '';
+    if (movie.genres?.[0]?.slug) {
+      values.push(movie.genres[0].slug);
+      genreFilter = " AND genres @> jsonb_build_array(jsonb_build_object('slug', $4::text))";
+    }
+    let seriesFilter = '';
+    if (movie.tmdb_id) {
+      values.push(movie.tmdb_id);
+      seriesFilter = ' AND tmdb_id IS DISTINCT FROM $' + values.length + '::bigint';
+    }
+    fill = (await db.pool.query(
+      "SELECT * FROM movies WHERE catalog_state='ready' AND canonical_slug<>'' AND media_type=$1 AND NOT (id = ANY($2::uuid[]))" +
+      genreFilter + seriesFilter + ' AND ' + image('movies') + ' AND ' + playable('movies', ' OFFSET 0') +
+      ' ORDER BY catalog_sort_at DESC NULLS LAST LIMIT $3',
+      values
+    )).rows;
+  }
+  return rec.combineRecommendationRows(ranked, fill);
+}
+
+dbTest('recommendationsForSlug = the old three-lookup version, card for card, on every identity path', async () => {
+  // Guessed ids on rows without a tmdb_id, and a lookup id beside a verified one (the verified wins).
+  const guesses = [
+    ['seed-bo-001', 'tmdb_lookup_id', 990050], ['seed-bo-002', 'tmdb_image_fallback_id', 990051],
+    ['seed-bo-003', 'tmdb_lookup_id', 990060], ['seed-le-no-image', 'tmdb_lookup_id', 990070],
+    ['seed-le-no-stream', 'tmdb_lookup_id', 990071], ['seed-le-hidden', 'tmdb_lookup_id', 990072],
+    ['seed-bo-vuong-quoc-phan-1', 'tmdb_lookup_id', 990080]
+  ];
+  const range = (from, count) => Array.from({ length: count }, (_, i) => from + i);
+  const lists = [
+    // seed-le-002: self, a tv id, an unknown id, duplicates; 20+ hits, so no genre fill.
+    ['movie', 800002, [800010, 800011, 990001, 800002, 999999, ...range(800040, 10)], [800011, 990070, 990071, 990072, ...range(800060, 10)]],
+    // seed-le-003: three hits, the rest is genre fill.
+    ['movie', 800003, [800012, 800013], [800014, 990070]],
+    // A season: river resolves to its latest season, guesses match through both columns.
+    ['tv', 990001, [990002, 990001, 990050, 990051], [990060]],
+    // The list of the lookup id beside the verified one: must not be used.
+    ['tv', 990080, [990002], []],
+    // seed-bo-003's guessed identity (four hits: a rail under RECOMMENDATION_MINIMUM is empty).
+    ['tv', 990060, [990001, 990002, 990050, 990051], []]
+  ];
+  const slugs = ['seed-le-002', 'seed-le-003', 'seed-le-001', 'seed-bo-vuong-quoc-phan-1', 'seed-bo-vuong-quoc',
+    'seed-bo-dong-song-phan-2', 'seed-bo-001', 'seed-bo-003', 'seed-bo-004', 'seed-hh-001', 'seed-tv-001',
+    'seed-le-no-image', 'seed-le-hidden', 'missing', "o'brien"];
+  try {
+    for (const [slug, column, value] of guesses) {
+      await db.pool.query('UPDATE movies SET ' + column + '=$2 WHERE canonical_slug=$1', [slug, value]);
+    }
+    for (const [mediaType, tmdbId, recommended, similar] of lists) {
+      await db.pool.query(
+        "INSERT INTO tmdb_recommendations (media_type, tmdb_id, recommended_ids, similar_ids, status) VALUES ($1,$2,$3,$4,'ok')",
+        [mediaType, tmdbId, recommended, similar]
+      );
+    }
+    const results = {};
+    for (const slug of slugs) {
+      const expected = (await legacyRecommendations(slug)).map(views.card);
+      // Twice: the second run goes through the already prepared statements.
+      for (let run = 0; run < 2; run += 1) {
+        const actual = (await repo.recommendationsForSlug(slug)).map(views.card);
+        assert.equal(JSON.stringify(actual), JSON.stringify(expected), slug + ' run ' + run);
+      }
+      results[slug] = expected.map((item) => item.slug);
+    }
+    // The fixtures reach the ranked path (not only genre fill).
+    assert.deepEqual(results['seed-le-002'].slice(0, 3), ['seed-le-010', 'seed-le-011', 'seed-le-040']);
+    assert.equal(results['seed-le-002'].length, 16);
+    assert.deepEqual(results['seed-le-003'].slice(0, 3), ['seed-le-012', 'seed-le-013', 'seed-le-014']);
+    assert.deepEqual(results['seed-bo-vuong-quoc-phan-1'].slice(0, 3), ['seed-bo-dong-song-phan-2', 'seed-bo-001', 'seed-bo-002']);
+    assert.equal(results['seed-bo-003'][0], 'seed-bo-vuong-quoc-phan-2');
+  } finally {
+    await db.pool.query('DELETE FROM tmdb_recommendations WHERE (media_type, tmdb_id) IN ' +
+      "(('movie', 800002), ('movie', 800003), ('tv', 990001), ('tv', 990080), ('tv', 990060))");
+    await db.pool.query('UPDATE movies SET tmdb_lookup_id=NULL, tmdb_image_fallback_id=NULL WHERE canonical_slug = ANY($1::text[])',
+      [guesses.map(([slug]) => slug)]);
+  }
 });

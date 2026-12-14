@@ -77,7 +77,7 @@
     }
   },
   "frontend": {
-    "total": 76.18,
+    "total": 76.7,
     "files": {
       "frontend/components/AdminDashboard.tsx": 0,
       "frontend/components/AuthForm.tsx": 100,
@@ -106,7 +106,7 @@
       "frontend/components/logo/BlueflareWordmark.tsx": 100,
       "frontend/components/useAccount.ts": 93.75,
       "frontend/lib/account-proxy.ts": 93.37,
-      "frontend/lib/catalog-server.ts": 67.39,
+      "frontend/lib/catalog-server.ts": 70.93,
       "frontend/lib/catalog.ts": 32.25,
       "frontend/lib/episodes.ts": 100,
       "frontend/lib/features.ts": 100,

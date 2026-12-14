@@ -15,13 +15,10 @@ export function listSortFromQuery(type: string, value?: string | null): "rating"
   return String(value || "").trim().toLowerCase() === LIST_RATING_SORT ? LIST_RATING_SORT : "";
 }
 
-/** Href of one /list/<type> page: sort mode keeps only `sort`; otherwise country wins over category. */
-export function listPageHref(type: string, page: number, opts: { sort?: string; country?: string; category?: string } = {}) {
-  const filters = new URLSearchParams();
-  if (opts.sort) filters.set("sort", opts.sort);
-  else if (opts.country) filters.set("country", opts.country);
-  else if (opts.category) filters.set("category", opts.category);
-  return hrefWithPage(`/list/${type}`, filters.toString(), page);
+/** Href of one /list/<type> page; `sort` is the only list parameter besides `page`. */
+export function listPageHref(type: string, page: number, opts: { sort?: string } = {}) {
+  const search = opts.sort ? new URLSearchParams({ sort: opts.sort }).toString() : "";
+  return hrefWithPage(`/list/${type}`, search, page);
 }
 
 const SITE_ORIGIN = "https://phim.bluesia.net";

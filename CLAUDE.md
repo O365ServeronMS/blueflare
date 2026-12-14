@@ -92,9 +92,9 @@ production restart, a sync, or a Caddy reload unless explicitly requested.**
 ### Data and navigation
 
 - Catalog data comes only from the repository-owned API. Server fetches use the Docker hostname.
-- Public list/search/detail routes preserve query parameters (one exception, `?sort=rating`:
-  [frontend/CLAUDE.md](frontend/CLAUDE.md#routing-and-data)). `returnTo=<encoded path+search>` is
-  the only category-context mechanism; no hash fragments.
+- Public list/search/detail routes preserve query parameters (one exception, `/list` keeps only
+  `sort` and `page`: [frontend/CLAUDE.md](frontend/CLAUDE.md#routing-and-data)).
+  `returnTo=<encoded path+search>` is the only category-context mechanism; no hash fragments.
 - Pagination is the compact window in `frontend/PAGINATION.md`; page links keep type and filters.
 
 ### Images

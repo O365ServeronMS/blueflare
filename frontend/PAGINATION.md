@@ -11,7 +11,7 @@ The pagination logic in this project (`components/Pagination.tsx`) follows a str
 - Never show invalid pages (< 1 or > totalPages).
 - The current page must be visibly active.
 - Ellipsis must be non-clickable.
-- The pagination state must preserve all existing query parameters, updating only the `page` parameter without resetting search keywords, filters, or source navigation state. Exception: on `?sort=rating` the list drops `country`/`category` and keeps `sort` ([CLAUDE.md](CLAUDE.md#routing-and-data)).
+- The pagination state must preserve all existing query parameters, updating only the `page` parameter without resetting search keywords, filters, or source navigation state. Exception: `/list/[type]` keeps only `sort` and `page` ([CLAUDE.md](CLAUDE.md#routing-and-data)).
 - Keep pagination logic encapsulated in the React `Pagination.tsx` component utility.
 
 ## Examples

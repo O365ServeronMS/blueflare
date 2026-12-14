@@ -31,9 +31,10 @@ Tests live next to the code and must match an include glob in `vitest.config.ts`
 - Catalog data comes only from the API: server components via `lib/catalog-server.ts`
   (`INTERNAL_CATALOG_URL`), browser code via `lib/catalog.ts`. No provider calls.
 - Public list/search/detail routes keep every query parameter. Category context travels only as
-  `returnTo=<encoded path+search>` (`lib/navigation.ts`); no hash fragments. Exception: on
-  ?sort=rating (phim-le/phim-bo/tv-shows) country/category are dropped; sort is kept by page links
-  and returnTo.
+  `returnTo=<encoded path+search>` (`lib/navigation.ts`); no hash fragments. Exception: `/list/[type]`
+  reads only `sort` and `page` (no country/category filter) and drops the rest; page links and
+  returnTo keep both. Its header is the title plus the chips "Mới cập nhật"/"Điểm cao"
+  (`?sort=rating`, phim-le/phim-bo/tv-shows only).
 - Pagination follows [PAGINATION.md](PAGINATION.md); page links keep type and filters.
 - `movie`/`person` call `notFound()` only on an API 404 (`getMovieServer`/`getPersonServer` return
   `null`); any other failure throws `CatalogHttpError` to `error.tsx`. Public HTML is 200 even when a

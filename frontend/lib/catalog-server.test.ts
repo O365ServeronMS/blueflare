@@ -4,7 +4,7 @@ const cacheLife = vi.fn();
 const cacheTag = vi.fn();
 vi.mock("next/cache", () => ({ cacheLife, cacheTag }));
 
-const { CatalogHttpError, getListServer, getMovieServer, getPersonServer } = await import("@/lib/catalog-server");
+const { CatalogHttpError, getListServer, getMovieServer, getPersonServer, searchServer } = await import("@/lib/catalog-server");
 
 function reply(status: number, body: unknown = {}) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -101,16 +101,57 @@ describe("getListServer sort=rating", () => {
     expect(cacheTag).toHaveBeenCalledWith("list", "list:phim-bo", "page:2");
   });
 
-  it("ignores country in sort mode", async () => {
+  it("requests the newest list with the same tags when sort is absent", async () => {
     const fetchMock = stubFetch();
-    await getListServer("phim-le", 1, { sort: "rating", country: "han-quoc" });
-    expect(pathOf(fetchMock)).toBe("/api/list?type=phim-le&page=1&sort=rating");
-    expect(cacheTag.mock.calls[0].some((tag: string) => tag.startsWith("country:"))).toBe(false);
+    await getListServer("phim-le", 1);
+    expect(pathOf(fetchMock)).toBe("/api/list?type=phim-le&page=1");
+    expect(cacheTag).toHaveBeenCalledWith("list", "list:phim-le", "page:1");
+  });
+
+  it("maps the envelope the list page renders: title, cards with sortRating, page and total pages", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => reply(200, {
+      data: {
+        titlePage: "Phim lẻ",
+        items: [
+          { slug: "a", name: "A", sort_rating: { source: "imdb", value: 9.3 } },
+          { name: "no slug" }
+        ],
+        params: { pagination: { currentPage: 2, totalItems: 50, totalItemsPerPage: 24 } }
+      }
+    })));
+    const list = await getListServer("phim-le", 2, { sort: "rating" });
+    expect(list.title).toBe("Phim lẻ");
+    expect(list.items.map((movie) => movie.slug)).toEqual(["a"]);
+    expect(list.items[0].sortRating).toEqual({ source: "imdb", value: 9.3 });
+    expect(list.page).toBe(2);
+    expect(list.totalPages).toBe(3);
+    expect(list.totalItems).toBe(50);
   });
 
   it("drops sort on a non-sortable type", async () => {
     const fetchMock = stubFetch();
     await getListServer("hoat-hinh", 1, { sort: "rating" });
     expect(pathOf(fetchMock)).toBe("/api/list?type=hoat-hinh&page=1");
+  });
+});
+
+describe("searchServer", () => {
+  it("answers an empty result without calling the API for a blank keyword", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await searchServer("   ", 3)).toEqual({ title: "Tìm kiếm", items: [], page: 3 });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("encodes the trimmed keyword, bypasses the fetch cache and is never cache-tagged", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => reply(200, { data: { items: [{ slug: "x", name: "X" }] } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await searchServer("  ren yu ", 2);
+    const url = new URL(String(fetchMock.mock.calls[0][0]));
+    expect(url.pathname + url.search).toBe("/api/search?keyword=ren%20yu&page=2");
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ cache: "no-store" });
+    expect(result.title).toBe("Tìm kiếm: ren yu");
+    expect(result.items.map((movie) => movie.slug)).toEqual(["x"]);
+    expect(cacheTag).not.toHaveBeenCalled();
   });
 });

@@ -425,15 +425,14 @@ describe("listSortFromQuery", () => {
 });
 
 describe("listPageHref", () => {
-  test("sort mode keeps sort and drops country/category", async () => {
+  test("sort mode keeps sort before page", async () => {
     const { listPageHref } = await import("./navigation");
-    expect(listPageHref("phim-le", 3, { sort: "rating", country: "han-quoc", category: "hanh-dong" })).toBe("/list/phim-le?sort=rating&page=3");
+    expect(listPageHref("phim-le", 3, { sort: "rating" })).toBe("/list/phim-le?sort=rating&page=3");
     expect(listPageHref("phim-le", 1, { sort: "rating" })).toBe("/list/phim-le?sort=rating");
   });
-  test("default mode keeps one filter, country first", async () => {
+  test("default mode carries only the page", async () => {
     const { listPageHref } = await import("./navigation");
-    expect(listPageHref("phim-bo", 2, { country: "han-quoc", category: "hanh-dong" })).toBe("/list/phim-bo?country=han-quoc&page=2");
-    expect(listPageHref("phim-bo", 2, { category: "hanh-dong" })).toBe("/list/phim-bo?category=hanh-dong&page=2");
+    expect(listPageHref("phim-bo", 2)).toBe("/list/phim-bo?page=2");
     expect(listPageHref("phim-bo", 1)).toBe("/list/phim-bo");
   });
 });

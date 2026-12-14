@@ -75,7 +75,8 @@ test.describe("list", () => {
     const chips = page.getByRole("navigation", { name: "Sắp xếp" });
     await expect(chips.getByRole("link", { name: "Điểm cao" })).toHaveAttribute("aria-current", "true");
     await expect(chips.getByRole("link", { name: "Mới cập nhật" })).not.toHaveAttribute("aria-current", /.*/);
-    await expect(page.getByText("Xếp theo điểm IMDb")).toBeVisible();
+    // The header is the title and the two chips, nothing else.
+    await expect(page.getByText("Xếp theo điểm IMDb")).toHaveCount(0);
     const grid = page.getByRole("region", { name: "Phim lẻ, xếp theo điểm" });
     // The sort key leads every card's meta row: "<score> IMDb|TMDB".
     const metas = await grid.locator(".bf-card-meta").evaluateAll((rows) => rows.map((row) => row.firstElementChild?.textContent || ""));
@@ -89,6 +90,13 @@ test.describe("list", () => {
     await expect(chips.getByRole("link", { name: "Mới cập nhật" })).toHaveAttribute("href", "/list/phim-le");
     // A card carries the sort in returnTo.
     await expect(grid.locator("a.bf-media-card").first()).toHaveAttribute("href", /returnTo=%2Flist%2Fphim-le%3Fsort%3Drating/);
+    // country/category are not list parameters: the default list, no filter chip, chips link plain.
+    await gotoSettled(page, "/list/phim-le?country=han-quoc&category=hanh-dong");
+    await expect(page.getByRole("region", { name: "Phim lẻ" }).getByRole("heading", { level: 2 }).first()).toHaveText(LE(1));
+    await expect(page.getByText("Xóa bộ lọc")).toHaveCount(0);
+    await expect(chips.getByRole("link", { name: "Mới cập nhật" })).toHaveAttribute("aria-current", "true");
+    await expect(chips.getByRole("link", { name: "Mới cập nhật" })).toHaveAttribute("href", "/list/phim-le");
+    await expect(page.getByRole("link", { name: "Trang 2" })).toHaveAttribute("href", "/list/phim-le?page=2");
     // Non-sortable types ignore sort=rating and show no chips.
     await gotoSettled(page, "/list/hoat-hinh?sort=rating");
     await expect(page.getByRole("navigation", { name: "Sắp xếp" })).toHaveCount(0);

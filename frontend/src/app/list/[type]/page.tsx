@@ -25,11 +25,6 @@ function first(value: string | string[] | undefined) {
   return Array.isArray(value) ? value[0] || "" : value || "";
 }
 
-function cleanFilter(value: string | string[] | undefined) {
-  const slug = first(value).trim().toLowerCase();
-  return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) ? slug : "";
-}
-
 export async function generateMetadata({ params, searchParams }: { params: Params; searchParams: SearchParams }): Promise<Metadata> {
   const { type } = await params;
   const query = await searchParams;
@@ -43,34 +38,21 @@ export default async function ListPage({ params, searchParams }: { params: Param
   const { type } = await params;
   const query = await searchParams;
   const page = normalizePage(first(query.page));
+  // The list knows two modes, newest (default) and ?sort=rating; there are no
+  // country/category filters, so any other parameter is ignored.
   const sort = listSortFromQuery(type, first(query.sort));
-  const country = sort ? "" : cleanFilter(query.country);
-  const category = sort || country ? "" : cleanFilter(query.category);
   const currentSearch = new URLSearchParams();
-  if (sort) currentSearch.set("sort", "rating");
-  else if (country) currentSearch.set("country", country);
-  else if (category) currentSearch.set("category", category);
+  if (sort) currentSearch.set("sort", sort);
   if (page > 1) currentSearch.set("page", String(page));
-  const data = await getListServer(type, page, { country, category, sort });
+  const data = await getListServer(type, page, { sort });
   const returnTo = createReturnToPath(`/list/${type}`, currentSearch.toString()) || `/list/${type}`;
-  // The heading names the catalog and nothing else. An active filter is a
-  // separate, removable control — folding it into the h1 with a middle dot
-  // turned the title into a breadcrumb, and printed the raw slug at that.
-  const activeFilter = country || category;
-  // Khi có bộ lọc, `data.title` là tên bộ lọc chứ không phải tên danh mục, nên
-  // tiêu đề phải lấy từ typeTitles trước và chỉ rơi về data.title khi không lọc.
-  const heading = typeTitle(type) || (activeFilter ? "Danh sách phim" : data.title);
-  const activeFilterLabel = activeFilter ? (data.title || activeFilter) : "";
-  const gridLabel = sort
-    ? `${heading}, xếp theo điểm`
-    : activeFilter ? `${heading}, lọc theo ${activeFilterLabel}` : heading;
+  const heading = typeTitle(type) || data.title;
+  const gridLabel = sort ? `${heading}, xếp theo điểm` : heading;
   const sortable = listSortFromQuery(type, "rating") === "rating";
 
-  function listHref(nextPage: number, nextCountry = country, nextCategory = category) {
-    return listPageHref(type, nextPage, { sort, country: nextCountry, category: nextCategory });
+  function listHref(nextPage: number) {
+    return listPageHref(type, nextPage, { sort });
   }
-
-  const newestHref = sort ? `/list/${type}` : listHref(1);
 
   return (
     <div className="bf-content-width pb-10 pt-24 md:pt-28">
@@ -78,16 +60,9 @@ export default async function ListPage({ params, searchParams }: { params: Param
         <h1 className="text-[32px] font-black tracking-tight text-chalk-white sm:text-[44px]">{heading}</h1>
         {sortable ? (
           <nav aria-label="Sắp xếp" className="mt-4 flex flex-wrap items-center gap-2">
-            <a href={newestHref} className="bf-tag bf-tag-outline" aria-current={sort ? undefined : "true"}>Mới cập nhật</a>
+            <a href={`/list/${type}`} className="bf-tag bf-tag-outline" aria-current={sort ? undefined : "true"}>Mới cập nhật</a>
             <a href={`/list/${type}?sort=rating`} className="bf-tag bf-tag-outline" aria-current={sort ? "true" : undefined}>Điểm cao</a>
           </nav>
-        ) : null}
-        {sort ? <p className="mt-3 text-caption text-silver">Xếp theo điểm IMDb (thiếu thì TMDB), có tính số lượt đánh giá.</p> : null}
-        {activeFilter ? (
-          <div className="mt-4 flex flex-wrap items-center gap-3">
-            <span className="bf-tag bf-tag-outline" aria-current="true">{activeFilterLabel}</span>
-            <a href={listHref(1, "", "")} className="text-caption font-bold text-chalk-white transition-colors hover:text-netflix-red">Xóa bộ lọc</a>
-          </div>
         ) : null}
       </header>
 

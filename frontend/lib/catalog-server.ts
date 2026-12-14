@@ -100,26 +100,15 @@ export async function getHomeServer(): Promise<HomePayload> {
   };
 }
 
-export async function getListServer(type: string, page = 1, filters?: { country?: string; category?: string; sort?: string }): Promise<ListPayload> {
+export async function getListServer(type: string, page = 1, opts?: { sort?: string }): Promise<ListPayload> {
   "use cache";
   const safePage = normalizePage(page);
-  const sort = listSortFromQuery(type, filters?.sort);
-  // Sort mode ignores country/category (data, tags and links).
-  const country = sort ? "" : String(filters?.country || "").trim().toLowerCase();
-  const category = sort ? "" : String(filters?.category || "").trim().toLowerCase();
+  const sort = listSortFromQuery(type, opts?.sort);
   cacheLife({ stale: 300, revalidate: 300, expire: 86400 });
-  const tags = ["list", `list:${type}`, `page:${safePage}`];
-  if (country) tags.push(`country:${country}`);
-  if (category) tags.push(`category:${category}`);
-  cacheTag(...tags);
+  cacheTag("list", `list:${type}`, `page:${safePage}`);
   const params = new URLSearchParams({ type, page: String(safePage) });
   if (sort) params.set("sort", sort);
-  const path = country
-    ? `/api/country?slug=${encodeURIComponent(country)}&page=${safePage}`
-    : category
-      ? `/api/genre?slug=${encodeURIComponent(category)}&page=${safePage}`
-      : `/api/list?${params.toString()}`;
-  return toListPayload(await fetchCatalog(path), "Danh sách phim", safePage);
+  return toListPayload(await fetchCatalog(`/api/list?${params.toString()}`), "Danh sách phim", safePage);
 }
 
 export async function searchServer(keyword: string, page = 1): Promise<ListPayload> {

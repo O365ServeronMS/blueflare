@@ -8,7 +8,8 @@ function imageUrl(assetId, variant) {
 }
 import {
   creditsForMovie,
-  findMovie,
+  findMovieRow,
+  movieSources,
   findPersonBySlug,
   getHeroTrendingMovies,
   listByRating,
@@ -195,17 +196,19 @@ export async function buildHome() {
 }
 
 export async function buildMovie(slug) {
-  const result = await findMovie(slug);
-  if (!result) return null;
-  const { movie, sources } = result;
+  const movie = await findMovieRow(slug);
+  if (!movie) return null;
   const base = card(movie);
   // Verified TMDB identities only, so most of the catalog has no rows here.
   // `actor`/`director` below stay in the payload for exactly that reason.
   const identity = creditIdentity(movie);
-  const credits = identity
-    ? await creditsForMovie(identity.mediaType, identity.tmdbId)
-    : [];
-  const reviews = orderReviews(await reviewsForMovie(movie.id), movie.canonical_slug);
+  // Sources, credits and reviews only need the movie row: read them side by side.
+  const [sources, credits, reviewRows] = await Promise.all([
+    movieSources(movie.id),
+    identity ? creditsForMovie(identity.mediaType, identity.tmdbId) : [],
+    reviewsForMovie(movie.id)
+  ]);
+  const reviews = orderReviews(reviewRows, movie.canonical_slug);
   return {
     status: true,
     movie: {

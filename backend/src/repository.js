@@ -2018,23 +2018,31 @@ function movieBySlugSql(columns) {
 export const FIND_MOVIE_SQL = movieBySlugSql('m.*');
 export const FIND_MOVIE_ID_SQL = movieBySlugSql('m.id');
 
-export async function findMovie(slug) {
+/** The ready movie a slug resolves to (canonical, provider slug, then alias), or null. */
+export async function findMovieRow(slug) {
   const movieResult = await pool.query(FIND_MOVIE_SQL, [slug]);
-  let movie = movieResult.rows[0];
-  if (!movie) {
-    const aliased = await pool.query(
-      "SELECT m.* FROM movie_slug_aliases a JOIN movies m ON m.id=a.movie_id WHERE a.slug=$1 AND m.catalog_state='ready'",
-      [slug]
-    );
-    movie = aliased.rows[0];
-  }
-  if (!movie) return null;
+  if (movieResult.rows[0]) return movieResult.rows[0];
+  const aliased = await pool.query(
+    "SELECT m.* FROM movie_slug_aliases a JOIN movies m ON m.id=a.movie_id WHERE a.slug=$1 AND m.catalog_state='ready'",
+    [slug]
+  );
+  return aliased.rows[0] || null;
+}
+
+/** A movie's available provider sources, in playback priority order. */
+export async function movieSources(movieId) {
   const sources = await pool.query(
     'SELECT * FROM movie_provider_sources WHERE movie_id=$1 AND availability=true ' +
     'ORDER BY priority ASC, provider ASC',
-    [movie.id]
+    [movieId]
   );
-  return { movie, sources: sources.rows };
+  return sources.rows;
+}
+
+export async function findMovie(slug) {
+  const movie = await findMovieRow(slug);
+  if (!movie) return null;
+  return { movie, sources: await movieSources(movie.id) };
 }
 
 const imagePresent = (alias) =>

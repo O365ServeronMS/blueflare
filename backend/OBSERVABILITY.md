@@ -115,6 +115,7 @@ links; a unique-index violation in an upsert repeating every cycle.
 | Line | Meaning | Look when |
 | --- | --- | --- |
 | `[api] image cache sweep files=… bytes=… evicted=… freedBytes=… tmpRemoved=…` | hourly sweep, normally `evicted=0` | `tmpRemoved` > 0: image builds crash between write and rename |
+| `[api] postgres warm-up: <ok>/4 clients, <message>` (warn) | the boot warm-up of the api pool's `min` clients failed in part; requests open clients on demand | repeated at every boot |
 | `[api] request failed` (error) | an unhandled request error | any |
 | `[api]` or `[worker] list snapshot stale gen=… age=…s → SQL` (warn) | the list snapshot (or the search index loaded from it) is older than 50 min; lists and search run SQL until the next build. Once per `gen` | the worker is not completing cycles |
 | `[api] search index refresh failed: …` (warn) | the 5 s search-index poller threw | repeated |
@@ -141,6 +142,12 @@ SELECT calls, round(total_exec_time::numeric, 1) AS total_ms, round(mean_exec_ti
        rows, left(query, 240) AS query
 FROM pg_stat_statements WHERE query ILIKE '%FROM movies%' ORDER BY total_exec_time DESC LIMIT 20;
 ```
+
+Sessions per process: `SELECT application_name, state, count(*) FROM pg_stat_activity GROUP BY 1, 2;`
+shows `blueflare-api` (≥ 4 rows, idle, once warmed) and `blueflare-worker`. A
+`?application_name=` in `DATABASE_URL` wins over the pool profile, which wins over `PGAPPNAME`. pg-pool
+never reopens clients to reach `min`: after a postgres restart or connection errors the api sits
+below 4 until load opens clients again (an api restart re-runs the warm-up).
 
 Use `EXPLAIN (ANALYZE, BUFFERS)` on representative home/list/search queries before
 and after an index change (migration 004 holds the read-path indexes and `pg_trgm`). Keep an

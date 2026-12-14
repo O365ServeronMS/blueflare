@@ -9,7 +9,16 @@ import {
   redisHealth
 } from './cache.js';
 import { config } from './config.js';
-import { closeDatabase, logPostgresJit, migrate, postgresHealth } from './db.js';
+import {
+  closeDatabase,
+  configurePool,
+  logPostgresJit,
+  migrate,
+  pool,
+  POOL_PROFILES,
+  postgresHealth,
+  warmPool
+} from './db.js';
 import { formatSweepStats, sweepImageCache } from './imageCacheSweep.js';
 import { serveSignedImage } from './images.js';
 import { setLearnedDeadHosts } from './imageHostRegistry.js';
@@ -35,6 +44,9 @@ import { reviewsCacheKey } from './reviewOrder.js';
 import { listCacheKey, listSort } from './ratingSort.js';
 import { normalizeCreditRole } from './people.js';
 import { createAccountHandler, isAccountPath } from './meApi.js';
+
+// Before migrate(): its connection is the pool's first and must carry the api profile.
+configurePool('api');
 
 // Account routes are per-user and never cached: no Valkey, no getOrBuild.
 const handleAccountRoute = createAccountHandler();
@@ -369,6 +381,8 @@ applyKeepAlive(server);
 
 server.listen(config.port, '0.0.0.0', () => {
   console.log('[api] listening on 0.0.0.0:' + config.port);
+  // Fire-and-forget: the first requests never wait for it, and it never throws.
+  void warmPool(pool, POOL_PROFILES.api.min);
 });
 
 function scheduleImageHostRegistry() {

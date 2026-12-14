@@ -10,7 +10,7 @@ import { MoviePlayer } from "@/components/MoviePlayer";
 import { LastWatchedBadge } from "@/components/LastWatchedBadge";
 import { ReviewsSection } from "@/components/ReviewsSection";
 import { RecommendationRail } from "@/components/RecommendationRail";
-import { getMovieServer } from "@/lib/catalog-server";
+import { getMovieServer, getRecommendationsServer } from "@/lib/catalog-server";
 import { episodeWatchKey, findEpisodeByWatchKey, resolveServerIndex } from "@/lib/episodes";
 import { fallbackReturnToForSource, hrefWithReturnTo, inferNavSourceFromMovie, returnToFromSearchParams } from "@/lib/navigation";
 import { getDisplayRating, stripHtml } from "@/lib/utils";
@@ -66,9 +66,16 @@ export async function generateMetadata({ params }: { params: Params }): Promise<
 export default async function MoviePage({ params, searchParams }: { params: Params; searchParams: SearchParams }) {
   await connection();
   const { slug } = await params;
+  // Started before the movie is awaited so both API calls overlap; the `.catch` is attached at
+  // creation so a rejection is never unhandled, even when the page then calls notFound().
+  const prefetchedRecommendations = getRecommendationsServer(slug).catch(() => [] as MovieCard[]);
   const query = await searchParams;
   const movie = await getMovieServer(slug);
   if (!movie) notFound();
+  // An alias resolves to another canonical slug, and /api/recommendations matches canonical slugs only.
+  const recommendations = movie.slug === slug.trim()
+    ? prefetchedRecommendations
+    : getRecommendationsServer(movie.slug).catch(() => [] as MovieCard[]);
 
   const urlParams = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
@@ -161,7 +168,7 @@ export default async function MoviePage({ params, searchParams }: { params: Para
       </div>
 
       <Suspense fallback={null}>
-        <RecommendationRail slug={movie.slug} returnTo={returnTo} />
+        <RecommendationRail items={recommendations} returnTo={returnTo} />
       </Suspense>
     </article>
   );

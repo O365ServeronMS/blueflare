@@ -19,6 +19,42 @@ pool.on('error', (error) => {
   console.error('[postgres] idle client error', error);
 });
 
+/**
+ * Per-process pool settings. `min` only stops the idle reaper closing clients below it (pg-pool
+ * never opens clients to reach it), so the api keeps four warm connections after warmPool; the
+ * worker keeps today's behaviour. `application_name` shows the process in pg_stat_activity.
+ */
+export const POOL_PROFILES = Object.freeze({
+  api: Object.freeze({ min: 4, application_name: 'blueflare-api' }),
+  worker: Object.freeze({ min: 0, application_name: 'blueflare-worker' })
+});
+
+/**
+ * Apply a process profile to the shared pool. pg-pool reads `options.min` at run time and builds
+ * every client from `options`, so this works as long as it runs before the first connect (migrate).
+ * Scripts and tests that never call it keep the defaults above.
+ */
+export function configurePool(role, target = pool) {
+  const profile = Object.hasOwn(POOL_PROFILES, role) ? POOL_PROFILES[role] : null;
+  if (!profile) throw new Error('configurePool: unknown role ' + JSON.stringify(role));
+  Object.assign(target.options, profile);
+  return target;
+}
+
+/**
+ * Open `n` clients at once and return them to the pool as idle. Never throws: a failure (postgres
+ * down, pool full) logs one warning, and every client that did connect is released.
+ */
+export async function warmPool(target, n) {
+  const results = await Promise.allSettled(Array.from({ length: n }, () => target.connect()));
+  const ok = results.filter((result) => result.status === 'fulfilled');
+  for (const result of ok) result.value.release();
+  const failed = results.find((result) => result.status === 'rejected');
+  if (failed) {
+    console.warn('[api] postgres warm-up: ' + ok.length + '/' + n + ' clients, ' + (failed.reason?.message ?? String(failed.reason)));
+  }
+}
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const migrationsDirectory = path.resolve(here, '../migrations');
 

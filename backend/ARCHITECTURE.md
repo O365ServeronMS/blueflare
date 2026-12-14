@@ -67,6 +67,9 @@ connects to the provider. PostgreSQL and Valkey stay private to the Compose netw
   missing or inconsistent snapshot drops the index (SQL); a Valkey error keeps it until it is too old.
 - PostgreSQL sessions from `src/db.js` run with `jit=off` (pool `options`); JIT cost 30–50 ms per
   catalog query. `api` and `worker` log `postgres jit=<v>` at boot.
+- `configurePool(role)` (`POOL_PROFILES` in `src/db.js`) runs before `migrate()`: the `api` pool keeps
+  `min: 4` clients, opened by `warmPool` after `listen` (a new connection costs ~9 ms p50), the
+  `worker` keeps `min: 0`; both set `application_name` ([OBSERVABILITY.md](OBSERVABILITY.md#postgres-diagnostics)).
 - Reads that only feed cards (list, rating, search, home rails, person, recommendations,
   `/api/cards`) select `CARD_COLUMNS` (28 of the 66 `movies` columns), not `*`; the fixed-text ones
   (rows by id, cards by slug, person, the recommendation source lookup and ranked rail) run as named

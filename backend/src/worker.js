@@ -9,7 +9,7 @@ import { config } from './config.js';
 import { mapLimit } from './concurrency.js';
 import { syncTmdbReviews } from './tmdbReviewsSync.js';
 import { refreshTmdbCredits } from './tmdbCreditsSync.js';
-import { closeDatabase, logPostgresJit, migrate } from './db.js';
+import { closeDatabase, configurePool, logPostgresJit, migrate } from './db.js';
 import { revalidateFrontend } from './frontendRevalidation.js';
 import { normalizeKkphim, normalizeNguonc } from './normalize.js';
 import { collectHeroTrending } from './heroTrending.js';
@@ -1048,6 +1048,9 @@ function startCatalogAuditLoop() {
     onChanged: (slugs) => invalidateForSlugs(slugs, { minGapMs: OFF_CYCLE_SNAPSHOT_GAP_MS })
   }).catch((error) => console.error('[worker] catalog audit loop stopped unexpectedly', error));
 }
+
+// Before migrate(): its connection is the pool's first and must carry the worker profile.
+configurePool('worker');
 
 try {
   await runWorkerLoop({

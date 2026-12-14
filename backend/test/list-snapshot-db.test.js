@@ -559,8 +559,14 @@ dbTest('recommendationsForSlug = the old three-lookup version, card for card, on
     ['seed-bo-001', 'tmdb_lookup_id', 990050], ['seed-bo-002', 'tmdb_image_fallback_id', 990051],
     ['seed-bo-003', 'tmdb_lookup_id', 990060], ['seed-le-no-image', 'tmdb_lookup_id', 990070],
     ['seed-le-no-stream', 'tmdb_lookup_id', 990071], ['seed-le-hidden', 'tmdb_lookup_id', 990072],
-    ['seed-bo-vuong-quoc-phan-1', 'tmdb_lookup_id', 990080]
+    ['seed-bo-vuong-quoc-phan-1', 'tmdb_lookup_id', 990080],
+    // Both guesses, each with its own list: the lookup id's list wins.
+    ['seed-bo-004', 'tmdb_lookup_id', 990090], ['seed-bo-004', 'tmdb_image_fallback_id', 990091],
+    // With the verified identity below (movie:990120 on a tv row), the lookup pair is tv:990120.
+    ['seed-hh-001', 'tmdb_lookup_id', 990120]
   ];
+  // A verified identity whose tmdb_media_type differs from the row's media_type.
+  const typeFlip = ['seed-hh-001', 990120, 'movie'];
   const range = (from, count) => Array.from({ length: count }, (_, i) => from + i);
   const lists = [
     // seed-le-002: self, a tv id, an unknown id, duplicates; 20+ hits, so no genre fill.
@@ -572,7 +578,13 @@ dbTest('recommendationsForSlug = the old three-lookup version, card for card, on
     // The list of the lookup id beside the verified one: must not be used.
     ['tv', 990080, [990002], []],
     // seed-bo-003's guessed identity (four hits: a rail under RECOMMENDATION_MINIMUM is empty).
-    ['tv', 990060, [990001, 990002, 990050, 990051], []]
+    ['tv', 990060, [990001, 990002, 990050, 990051], []],
+    // seed-bo-004's fallback list, stored first so a loosened pick meets it first: must not be used.
+    ['tv', 990091, [990060, 990050, 990001, 990002], []],
+    // seed-bo-004's lookup list: wins.
+    ['tv', 990090, [990002, 990001, 990050, 990051], []],
+    // seed-hh-001: a list under the row's media_type, not its verified tmdb_media_type: must not be used.
+    ['tv', 990120, [800010, 800011, 800012, 800013, 800014], []]
   ];
   const slugs = ['seed-le-002', 'seed-le-003', 'seed-le-001', 'seed-bo-vuong-quoc-phan-1', 'seed-bo-vuong-quoc',
     'seed-bo-dong-song-phan-2', 'seed-bo-001', 'seed-bo-003', 'seed-bo-004', 'seed-hh-001', 'seed-tv-001',
@@ -581,6 +593,7 @@ dbTest('recommendationsForSlug = the old three-lookup version, card for card, on
     for (const [slug, column, value] of guesses) {
       await db.pool.query('UPDATE movies SET ' + column + '=$2 WHERE canonical_slug=$1', [slug, value]);
     }
+    await db.pool.query('UPDATE movies SET tmdb_id=$2, tmdb_media_type=$3 WHERE canonical_slug=$1', typeFlip);
     for (const [mediaType, tmdbId, recommended, similar] of lists) {
       await db.pool.query(
         "INSERT INTO tmdb_recommendations (media_type, tmdb_id, recommended_ids, similar_ids, status) VALUES ($1,$2,$3,$4,'ok')",
@@ -603,9 +616,14 @@ dbTest('recommendationsForSlug = the old three-lookup version, card for card, on
     assert.deepEqual(results['seed-le-003'].slice(0, 3), ['seed-le-012', 'seed-le-013', 'seed-le-014']);
     assert.deepEqual(results['seed-bo-vuong-quoc-phan-1'].slice(0, 3), ['seed-bo-dong-song-phan-2', 'seed-bo-001', 'seed-bo-002']);
     assert.equal(results['seed-bo-003'][0], 'seed-bo-vuong-quoc-phan-2');
+    assert.deepEqual(results['seed-bo-004'].slice(0, 4),
+      ['seed-bo-dong-song-phan-2', 'seed-bo-vuong-quoc-phan-2', 'seed-bo-001', 'seed-bo-002'], 'the lookup list, not the fallback one');
+    assert.ok(results['seed-hh-001'].length > 0, 'seed-hh-001 still gets a genre-fill rail');
+    assert.ok(results['seed-hh-001'].every((slug) => !slug.startsWith('seed-le-')), 'the tv:990120 list is never used for movie:990120');
   } finally {
     await db.pool.query('DELETE FROM tmdb_recommendations WHERE (media_type, tmdb_id) IN ' +
-      "(('movie', 800002), ('movie', 800003), ('tv', 990001), ('tv', 990080), ('tv', 990060))");
+      "(('movie', 800002), ('movie', 800003), ('tv', 990001), ('tv', 990080), ('tv', 990060), ('tv', 990091), ('tv', 990090), ('tv', 990120))");
+    await db.pool.query('UPDATE movies SET tmdb_id=NULL, tmdb_media_type=NULL WHERE canonical_slug=$1', [typeFlip[0]]);
     await db.pool.query('UPDATE movies SET tmdb_lookup_id=NULL, tmdb_image_fallback_id=NULL WHERE canonical_slug = ANY($1::text[])',
       [guesses.map(([slug]) => slug)]);
   }

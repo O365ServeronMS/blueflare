@@ -1251,30 +1251,26 @@ export async function listPersonMovies(personId, options = {}) {
     '    catalog_sort_at DESC NULLS LAST' +
     ') ';
 
-  // The page query carries the total (count(*) OVER ()), so a normal page is one query; only a
-  // page past the end counts again, then serves the last page (listByRating does the same).
-  const pageAt = (pageNumber) => pool.query(
-    hits + ', paged AS (SELECT credit_media_type, credit_tmdb_id, id, catalog_sort_at, year, canonical_slug, ' +
-    'count(*) OVER () AS person_total FROM hits ORDER BY ' + LIST_ORDER_SQL +
-    ' LIMIT $' + (values.length + 1) + ' OFFSET $' + (values.length + 2) + ') ' +
-    'SELECT paged.credit_media_type, paged.credit_tmdb_id, m.*, paged.person_total FROM paged JOIN movies m ON m.id = paged.id ' +
+  // One query for every page: `total` counts the hits once, and the page's OFFSET is clamped in SQL
+  // to the last page, so a page past the end costs no extra round trip (it used to count again and
+  // query a third time). An empty list still yields one row (LEFT JOIN) that carries the total 0.
+  const limitParam = '$' + (values.length + 1);
+  const offsetParam = '$' + (values.length + 2);
+  const result = await pool.query(
+    hits + ', total AS (SELECT count(*)::integer AS n FROM hits), ' +
+    'paged AS (SELECT h.credit_media_type, h.credit_tmdb_id, h.id, h.catalog_sort_at, h.year, h.canonical_slug ' +
+    'FROM total CROSS JOIN LATERAL (SELECT * FROM hits ORDER BY ' + LIST_ORDER_SQL +
+    ' LIMIT ' + limitParam + '::integer OFFSET LEAST(' + offsetParam + '::integer, ' +
+    'GREATEST(total.n - 1, 0) / ' + limitParam + '::integer * ' + limitParam + '::integer)) h) ' +
+    'SELECT total.n AS person_total, paged.credit_media_type, paged.credit_tmdb_id, m.* ' +
+    'FROM total LEFT JOIN (paged JOIN movies m ON m.id = paged.id) ON true ' +
     'ORDER BY paged.catalog_sort_at DESC NULLS LAST, paged.year DESC NULLS LAST, paged.canonical_slug ASC',
-    [...values, limit, (pageNumber - 1) * limit]
+    [...values, limit, (requestedPage - 1) * limit]
   );
-  let page = requestedPage;
-  let result = await pageAt(page);
-  let totalItems = result.rows.length ? Number(result.rows[0].person_total) : null;
-  if (totalItems === null) {
-    const count = await pool.query(hits + 'SELECT count(*)::integer AS count FROM hits', values);
-    totalItems = count.rows[0]?.count || 0;
-    const lastPage = Math.max(1, Math.ceil(totalItems / limit));
-    if (page > lastPage) {
-      page = lastPage;
-      if (totalItems > 0) result = await pageAt(page);
-    }
-  }
+  const totalItems = Number(result.rows[0]?.person_total) || 0;
+  const page = Math.min(requestedPage, Math.max(1, Math.ceil(totalItems / limit)));
   const totalPages = Math.max(1, Math.ceil(totalItems / limit));
-  const rows = result.rows.map(({ person_total: _total, ...row }) => row);
+  const rows = result.rows.filter((row) => row.id != null).map(({ person_total: _total, ...row }) => row);
   return { rows, page, limit, totalItems, totalPages };
 }
 

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { MovieCard } from "@/components/MovieCard";
 import { Pagination } from "@/components/Pagination";
@@ -45,6 +46,7 @@ export default async function ListPage({ params, searchParams }: { params: Param
   if (sort) currentSearch.set("sort", sort);
   if (page > 1) currentSearch.set("page", String(page));
   const data = await getListServer(type, page, { sort });
+  if (!data) notFound();
   const returnTo = createReturnToPath(`/list/${type}`, currentSearch.toString()) || `/list/${type}`;
   const heading = typeTitle(type) || data.title;
   const gridLabel = sort ? `${heading}, xếp theo điểm` : heading;

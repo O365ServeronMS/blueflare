@@ -181,16 +181,21 @@ export function createAccountHandler({
     }
   }
 
-  async function authenticate(request) {
+  // A renewal sets `x-session-expires` on the response, so whatever status follows carries it and the
+  // Next proxy re-issues the cookie with the new Expires (the browser cookie never slides otherwise).
+  async function authenticate(request, response) {
     const token = bearerToken(request);
     if (!token) throw new ApiError(401, 'unauthorized');
     const session = await repo.findSession(hashToken(token));
     const state = assessSession(session, now());
     if (!state.valid) throw new ApiError(401, 'unauthorized');
     if (state.renew) {
-      await repo.renewSession(session.id, sessionExpiry(now())).catch((error) => {
+      const expiresAt = sessionExpiry(now());
+      const renewed = await repo.renewSession(session.id, expiresAt).catch((error) => {
         logger.warn?.('[api] session renew failed', error.message);
+        return 0;
       });
+      if (renewed === 1) response.setHeader('x-session-expires', expiresAt.toISOString());
     }
     return { userId: session.user_id, email: session.email, imported: Boolean(session.imported_at), token };
   }
@@ -258,7 +263,7 @@ export function createAccountHandler({
   // Admin = session email in ADMIN_EMAILS. Registration is unverified, so the
   // admin account must exist (unique email) and must never be deletable here.
   async function admin(request, response, rest) {
-    const session = await authenticate(request);
+    const session = await authenticate(request, response);
     if (!admins.has(session.email)) throw new ApiError(404, 'not_found');
     const method = request.method;
     const url = new URL(request.url, 'http://x');
@@ -323,7 +328,7 @@ export function createAccountHandler({
     if (pathname === '/api/auth/login') { allow(['POST']); return login(request, response); }
     if (pathname === '/api/auth/logout') {
       allow(['POST']);
-      const session = await authenticate(request);
+      const session = await authenticate(request, response);
       await repo.deleteSession(hashToken(session.token));
       send(response, 204);
       return;
@@ -355,7 +360,7 @@ export function createAccountHandler({
       history: rest.length ? ['PUT', 'DELETE'] : ['GET', 'DELETE']
     }[head];
     allow(routeMethods);
-    const session = await authenticate(request);
+    const session = await authenticate(request, response);
     const userId = session.userId;
 
     if (head === '') {

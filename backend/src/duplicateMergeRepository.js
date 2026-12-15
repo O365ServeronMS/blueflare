@@ -87,24 +87,6 @@ export async function mergeDuplicate(keepId, dropId, renameTo = null) {
 
     await client.query('UPDATE movie_provider_sources SET movie_id=$1, updated_at=now() WHERE movie_id=$2', [keepId, dropId]);
 
-    const merged = mergedMovie(keep, incomingFromRow(drop));
-    const thumbAsset = merged.thumbSourceUrl === drop.thumb_source_url ? drop.thumb_asset_id : keep.thumb_asset_id;
-    const posterAsset = merged.posterSourceUrl === drop.poster_source_url ? drop.poster_asset_id : keep.poster_asset_id;
-    await client.query(
-      'UPDATE movies SET title=$2, original_title=$3, normalized_title=$4, normalized_original_title=$5, ' +
-      'media_type=$6, display_type=$7, year=$8, tmdb_id=$9, imdb_id=$10, overview=$11, thumb_source_url=$12, ' +
-      'poster_source_url=$13, quality=$14, language=$15, status=$16, episode_current=$17, episode_total=$18, ' +
-      'duration=$19, actors=$20, directors=$21, genres=$22, countries=$23, ratings=$24, primary_provider=$25, ' +
-      'provider_updated_at=$26, thumb_asset_id=$27, poster_asset_id=$28, ' +
-      'catalog_sort_at=COALESCE($26, catalog_sort_at), updated_at=now() WHERE id=$1',
-      [keepId, merged.title, merged.originalTitle, merged.normalizedTitle, merged.normalizedOriginalTitle,
-        merged.mediaType, merged.displayType, merged.year, merged.tmdbId, merged.imdbId, merged.overview,
-        merged.thumbSourceUrl, merged.posterSourceUrl, merged.quality, merged.language, merged.status,
-        merged.episodeCurrent, merged.episodeTotal, merged.duration, JSON.stringify(merged.actors),
-        JSON.stringify(merged.directors), JSON.stringify(merged.genres), JSON.stringify(merged.countries),
-        JSON.stringify(merged.ratings), merged.primaryProvider, merged.providerUpdatedAt, thumbAsset, posterAsset]
-    );
-
     await client.query(
       'INSERT INTO user_favorites (user_id, movie_id, created_at) ' +
       'SELECT user_id, $1, created_at FROM user_favorites WHERE movie_id=$2 ON CONFLICT DO NOTHING', [keepId, dropId]
@@ -123,6 +105,25 @@ export async function mergeDuplicate(keepId, dropId, renameTo = null) {
 
     await client.query('UPDATE movie_slug_aliases SET movie_id=$1 WHERE movie_id=$2', [keepId, dropId]);
     await client.query('DELETE FROM movies WHERE id=$1', [dropId]);
+    // After the delete: the kept row may take the dropped row's imdb/tmdb id, which the unique
+    // identity indexes refuse while the dropped row still holds it.
+    const merged = mergedMovie(keep, incomingFromRow(drop));
+    const thumbAsset = merged.thumbSourceUrl === drop.thumb_source_url ? drop.thumb_asset_id : keep.thumb_asset_id;
+    const posterAsset = merged.posterSourceUrl === drop.poster_source_url ? drop.poster_asset_id : keep.poster_asset_id;
+    await client.query(
+      'UPDATE movies SET title=$2, original_title=$3, normalized_title=$4, normalized_original_title=$5, ' +
+      'media_type=$6, display_type=$7, year=$8, tmdb_id=$9, imdb_id=$10, overview=$11, thumb_source_url=$12, ' +
+      'poster_source_url=$13, quality=$14, language=$15, status=$16, episode_current=$17, episode_total=$18, ' +
+      'duration=$19, actors=$20, directors=$21, genres=$22, countries=$23, ratings=$24, primary_provider=$25, ' +
+      'provider_updated_at=$26, thumb_asset_id=$27, poster_asset_id=$28, ' +
+      'catalog_sort_at=COALESCE($26, catalog_sort_at), updated_at=now() WHERE id=$1',
+      [keepId, merged.title, merged.originalTitle, merged.normalizedTitle, merged.normalizedOriginalTitle,
+        merged.mediaType, merged.displayType, merged.year, merged.tmdbId, merged.imdbId, merged.overview,
+        merged.thumbSourceUrl, merged.posterSourceUrl, merged.quality, merged.language, merged.status,
+        merged.episodeCurrent, merged.episodeTotal, merged.duration, JSON.stringify(merged.actors),
+        JSON.stringify(merged.directors), JSON.stringify(merged.genres), JSON.stringify(merged.countries),
+        JSON.stringify(merged.ratings), merged.primaryProvider, merged.providerUpdatedAt, thumbAsset, posterAsset]
+    );
     await client.query(
       'INSERT INTO movie_slug_aliases (slug, movie_id) VALUES ($1,$2) ' +
       'ON CONFLICT (slug) DO UPDATE SET movie_id=EXCLUDED.movie_id', [drop.canonical_slug, keepId]

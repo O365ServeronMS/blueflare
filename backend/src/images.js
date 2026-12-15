@@ -3,8 +3,8 @@ import {
   createHmac,
   timingSafeEqual
 } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { rename, stat, unlink } from 'node:fs/promises';
+import { open, rename, unlink } from 'node:fs/promises';
+import { pipeline } from 'node:stream';
 import sharp from 'sharp';
 import { config } from './config.js';
 import { isAllowedImageHost, isDeadImageHost } from './imageHostRegistry.js';
@@ -106,6 +106,46 @@ async function fetchSource(url) {
   }
 }
 
+/** Open a cached file; null when it is gone (the hourly sweep may unlink it after `find`). */
+async function openCached(filename) {
+  if (!filename) return null;
+  try {
+    return await open(filename, 'r');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/**
+ * Answer from an open handle. The sweep unlinking the file now cannot break the open fd; the
+ * read stream closes it on end, error or client abort, and an error after headers destroys the response.
+ */
+async function sendCached(request, response, handle, etag) {
+  let size;
+  try {
+    size = (await handle.stat()).size;
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+  if (request.headers['if-none-match'] === etag || request.method === 'HEAD') {
+    await handle.close().catch(() => {});
+    if (request.headers['if-none-match'] === etag) response.writeHead(304, { etag }).end();
+    else response.writeHead(200, cachedHeaders(size, etag)).end();
+    return;
+  }
+  response.writeHead(200, cachedHeaders(size, etag));
+  pipeline(handle.createReadStream(), response, () => {});
+}
+
+const cachedHeaders = (size, etag) => ({
+  'cache-control': 'public, max-age=31536000, immutable',
+  'content-length': size,
+  'content-type': 'image/webp',
+  etag
+});
+
 export async function serveSignedImage(request, response, pathname, searchParams) {
   const assetMatch = pathname.match(/^\/i\/([md])\/([0-9a-f-]{36})\.webp$/i);
   if (assetMatch && assetIdPattern.test(assetMatch[2])) {
@@ -118,9 +158,9 @@ export async function serveSignedImage(request, response, pathname, searchParams
       response.writeHead(404).end();
       return true;
     }
-    let filename = await imageStore.find(variant, assetId);
-    let cacheStatus = filename ? 'IMAGE-DISK-HIT' : 'IMAGE-DISK-MISS';
-    if (!filename) {
+    let handle = await openCached(await imageStore.find(variant, assetId));
+    let cacheStatus = handle ? 'IMAGE-DISK-HIT' : 'IMAGE-DISK-MISS';
+    if (!handle) {
       const key = variant + ':' + assetId;
       const remembered = sourceFailures.get(key);
       if (remembered) {
@@ -149,6 +189,7 @@ export async function serveSignedImage(request, response, pathname, searchParams
         imageInFlight.set(key, pending);
         pending.finally(() => imageInFlight.delete(key)).catch(() => {});
       }
+      let filename;
       try {
         filename = await pending;
       } catch (error) {
@@ -162,23 +203,11 @@ export async function serveSignedImage(request, response, pathname, searchParams
         respondSourceFailure(response, sourceFailures.get(key));
         return true;
       }
+      handle = await open(filename, 'r');
       cacheStatus = 'IMAGE-BUILD';
     }
     observeCache(cacheStatus);
-    const metadata = await stat(filename);
-    const etag = '"v3-' + variant + '-' + assetId + '"';
-    if (request.headers['if-none-match'] === etag) {
-      response.writeHead(304, { etag });
-      response.end();
-      return true;
-    }
-    response.writeHead(200, {
-      'cache-control': 'public, max-age=31536000, immutable',
-      'content-length': metadata.size,
-      'content-type': 'image/webp', etag
-    });
-    if (request.method === 'HEAD') response.end();
-    else createReadStream(filename).pipe(response);
+    await sendCached(request, response, handle, '"v3-' + variant + '-' + assetId + '"');
     return true;
   }
 
@@ -212,9 +241,9 @@ export async function serveSignedImage(request, response, pathname, searchParams
     return true;
   }
 
-  let filename = await imageStore.find(variant, expectedHash);
-  let cacheStatus = filename ? 'IMAGE-DISK-HIT' : 'IMAGE-DISK-MISS';
-  if (!filename) {
+  let handle = await openCached(await imageStore.find(variant, expectedHash));
+  let cacheStatus = handle ? 'IMAGE-DISK-HIT' : 'IMAGE-DISK-MISS';
+  if (!handle) {
     const key = variant + ':' + expectedHash;
     let pending = imageInFlight.get(key);
     if (!pending) {
@@ -241,25 +270,10 @@ export async function serveSignedImage(request, response, pathname, searchParams
       imageInFlight.set(key, pending);
       pending.finally(() => imageInFlight.delete(key)).catch(() => {});
     }
-    filename = await pending;
+    handle = await open(await pending, 'r');
     cacheStatus = 'IMAGE-BUILD';
   }
   observeCache(cacheStatus);
-
-  const metadata = await stat(filename);
-  const etag = '"v2-' + variant + '-' + expectedHash + '"';
-  if (request.headers['if-none-match'] === etag) {
-    response.writeHead(304, { etag });
-    response.end();
-    return true;
-  }
-
-  response.writeHead(200, {
-    'cache-control': 'public, max-age=31536000, immutable',
-    'content-length': metadata.size,
-    'content-type': 'image/webp',
-    etag
-  });
-  createReadStream(filename).pipe(response);
+  await sendCached(request, response, handle, '"v2-' + variant + '-' + expectedHash + '"');
   return true;
 }

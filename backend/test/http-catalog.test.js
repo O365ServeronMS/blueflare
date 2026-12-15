@@ -6,6 +6,7 @@ import {
   JSON_TYPE,
   MISS,
   assertCatalog200,
+  assertCatalog404,
   assertListEnvelope,
   assertMissThenHit,
   call,
@@ -153,13 +154,23 @@ dbTest('/api/list: bad page values fall back to page 1, a huge page is clamped',
   assert.deepEqual(slugs(huge.body), SEED.page('phim-le', SEED.totalPages('phim-le')));
 });
 
-dbTest('/api/list: an unknown type answers 200 with the list envelope, never a 5xx', async () => {
-  const result = await get('/api/list?type=khong-co-loai-nay');
-  assertCatalog200(result, MISS);
-  assertListEnvelope(result.body);
-  const odd = await get('/api/list?type=' + encodeURIComponent("'; drop table movies; --%_"));
-  assertCatalog200(odd);
-  assertListEnvelope(odd.body);
+dbTest('/api/list: an unknown type is 404 with the short public cache and writes no cache key', async () => {
+  assertCatalog404(await get('/api/list?type=khong-co-loai-nay'), 'List type not found');
+  assertCatalog404(await get('/api/list?type=khong-co-loai-nay&page=2&sort=rating'), 'List type not found');
+  assertCatalog404(await get('/api/list?type=' + encodeURIComponent("'; drop table movies; --%_")), 'List type not found');
+  const redis = await ctx.kit.redisClient(ctx.stack.redisUrl);
+  try {
+    const keys = await redis.keys('response:*');
+    for (const key of keys) assert.doesNotMatch(key, /khong-co-loai-nay|drop table/, key);
+  } finally {
+    await redis.quit();
+  }
+  // The five valid types (and the default, and a case/space variant of one) still answer 200.
+  for (const type of ['', 'phim-moi-cap-nhat', 'phim-le', 'phim-bo', 'hoat-hinh', 'tv-shows', '%20PHIM-LE%20']) {
+    const result = await get('/api/list' + (type ? '?type=' + type : ''));
+    assertCatalog200(result);
+    assertListEnvelope(result.body);
+  }
 });
 
 dbTest('/api/list?sort=rating: honoured on phim-le/phim-bo/tv-shows, ignored elsewhere', async () => {

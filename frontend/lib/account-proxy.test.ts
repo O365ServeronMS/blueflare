@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  clientIp, handleAuthCredentials, handleLogout, handleMe, isCloudflareAddress, resolveMePath
+  BODY_LIMIT_BYTES, clientIp, handleAuthCredentials, handleLogout, handleMe, isCloudflareAddress, resolveMePath
 } from "@/lib/account-proxy";
 
 const ORIGIN = "https://phim.bluesia.net";
@@ -161,6 +161,120 @@ describe("/api/me", () => {
     await handleMe(req("PUT", "/api/me/history/x", { ...sameOrigin, cookie: `bf_session=${TOKEN}` }, '{"serverName":"S","episodeKey":"tap-1","episodeName":"Tập 1"}'), ["history", "x"]);
     expect(fetchMock.mock.calls[1][1].body).toBe('{"serverName":"S","episodeKey":"tap-1","episodeName":"Tập 1"}');
     expect(fetchMock.mock.calls[1][1].method).toBe("PUT");
+  });
+});
+
+describe("/api/me session renewal (x-session-expires)", () => {
+  const future = () => new Date(Date.now() + 30 * 86_400_000);
+  const me = (method = "GET", path = "/api/me/favorites", segments = ["favorites"]) =>
+    handleMe(req(method, path, { ...sameOrigin, cookie: `bf_session=${TOKEN}` }), segments);
+
+  it("re-issues the cookie with the same token and the new Expires on a renewed 200", async () => {
+    const expires = future();
+    fetchMock.mockResolvedValue(json(200, { items: [] }, { "x-session-expires": expires.toISOString() }));
+    const res = await me();
+    expect(res.status).toBe(200);
+    const cookie = res.headers.get("set-cookie") || "";
+    expect(cookie).toContain(`bf_session=${TOKEN}`);
+    expect(cookie).toContain(`Expires=${expires.toUTCString()}`);
+    expect(cookie).toContain("HttpOnly");
+    expect(res.headers.get("x-session-expires")).toBeNull();
+    expect(await res.json()).toEqual({ items: [] });
+  });
+
+  it("re-issues the cookie on a renewed 204 and on a renewed 4xx answered after auth", async () => {
+    const expires = future();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204, headers: { "x-session-expires": expires.toISOString() } }));
+    const put = await me("PUT", "/api/me/favorites/x", ["favorites", "x"]);
+    expect(put.status).toBe(204);
+    expect(put.headers.get("set-cookie")).toContain(`Expires=${expires.toUTCString()}`);
+    fetchMock.mockResolvedValueOnce(json(404, { error: "not_found" }, { "x-session-expires": expires.toISOString() }));
+    const missing = await me("PUT", "/api/me/favorites/x", ["favorites", "x"]);
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get("set-cookie")).toContain(`bf_session=${TOKEN}`);
+  });
+
+  it("sets no cookie when the header is absent, malformed or in the past", async () => {
+    for (const headers of [{} as Record<string, string>, { "x-session-expires": "not-a-date" }, { "x-session-expires": new Date(Date.now() - 1000).toISOString() }]) {
+      fetchMock.mockResolvedValueOnce(json(200, { items: [] }, headers));
+      const res = await me();
+      expect(res.status).toBe(200);
+      expect(res.headers.get("set-cookie")).toBeNull();
+    }
+  });
+
+  it("clears the cookie on 401 even if the header is present", async () => {
+    fetchMock.mockResolvedValue(json(401, { error: "unauthorized" }, { "x-session-expires": future().toISOString() }));
+    const res = await me();
+    expect(res.status).toBe(401);
+    expect(res.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect(res.headers.get("set-cookie")).not.toContain(TOKEN);
+  });
+});
+
+describe("body limit on chunked bodies", () => {
+  const CHUNK = 8 * 1024;
+  // 1 MB offered in 8 KB chunks, no Content-Length; counts what the proxy pulled.
+  function chunkedBody() {
+    const state = { pulled: 0, cancelled: false };
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (state.pulled >= 1024 * 1024) return controller.close();
+        state.pulled += CHUNK;
+        controller.enqueue(new Uint8Array(CHUNK).fill(120));
+      },
+      cancel() { state.cancelled = true; }
+    }, { highWaterMark: 0 });
+    return { stream, state };
+  }
+  function streamReq(url: string) {
+    const { stream, state } = chunkedBody();
+    const request = new Request(`http://127.0.0.1:3100${url}`, {
+      method: url.startsWith("/api/me") ? "PUT" : "POST",
+      headers: { host: "phim.bluesia.net", "x-forwarded-proto": "https", ...sameOrigin, cookie: `bf_session=${TOKEN}` },
+      body: stream,
+      duplex: "half"
+    } as RequestInit);
+    expect(request.headers.get("content-length")).toBeNull();
+    return { request, state };
+  }
+
+  it("answers 413 on /api/me without buffering past the limit", async () => {
+    const { request, state } = streamReq("/api/me/history/x");
+    const res = await handleMe(request, ["history", "x"]);
+    expect(res.status).toBe(413);
+    expect(state.pulled).toBeLessThanOrEqual(BODY_LIMIT_BYTES + 2 * CHUNK);
+    expect(state.cancelled).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("answers 413 on login without buffering past the limit", async () => {
+    const { request, state } = streamReq("/api/auth/login");
+    const res = await handleAuthCredentials(request, "login");
+    expect(res.status).toBe(413);
+    expect(state.pulled).toBeLessThanOrEqual(BODY_LIMIT_BYTES + 2 * CHUNK);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("still forwards a chunked body under the limit intact", async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+    const text = '{"episodeKey":"tập-1"}';
+    const bytes = new TextEncoder().encode(text);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.slice(0, 17)); // splits the multi-byte "ậ"
+        controller.enqueue(bytes.slice(17));
+        controller.close();
+      }
+    });
+    const request = new Request("http://127.0.0.1:3100/api/me/history/x", {
+      method: "PUT",
+      headers: { host: "phim.bluesia.net", "x-forwarded-proto": "https", ...sameOrigin, cookie: `bf_session=${TOKEN}` },
+      body: stream,
+      duplex: "half"
+    } as RequestInit);
+    expect((await handleMe(request, ["history", "x"])).status).toBe(204);
+    expect(fetchMock.mock.calls[0][1].body).toBe(text);
   });
 });
 

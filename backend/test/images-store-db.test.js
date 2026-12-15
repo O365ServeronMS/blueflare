@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHmac, createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import fsPromises, { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
-import { after, before, test } from 'node:test';
+import { after, before, mock, test } from 'node:test';
 
 // src/images.js (the image cache origin) and src/imageStore.js in-process, against a per-file
 // database and the HTTPS fake upstream. Covers the two variants, the sharded on-disk layout,
@@ -221,6 +222,53 @@ dbTest('a file at the legacy flat path is served without an upstream fetch', asy
   assert.equal(response.status, 200);
   assert.ok(response.body.equals(webp));
   assert.deepEqual(fake.calls({ prefix: '/img/' }), []);
+});
+
+/** Run `fn` with `fs/promises.<name>` wrapped; the ESM named imports of src/ follow via syncBuiltinESMExports. */
+async function withFsHook(name, wrap, fn) {
+  const original = fsPromises[name];
+  const hooked = mock.method(fsPromises, name, wrap(original));
+  syncBuiltinESMExports();
+  try {
+    return await fn();
+  } finally {
+    hooked.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+dbTest('a cached file the sweep unlinks after the existence check is rebuilt (miss path), not a crash or 500', async () => {
+  const id = await addAsset(fake.imageBaseUrl + '/thumb-05.jpg');
+  const first = await get('/i/m/' + id + '.webp');
+  assert.equal(first.status, 200);
+  const file = path.join(cacheDir, 'm', id.slice(0, 2), id + '.webp');
+  fake.reset();
+  let unlinked = 0;
+  const response = await withFsHook('access', (original) => async (target, ...rest) => {
+    await original(target, ...rest);
+    if (target === file && !unlinked) { unlinked += 1; await rm(target); }
+  }, () => get('/i/m/' + id + '.webp'));
+  assert.equal(unlinked, 1);
+  assert.equal(response.status, 200);
+  assert.ok(response.body.equals(first.body));
+  assert.equal(fake.calls({ prefix: '/img/' }).length, 1, 'rebuilt from the source');
+});
+
+dbTest('a file unlinked after open still streams all its bytes', async () => {
+  const id = await addAsset(fake.imageBaseUrl + '/thumb-06.jpg');
+  const first = await get('/i/m/' + id + '.webp');
+  const file = path.join(cacheDir, 'm', id.slice(0, 2), id + '.webp');
+  fake.reset();
+  let opened = 0;
+  const response = await withFsHook('open', (original) => async (target, ...rest) => {
+    const handle = await original(target, ...rest);
+    if (target === file) { opened += 1; await rm(target); }
+    return handle;
+  }, () => get('/i/m/' + id + '.webp'));
+  assert.equal(opened, 1);
+  assert.equal(response.status, 200);
+  assert.ok(response.body.equals(first.body));
+  assert.deepEqual(fake.calls({ prefix: '/img/' }), [], 'served from the open handle');
 });
 
 dbTest('concurrent misses for one asset fetch the source once', async () => {

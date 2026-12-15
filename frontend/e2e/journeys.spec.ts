@@ -119,19 +119,17 @@ test.describe("list", () => {
     await expect(page.locator('nav[aria-label="Phân trang"] [aria-current="page"]')).toHaveText("2");
   });
 
-  test("/list/constructor and /list/__proto__ render the generic list page", async ({ page }) => {
-    // An unknown type is the generic "Danh sách phim" page over the whole catalog (API: unknown
-    // type = no type filter), exactly like any other unknown slug; it was a 5xx error page before the fix.
-    await gotoSettled(page, "/list/khong-biet");
-    const reference = await page.getByRole("region", { name: "Danh sách phim" }).getByRole("heading", { level: 2 }).allTextContents();
-    expect(reference.length).toBe(24);
-    for (const type of ["constructor", "__proto__"]) {
+  test("an unknown list type, including constructor and __proto__, renders the not-found page", async ({ page }) => {
+    // The API answers 404 for any type outside the five lists, so the page calls notFound(): no
+    // full-catalog page under an arbitrary URL, and never the 5xx error page these once produced.
+    for (const type of ["khong-biet", "constructor", "__proto__"]) {
       const response = await page.goto(`/list/${type}`);
-      expect(response?.status(), type).toBe(200);
-      await expect(page.getByRole("heading", { level: 1 })).toHaveText("Danh sách phim");
-      await expect(page.getByRole("region", { name: "Danh sách phim" }).getByRole("heading", { level: 2 })).toHaveText(reference);
+      await expect(page.getByRole("heading", { level: 1 }), type).toHaveText("Không tìm thấy trang.");
       await expect(page.getByText("Không tải được danh mục phim.")).toHaveCount(0);
-      await expect(page.getByRole("navigation", { name: "Sắp xếp" })).toHaveCount(0);
+      await expect(page.getByRole("region", { name: "Danh sách phim" })).toHaveCount(0);
+      // Soft 404 like an unknown movie (loading.tsx streams first): 200 or 404, always noindex.
+      expect([200, 404], type).toContain(response?.status());
+      expect(await page.locator('meta[name="robots"][content*="noindex"]').count(), `${type} is noindex`).toBeGreaterThan(0);
     }
   });
 });

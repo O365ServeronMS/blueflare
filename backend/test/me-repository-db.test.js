@@ -77,7 +77,8 @@ dbTest('sessions: find/renew/delete, expired rows pruned, at most MAX_SESSIONS_P
   assert.ok(!('password_hash' in session));
 
   const later = new Date(Date.now() + 2 * 86400000);
-  await me.renewSession(session.id, later);
+  assert.equal(await me.renewSession(session.id, later), 1);
+  assert.equal(await me.renewSession('00000000-0000-0000-0000-000000000000', later), 0);
   const renewed = await me.findSession('tok-0');
   assert.equal(renewed.expires_at.getTime(), later.getTime());
   assert.ok(renewed.renewed_at >= session.renewed_at);
@@ -207,6 +208,51 @@ dbTest('importUserData: unknown/hidden slugs skipped, repeat-safe, favorites kee
   const stamp = (await pool.query('SELECT imported_at FROM users WHERE id=$1', [user.id])).rows[0].imported_at;
   assert.equal(stamp.getTime(), importedAt.getTime(), 'imported_at is set once');
   assert.deepEqual(await me.importUserData(user.id, [], []), { favorites: 0, history: 0 });
+});
+
+dbTest('importUserData resolves a slug a merge turned into an alias, and two slugs of one movie make one row', async () => {
+  const survivor = (await pool.query(
+    "INSERT INTO movies (canonical_slug, title, normalized_title, media_type, display_type) VALUES ('me-survivor', 's', 's', 'movie', 'single') RETURNING id"
+  )).rows[0].id;
+  await pool.query("INSERT INTO movie_slug_aliases (slug, movie_id) VALUES ('me-merged-away', $1)", [survivor]);
+  const hiddenId = (await pool.query("SELECT id FROM movies WHERE canonical_slug='me-hidden'")).rows[0].id;
+  await pool.query("INSERT INTO movie_slug_aliases (slug, movie_id) VALUES ('me-alias-of-hidden', $1)", [hiddenId]);
+  const t = (hoursAgo) => new Date(Date.now() - hoursAgo * 3600000);
+
+  const user = await newUser('import-alias');
+  assert.deepEqual(await me.importUserData(user.id,
+    [{ slug: 'me-merged-away', at: t(6) }, { slug: 'me-alias-of-hidden', at: t(6) }],
+    [{ slug: 'me-merged-away', at: t(2), ep: { serverName: 'S', episodeKey: 'tap-3', episodeName: 'Tập 3' } }]),
+  { favorites: 1, history: 1 });
+  assert.deepEqual((await me.listFavorites(user.id)).map((row) => row.slug), ['me-survivor']);
+  const [watched] = await me.listHistory(user.id);
+  assert.deepEqual([watched.slug, watched.episodeKey], ['me-survivor', 'tap-3']);
+
+  const both = await newUser('import-both');
+  assert.deepEqual(await me.importUserData(both.id,
+    [{ slug: 'me-survivor', at: t(5) }, { slug: 'me-merged-away', at: t(9) }],
+    [
+      { slug: 'me-survivor', at: t(3), ep: { serverName: 'S', episodeKey: 'tap-1', episodeName: 'Tập 1' } },
+      { slug: 'me-merged-away', at: t(1), ep: { serverName: 'S', episodeKey: 'tap-7', episodeName: 'Tập 7' } }
+    ]),
+  { favorites: 1, history: 1 });
+  const favorites = await me.listFavorites(both.id);
+  assert.equal(favorites.length, 1);
+  assert.ok(Math.abs(favorites[0].at.getTime() - t(9).getTime()) < 5000, 'earliest saved date kept');
+  const history = await me.listHistory(both.id);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].episodeKey, 'tap-7', 'the newest entry carries its episode');
+
+  // The newest of two slugs has no episode: the row keeps the newest date and the newest episode.
+  const mixed = await newUser('import-mixed');
+  await me.importUserData(mixed.id, [], [
+    { slug: 'me-survivor', at: t(1) },
+    { slug: 'me-merged-away', at: t(4), ep: { serverName: 'S', episodeKey: 'tap-4', episodeName: 'Tập 4' } },
+    { slug: 'me-survivor', at: t(8), ep: { serverName: 'S', episodeKey: 'tap-2', episodeName: 'Tập 2' } }
+  ]);
+  const [row] = await me.listHistory(mixed.id);
+  assert.equal(row.episodeKey, 'tap-4', 'an entry without an episode does not erase one');
+  assert.ok(Math.abs(row.at.getTime() - t(1).getTime()) < 5000, 'newest watched date kept');
 });
 
 dbTest('importUserData rolls back as a whole when a statement fails', async () => {

@@ -100,6 +100,15 @@ vkTest('falsy built values are cached as values, not treated as misses', async (
   assert.equal(builder.calls, 1);
 });
 
+vkTest('a null result expires after ttl only; another falsy value keeps ttl + staleTtl', async () => {
+  await cache.getOrBuild('null-expiry', counter(null), { ttl: TTL, staleTtl: STALE });
+  const ttl = await direct.ttl('response:v1:null-expiry');
+  assert.ok(ttl > TTL - 5 && ttl <= TTL, 'null expiry is ttl, got ' + ttl);
+  await cache.getOrBuild('zero-expiry', counter(0), { ttl: TTL, staleTtl: STALE });
+  const zero = await direct.ttl('response:v1:zero-expiry');
+  assert.ok(zero > TTL + STALE - 5 && zero <= TTL + STALE, 'non-null expiry is ttl + staleTtl, got ' + zero);
+});
+
 vkTest('concurrent misses on one key share a single build', async () => {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });

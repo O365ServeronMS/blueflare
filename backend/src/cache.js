@@ -111,10 +111,12 @@ async function readCached(versionedKey) {
   }
 }
 
+// A null result (unknown slug) expires with its fresh window: it is never served stale, and a
+// typo'd or since-created slug must not occupy Valkey for the whole stale window.
 async function writeCached(versionedKey, data, ttl, staleTtl) {
   const envelope = { data, freshUntil: Date.now() + (ttl * 1000) };
   try {
-    await (await redis()).set(versionedKey, JSON.stringify(envelope), { EX: ttl + staleTtl });
+    await (await redis()).set(versionedKey, JSON.stringify(envelope), { EX: data === null ? ttl : ttl + staleTtl });
   } catch (error) {
     console.error('[valkey] write failed', error.message);
   }

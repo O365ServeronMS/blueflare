@@ -1,7 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { revalidateTag } from "next/cache";
 
-const TAG_PATTERN = /^[a-z0-9:_-]{1,128}$/;
+// Longest live tag: `movie:` + a 200-char slug (SLUG_MAX) = 206.
+const TAG_PATTERN = /^[a-z0-9:_-]{1,256}$/;
 
 function validSecret(value: string | null, expected: string) {
   if (!value || !expected) return false;

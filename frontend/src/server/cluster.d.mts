@@ -11,3 +11,13 @@ export interface Upstream {
 export function makeUpstream(port: number, host?: string): Upstream;
 export function pickUpstream(upstreams: Upstream[], start?: number): Upstream | null;
 export function createBalancer(upstreams: Upstream[]): http.Server;
+
+export interface WaitOptions {
+  intervalMs?: number;
+  maxIntervalMs?: number;
+  attemptTimeoutMs?: number;
+  warnAfterMs?: number;
+  log?: (message: string) => void;
+}
+
+export function waitUntilListening(upstream: Upstream, shouldStop: () => boolean, options?: WaitOptions): Promise<boolean>;

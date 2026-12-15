@@ -5,6 +5,10 @@ import { MAX_SESSIONS_PER_USER } from './auth.js';
 // Valkey and none of it calls a provider.
 
 const READY = "m.catalog_state='ready'";
+// A guest slug a merge turned into an alias still names its movie. Two slugs of one movie must
+// collapse to one row (DISTINCT ON) or ON CONFLICT would touch it twice (21000).
+const RESOLVE_SLUG = '(SELECT COALESCE((SELECT c.id FROM movies c WHERE c.canonical_slug=i.slug), ' +
+  '(SELECT a.movie_id FROM movie_slug_aliases a WHERE a.slug=i.slug)))';
 
 export async function createUser(email, passwordHash) {
   try {
@@ -50,11 +54,13 @@ export async function findSession(tokenHash) {
   return result.rows[0] || null;
 }
 
+/** Returns how many sessions were updated (0 when the row is gone). */
 export async function renewSession(sessionId, expiresAt) {
-  await pool.query(
+  const result = await pool.query(
     'UPDATE sessions SET expires_at=$2, renewed_at=now() WHERE id=$1',
     [sessionId, expiresAt]
   );
+  return result.rowCount;
 }
 
 export async function deleteSession(tokenHash) {
@@ -159,8 +165,9 @@ export async function importUserData(userId, favorites, history) {
     if (favorites.length) {
       const result = await client.query(
         'INSERT INTO user_favorites (user_id, movie_id, created_at) ' +
-        'SELECT $1, m.id, i.at FROM unnest($2::text[], $3::timestamptz[]) AS i(slug, at) ' +
-        'JOIN movies m ON m.canonical_slug=i.slug AND ' + READY + ' ' +
+        'SELECT DISTINCT ON (m.id) $1, m.id, i.at FROM unnest($2::text[], $3::timestamptz[]) AS i(slug, at) ' +
+        'JOIN movies m ON m.id=' + RESOLVE_SLUG + ' AND ' + READY + ' ' +
+        'ORDER BY m.id, i.at ASC ' +
         'ON CONFLICT (user_id, movie_id) DO UPDATE SET user_id=user_favorites.user_id ' +
         'RETURNING movie_id',
         [userId, favorites.map((item) => item.slug), favorites.map((item) => item.at)]
@@ -169,13 +176,16 @@ export async function importUserData(userId, favorites, history) {
     }
     if (history.length) {
       // The episode columns follow the newer watched_at; an older or equal
-      // incoming row, or one without an episode, keeps what is stored.
+      // incoming row, or one without an episode, keeps what is stored. Entries
+      // of one movie under several slugs (canonical + alias) collapse to the
+      // newest date and the newest entry that has an episode, by the same rule.
       const result = await client.query(
         'INSERT INTO user_history (user_id, movie_id, watched_at, server_name, episode_key, episode_name) ' +
-        'SELECT $1, m.id, i.at, i.server_name, i.episode_key, i.episode_name ' +
+        'SELECT DISTINCT ON (m.id) $1, m.id, max(i.at) OVER (PARTITION BY m.id), i.server_name, i.episode_key, i.episode_name ' +
         'FROM unnest($2::text[], $3::timestamptz[], $4::text[], $5::text[], $6::text[]) ' +
         'AS i(slug, at, server_name, episode_key, episode_name) ' +
-        'JOIN movies m ON m.canonical_slug=i.slug AND ' + READY + ' ' +
+        'JOIN movies m ON m.id=' + RESOLVE_SLUG + ' AND ' + READY + ' ' +
+        'ORDER BY m.id, (i.episode_key IS NULL), i.at DESC ' +
         'ON CONFLICT (user_id, movie_id) DO UPDATE SET ' +
         'server_name=CASE WHEN EXCLUDED.watched_at > user_history.watched_at AND EXCLUDED.episode_key IS NOT NULL ' +
         'THEN EXCLUDED.server_name ELSE user_history.server_name END, ' +

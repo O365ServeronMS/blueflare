@@ -310,14 +310,25 @@ export async function loadCatalog(db, { batch = 2000, isStopping = () => false }
   return rows;
 }
 
+/**
+ * TMDB tuples of the rows loadCatalog skips (not ready). The unique identity indexes cover every row,
+ * so a hidden row still holds its tuple and the gate must see it.
+ */
+export async function loadHiddenTuples(db) {
+  return (await db.query(
+    "SELECT id, tmdb_id, tmdb_media_type, tmdb_season_number FROM movies WHERE catalog_state <> 'ready' AND tmdb_id IS NOT NULL"
+  )).rows;
+}
+
 /** The same shape for a few rows, any state (the apply step re-reads a group before each action). */
 export async function loadRows(db, ids) {
   if (!ids.length) return [];
   return (await db.query(rowsQuery('m.id = ANY($1::uuid[]) ORDER BY m.id'), [ids])).rows;
 }
 
-/** Index + detectors over a loaded catalog. Returns `{ groups, counts, family, holderOf }`. */
-export function analyseCatalog(rows, { providerIds = false } = {}) {
+/** Index + detectors over a loaded catalog. Returns `{ groups, counts, family, holderOf }`.
+ * `hiddenTuples` (loadHiddenTuples) only feed `holderOf`; those rows join no group or detector. */
+export function analyseCatalog(rows, { providerIds = false, hiddenTuples = [] } = {}) {
   const byId = new Map();
   const byTmdb = new Map();
   const byTitle = new Map();
@@ -353,6 +364,7 @@ export function analyseCatalog(rows, { providerIds = false } = {}) {
     return [...ids].map((id) => byId.get(id));
   };
   const tuples = new Map();
+  for (const row of hiddenTuples) if (has(row.tmdb_id)) tuples.set(tupleKey(row.tmdb_id, row.tmdb_media_type, row.tmdb_season_number), row.id);
   for (const row of rows) if (has(row.tmdb_id)) tuples.set(tupleKey(row.tmdb_id, row.tmdb_media_type, row.tmdb_season_number), row.id);
   const holderOf = (id, type, season) => tuples.get(tupleKey(id, type, season)) ?? null;
   return { groups, counts, family, holderOf };

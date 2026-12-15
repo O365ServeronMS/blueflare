@@ -144,18 +144,54 @@ export function makeUpstream(port, host = "127.0.0.1") {
   return { host, port, up: false, inflight: 0, agent: new http.Agent({ keepAlive: true }) };
 }
 
-function waitUntilListening(upstream, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
+// Polls the worker's /healthz until it answers 200, backing off from 200 ms to
+// 2 s. It never gives up on a slow worker (a worker left out would also make
+// every revalidation answer 503); it stops only when `shouldStop()` says the
+// child is gone or replaced. Timers are unref'd and every attempt is bounded.
+export function waitUntilListening(upstream, shouldStop, options = {}) {
+  const {
+    intervalMs = 200,
+    maxIntervalMs = 2_000,
+    attemptTimeoutMs = 5_000,
+    warnAfterMs = 60_000,
+    log = (message) => console.error(message)
+  } = options;
+  const started = Date.now();
+  let delay = intervalMs;
+  let warned = false;
   return new Promise((resolve) => {
+    const retry = () => {
+      if (shouldStop()) return resolve(false);
+      if (!warned && Date.now() - started > warnAfterMs) {
+        warned = true;
+        log(`frontend worker on :${upstream.port} not ready after ${Math.round(warnAfterMs / 1000)}s; still waiting`);
+      }
+      setTimeout(attempt, delay).unref?.();
+      delay = Math.min(maxIntervalMs, delay * 2);
+    };
     const attempt = () => {
-      const socket = http.get({ host: upstream.host, port: upstream.port, path: "/healthz", agent: false }, (response) => {
+      if (shouldStop()) return resolve(false);
+      let settled = false;
+      const request = http.get({ host: upstream.host, port: upstream.port, path: "/healthz", agent: false, timeout: attemptTimeoutMs }, (response) => {
+        response.on("error", () => {});
         response.resume();
-        resolve(response.statusCode === 200);
+        if (settled) return;
+        settled = true;
+        if (response.statusCode === 200) {
+          resolve(true);
+          return;
+        }
+        request.destroy();
+        retry();
       });
-      socket.on("error", () => {
-        if (Date.now() > deadline) resolve(false);
-        else setTimeout(attempt, 200);
-      });
+      const fail = () => {
+        request.destroy();
+        if (settled) return;
+        settled = true;
+        retry();
+      };
+      request.on("timeout", fail);
+      request.on("error", fail);
     };
     attempt();
   });
@@ -174,8 +210,9 @@ function main() {
     const upstream = upstreams[index];
     const child = fork(serverEntry, [], { env: { ...process.env, PORT: String(upstream.port), HOSTNAME: "127.0.0.1", KEEP_ALIVE_TIMEOUT: "65000" } });
     children.set(index, child);
-    void waitUntilListening(upstream, 60_000).then((ok) => {
-      if (ok && children.get(index) === child) upstream.up = true;
+    const gone = () => stopping || children.get(index) !== child || child.exitCode !== null || child.signalCode !== null;
+    void waitUntilListening(upstream, gone).then((ok) => {
+      if (ok && !gone()) upstream.up = true;
     });
     child.on("exit", (code, signal) => {
       upstream.up = false;

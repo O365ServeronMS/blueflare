@@ -74,6 +74,23 @@ dbTest('duplicate merge: folds the NguonC row into the KKPhim row with its sourc
   }
 });
 
+dbTest('duplicate merge: the kept row takes the dropped row\'s imdb id (no 23505 on the identity index)', async () => {
+  const { pool, mergeDuplicate, cleanup, pair } = await setup();
+  try {
+    const { keep, drop } = await pair('imdb');
+    await pool.query("UPDATE movies SET imdb_id='tt9900001' WHERE id=$1", [drop.id]);
+    const before = (await pool.query('SELECT imdb_id, media_type, tmdb_season_number FROM movies WHERE id=$1', [keep.id])).rows[0];
+    assert.deepEqual(before, { imdb_id: null, media_type: 'movie', tmdb_season_number: null });
+
+    const result = await mergeDuplicate(keep.id, drop.id);
+    assert.equal(result.merged, true);
+    assert.equal((await pool.query('SELECT imdb_id FROM movies WHERE id=$1', [keep.id])).rows[0].imdb_id, 'tt9900001');
+    assert.equal((await pool.query('SELECT 1 FROM movies WHERE id=$1', [drop.id])).rowCount, 0);
+  } finally {
+    await cleanup();
+  }
+});
+
 dbTest('duplicate merge: refuses rows whose providers changed since planning, writing nothing', async () => {
   const { pool, mergeDuplicate, cleanup, pair } = await setup();
   try {

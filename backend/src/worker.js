@@ -815,7 +815,10 @@ async function syncCycleBody() {
     console.warn('[worker] image host check failed', error.message);
     return [];
   });
-  const tmdbImageSlugs = await refreshTmdbImages();
+  const tmdbImageSlugs = await refreshTmdbImages().catch((error) => {
+    console.warn('[worker] tmdb image pass failed', error.message);
+    return [];
+  });
   const tmdbFallbackSlugs = await refreshTmdbImageFallbacks().catch((error) => {
     console.warn('[worker] tmdb image fallback pass failed', error.message);
     return [];

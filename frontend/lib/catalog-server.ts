@@ -100,7 +100,8 @@ export async function getHomeServer(): Promise<HomePayload> {
   };
 }
 
-export async function getListServer(type: string, page = 1, opts?: { sort?: string }): Promise<ListPayload> {
+// null when the API answers 404 (unknown list type); the page calls notFound().
+export async function getListServer(type: string, page = 1, opts?: { sort?: string }): Promise<ListPayload | null> {
   "use cache";
   const safePage = normalizePage(page);
   const sort = listSortFromQuery(type, opts?.sort);
@@ -108,7 +109,8 @@ export async function getListServer(type: string, page = 1, opts?: { sort?: stri
   cacheTag("list", `list:${type}`, `page:${safePage}`);
   const params = new URLSearchParams({ type, page: String(safePage) });
   if (sort) params.set("sort", sort);
-  return toListPayload(await fetchCatalog(`/api/list?${params.toString()}`), "Danh sách phim", safePage);
+  const payload = await fetchCatalogOrNull<any>(`/api/list?${params.toString()}`);
+  return payload ? toListPayload(payload, "Danh sách phim", safePage) : null;
 }
 
 export async function searchServer(keyword: string, page = 1): Promise<ListPayload> {

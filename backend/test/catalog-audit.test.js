@@ -80,6 +80,17 @@ test('analyseCatalog groups the seasons of one series and needs the model for a 
   assert.equal(shaped.rows.find((r) => r.id === 'a4').sources.find((s) => s.provider === 'kkphim').season, 3);
 });
 
+test('analyseCatalog: a hidden row\'s tuple is visible to holderOf but joins no group', () => {
+  const { s3, s4 } = diplomat();
+  const hiddenTuples = [{ id: 'h4', tmdb_id: String(DIPLOMAT), tmdb_media_type: 'tv', tmdb_season_number: 4 }];
+  const { groups, counts, family, holderOf } = analyseCatalog([s3, s4], { hiddenTuples });
+  assert.equal(holderOf(DIPLOMAT, 'tv', 4), 'h4');
+  assert.equal(holderOf(DIPLOMAT, 'tv', 3), 'a4');
+  assert.equal(counts.rows, 2);
+  assert.deepEqual(groups[0].rows.map((r) => r.id).sort(), ['a3', 'a4']);
+  assert.deepEqual(family(s4).map((r) => r.id), ['a3']);
+});
+
 // ---- gate ----------------------------------------------------------------------------------
 
 test('gate: fix the season, then move the other-season record out (the Diplomat sequence)', () => {
@@ -92,6 +103,17 @@ test('gate: fix the season, then move the other-season record out (the Diplomat 
   ]);
   assert.deepEqual(verdicts.map((v) => [v.action.type, v.ok, v.gate ?? null]), [['set_season', true, null], ['move_source', true, null]]);
   assert.equal(verdicts[1].detail.expect, 'a3');
+});
+
+test('gate: set_season to a tuple a hidden row holds is refused season-held (not a 23505 at apply)', () => {
+  const { s3, s4, kk3 } = diplomat();
+  const hiddenTuples = [{ id: 'h4', tmdb_id: DIPLOMAT, tmdb_media_type: 'tv', tmdb_season_number: 4 }];
+  const { family, holderOf } = analyseCatalog([s3, s4], { hiddenTuples });
+  const verdicts = gateProposal(createState([s3, s4], { facts, holderOf, family }), [
+    { type: 'set_season', movieId: 'a4', season: 4 },
+    { type: 'move_source', sourceId: kk3.id }
+  ]);
+  assert.deepEqual(verdicts.map((v) => [v.ok, v.gate ?? null]), [[false, 'season-held'], [false, 'earlier-action-failed']]);
 });
 
 test('gate: set_season needs TMDB facts and refuses a season the row does not name', () => {
@@ -232,7 +254,7 @@ test('the catalog lock runs tasks one at a time and survives a failing task', as
 
 // ---- one run (dry-run, fake db and model) --------------------------------------------------
 
-function fakeDb(rows, memory = new Map()) {
+function fakeDb(rows, memory = new Map(), hidden = []) {
   const actions = [];
   const runs = [];
   const memoryQueries = [];
@@ -247,6 +269,7 @@ function fakeDb(rows, memory = new Map()) {
       }
       if (sql.startsWith('UPDATE catalog_audit_runs SET status=\'failed\', finished_at=now(), error=')) return { rows: [] };
       if (sql.startsWith('INSERT INTO catalog_audit_runs')) { runs.push({ mode: params[0] }); return { rows: [{ id: 7 }] }; }
+      if (sql.includes("FROM movies WHERE catalog_state <> 'ready'")) return { rows: hidden };
       if (sql.includes('FROM movies m WHERE m.catalog_state=\'ready\'')) return { rows: params[0].startsWith('0000') ? rows : [] };
       if (sql.startsWith('INSERT INTO catalog_audit_actions')) { actions.push({ action: params[3], params: JSON.parse(params[4]), status: params[6], gate: params[7], model: params[12], slugs: params[10] }); return { rows: [] }; }
       if (sql.startsWith('UPDATE catalog_audit_runs SET status=$2')) { Object.assign(runs[0], { status: params[1], summary: JSON.parse(params[3]) }); return { rows: [] }; }
@@ -276,6 +299,21 @@ test('a dry-run records the gated model proposal and writes nothing', async () =
   assert.deepEqual(db.actions.map((a) => [a.action, a.status, a.model]), [['set_season', 'dry-run', 'test-model'], ['move_source', 'dry-run', 'test-model']]);
   assert.equal(db.runs[0].summary.requests, 1);
   assert.ok(db.actions.every((a) => a.slugs.length > 0), 'every action names its slugs');
+});
+
+test('a run gates set_season against a tuple a hidden row holds', async () => {
+  const { s3, s4, kk3 } = diplomat();
+  const db = fakeDb([s3, s4], new Map(), [{ id: 'h4', tmdb_id: DIPLOMAT, tmdb_media_type: 'tv', tmdb_season_number: 4 }]);
+  const ai = {
+    available: () => true, ready: async () => {},
+    json: async (role, messages, options) => {
+      const sent = JSON.parse(messages[1].content.slice(messages[1].content.indexOf('\n') + 1));
+      const answer = { groups: [{ key: sent[0].key, actions: [{ type: 'set_season', movieId: 'a4', season: 4, reason: 'r' }, { type: 'move_source', sourceId: kk3.id, reason: 'r' }] }] };
+      return { value: options.accept(answer), model: 'test-model' };
+    }
+  };
+  await runCatalogAudit({ db, ai, tmdb, config: settings, log: () => {} });
+  assert.deepEqual(db.actions.map((a) => [a.action, a.gate]), [['set_season', 'season-held'], ['move_source', 'earlier-action-failed']]);
 });
 
 test('a refused answer is skipped, an unavailable model makes the run partial', async () => {

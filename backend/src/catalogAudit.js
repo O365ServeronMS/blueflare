@@ -15,7 +15,7 @@ import { config } from './config.js';
 import { pool } from './db.js';
 import { getAi, AiError } from './ai/index.js';
 import { createTmdbClient } from './tmdbMatchAi.js';
-import { analyseCatalog, groupForModel, loadCatalog, loadRows, needsModel, tvFacts } from './catalogAuditExtract.js';
+import { analyseCatalog, groupForModel, loadCatalog, loadHiddenTuples, loadRows, needsModel, tvFacts } from './catalogAuditExtract.js';
 import { ACTIONS, createState, deterministicActions, gateProposal } from './catalogAuditGate.js';
 import { applyAuditAction } from './catalogAuditApply.js';
 import { retryDelayMs, waitFor } from './workerLoop.js';
@@ -255,7 +255,8 @@ export async function runCatalogAudit(deps = {}) {
   try {
     const startedAt = Date.now();
     const catalog = await loadCatalog(db, { isStopping });
-    const { groups, counts, family, holderOf } = analyseCatalog(catalog, { providerIds: settings.providerTmdbMode === 'apply' });
+    const hiddenTuples = await loadHiddenTuples(db);
+    const { groups, counts, family, holderOf } = analyseCatalog(catalog, { providerIds: settings.providerTmdbMode === 'apply', hiddenTuples });
     summary.counts = counts;
     summary.groups = groups.length;
     log('[worker] catalog audit run=' + runId + ' mode=' + mode + ' rows=' + catalog.length + ' groups=' + groups.length +
@@ -403,7 +404,8 @@ export async function applyRecordedGroup(groupKey, deps = {}) {
     "AND status='dry-run' ORDER BY id", [groupKey])).rows;
   if (!recorded.length) return { results: [], slugs: [] };
   const catalog = await loadCatalog(db);
-  const { family, holderOf } = analyseCatalog(catalog, { providerIds: (deps.config ?? config).providerTmdbMode === 'apply' });
+  const hiddenTuples = await loadHiddenTuples(db);
+  const { family, holderOf } = analyseCatalog(catalog, { providerIds: (deps.config ?? config).providerTmdbMode === 'apply', hiddenTuples });
   const slugs = new Set(recorded.flatMap((a) => a.slugs || []));
   const ids = new Set(recorded.map((a) => a.params.movieId).filter(Boolean));
   const rows = catalog.filter((r) => ids.has(r.id) || slugs.has(r.canonical_slug));

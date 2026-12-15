@@ -41,7 +41,7 @@ import {
 } from './viewmodels.js';
 import { startSearchIndexPoller } from './listSnapshot.js';
 import { reviewsCacheKey } from './reviewOrder.js';
-import { listCacheKey, listSort } from './ratingSort.js';
+import { LIST_TYPE_FILTERS, listCacheKey, listSort } from './ratingSort.js';
 import { normalizeCreditRole } from './people.js';
 import { createAccountHandler, isAccountPath } from './meApi.js';
 
@@ -234,6 +234,8 @@ async function route(request, response) {
 
   if (url.pathname === '/api/list') {
     const type = normalizeKeyPart(url.searchParams.get('type') || 'phim-moi-cap-nhat', 80) || 'phim-moi-cap-nhat';
+    // Before any cache key: an arbitrary type would otherwise cache and serve the "all" list under it.
+    if (type !== 'phim-moi-cap-nhat' && !Object.hasOwn(LIST_TYPE_FILTERS, type)) return slugNotFound(request, response, 'List type not found');
     const currentPage = page(url.searchParams.get('page'));
     const sort = listSort(type, url.searchParams.get('sort'));
     await cachedJson(request, response, listCacheKey(type, currentPage, sort), () => buildList(type, currentPage, sort), CATALOG_PAGE_TTL_SECONDS);

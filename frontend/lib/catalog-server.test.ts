@@ -81,6 +81,11 @@ describe("getListServer", () => {
     expect(err.status).toBe(503);
     expect(err.message).toMatch(/^Catalog API 503: /);
   });
+
+  it("returns null on 404 (unknown list type)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => reply(404, { error: "not_found" })));
+    expect(await getListServer("khong-co")).toBeNull();
+  });
 });
 
 describe("getListServer sort=rating", () => {
@@ -119,7 +124,7 @@ describe("getListServer sort=rating", () => {
         params: { pagination: { currentPage: 2, totalItems: 50, totalItemsPerPage: 24 } }
       }
     })));
-    const list = await getListServer("phim-le", 2, { sort: "rating" });
+    const list = (await getListServer("phim-le", 2, { sort: "rating" }))!;
     expect(list.title).toBe("Phim lẻ");
     expect(list.items.map((movie) => movie.slug)).toEqual(["a"]);
     expect(list.items[0].sortRating).toEqual({ source: "imdb", value: 9.3 });

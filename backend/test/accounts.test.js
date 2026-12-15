@@ -55,7 +55,9 @@ function fakeRepo({ movies = ['a', 'b', 'c'] } = {}) {
     },
     async renewSession(id, expiresAt) {
       state.renewed += 1;
-      for (const s of state.sessions.values()) if (s.id === id) { s.expires_at = expiresAt; s.renewed_at = state.clock(); }
+      let n = 0;
+      for (const s of state.sessions.values()) if (s.id === id) { s.expires_at = expiresAt; s.renewed_at = state.clock(); n += 1; }
+      return n;
     },
     async deleteSession(tokenHash) { state.sessions.delete(tokenHash); },
     async listFavorites(userId) {
@@ -195,6 +197,37 @@ test('session expiry is 30 days and renewal is throttled to once an hour', () =>
   const expired = { expires_at: new Date(now - 1), renewed_at: new Date(now - 1000) };
   assert.deepEqual(assessSession(expired, now), { valid: false, renew: false });
   assert.deepEqual(assessSession(null, now), { valid: false, renew: false });
+});
+
+test('a renewal answers x-session-expires (also on a 4xx after auth); no renewal, a failed or a 0-row renewal does not', async () => {
+  await withApi({}, async ({ call, clock, repo }) => {
+    const { token } = await signup(call);
+    const plain = await call('GET', '/api/me', { token });
+    assert.equal(plain.headers.get('x-session-expires'), null);
+    clock.advance(SESSION_RENEW_AFTER_MS + 1000);
+    const renewed = await call('GET', '/api/me', { token });
+    assert.equal(renewed.status, 200);
+    assert.equal(renewed.headers.get('cache-control'), 'no-store');
+    const stored = [...repo.state.sessions.values()][0].expires_at;
+    assert.equal(renewed.headers.get('x-session-expires'), stored.toISOString());
+    assert.equal(new Date(renewed.headers.get('x-session-expires')).getTime(), clock.now() + SESSION_TTL_MS);
+    assert.equal((await call('GET', '/api/me', { token })).headers.get('x-session-expires'), null, 'throttled: no renewal');
+    clock.advance(SESSION_RENEW_AFTER_MS + 1000);
+    const missing = await call('PUT', '/api/me/favorites/zzz', { token });
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get('x-session-expires'), new Date(clock.now() + SESSION_TTL_MS).toISOString());
+  });
+  for (const renewSession of [async () => { throw new Error('db down'); }, async () => 0]) {
+    const repo = fakeRepo();
+    await withApi({ repo }, async ({ call, clock }) => {
+      const { token } = await signup(call);
+      repo.renewSession = renewSession;
+      clock.advance(SESSION_RENEW_AFTER_MS + 1000);
+      const answer = await call('GET', '/api/me', { token });
+      assert.equal(answer.status, 200);
+      assert.equal(answer.headers.get('x-session-expires'), null);
+    });
+  }
 });
 
 test('an expired session is rejected and a live one slides forward', async () => {

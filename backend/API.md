@@ -19,7 +19,7 @@ Catalog lists, search, cards and detail expose only `catalog_state='ready'` rows
 | `GET /api/health` (also `/healthz`) | PostgreSQL/Valkey latency, provider health, cache version, worker heartbeat; `no-store`; 503 when PostgreSQL or Valkey fails, or the heartbeat is missing, stale, unreadable or `failed` |
 | `GET /api/metrics` | in-memory counters; needs `METRICS_TOKEN` in header `x-blueflare-metrics`, 404 while the token is empty |
 | `GET /api/home-data` | home ViewModel, precomputed by the worker |
-| `GET /api/list?type=phim-le&page=1[&sort=rating]` | list ViewModel; `sort=rating` see [List sort](#list-sort) |
+| `GET /api/list?type=phim-le&page=1[&sort=rating]` | list ViewModel; `type` (trimmed, lowercased, default `phim-moi-cap-nhat`) is one of `phim-moi-cap-nhat`, `phim-le`, `phim-bo`, `hoat-hinh`, `tv-shows`, anything else 404 `{ error: 'List type not found' }` (short public cache, no Valkey key); `sort=rating` see [List sort](#list-sort) |
 | `GET /api/search?keyword=ren%20yu&page=1` | request-specific; not in the public render cache |
 | `GET /api/movie/:canonicalSlug` | detail; an old slug kept in `movie_slug_aliases` resolves to its row |
 | `GET /api/recommendations/:canonicalSlug` | TMDB recommendation/similar rail |
@@ -95,8 +95,11 @@ Caddy answers 404 for them on `img.bluesia.net`.
 | `/api/me` | GET: `{ user, imported, admin }` |
 | `/api/me/favorites[/<slug>]` | GET list; PUT/DELETE one |
 | `/api/me/history[/<slug>]` | GET/DELETE list; PUT/DELETE one (carries the last watched episode) |
-| `/api/me/import` | POST: one-time import of the guest `localStorage` lists |
+| `/api/me/import` | POST: one-time import of the guest `localStorage` lists; a slug a merge turned into an alias counts for its movie |
 | `/api/me/admin/users[/<uuid>[/sessions]]` | admin dashboard; only for a session whose email is in `ADMIN_EMAILS`, everyone else 404; admin accounts cannot be deleted (403 `cannot_delete_admin`) |
+
+A request that renews the session (sliding 30-day expiry, at most hourly) answers
+`x-session-expires: <ISO-8601>` whatever its status; the proxy re-issues `bf_session` with that Expires.
 
 Errors: 429 `rate_limited` + `Retry-After`; 503 `{error:"busy"}` + `Retry-After: 2` when the scrypt
 gate is full. Limits: [ARCHITECTURE.md](ARCHITECTURE.md#accounts).

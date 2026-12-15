@@ -142,8 +142,16 @@ describe("revalidate hardening", () => {
     const { POST } = await importRoute();
     expect((await POST(postRequest({ tags: "home" }, SECRET))).status).toBe(400);
     expect((await POST(postRequest(null, SECRET))).status).toBe(400);
-    expect((await POST(postRequest({ tags: ["a".repeat(129)] }, SECRET))).status).toBe(400);
-    expect((await POST(postRequest({ tags: ["a".repeat(128)] }, SECRET))).status).toBe(200);
+    expect((await POST(postRequest({ tags: ["a".repeat(257)] }, SECRET))).status).toBe(400);
+    expect((await POST(postRequest({ tags: ["a".repeat(256)] }, SECRET))).status).toBe(200);
+  });
+
+  test("keeps a movie tag for a long slug (163 chars live; movie: + 200-char slug max)", async () => {
+    const { POST } = await importRoute();
+    const tags = [`movie:${"phap-su-trieu-dinh-".repeat(9).slice(0, 163)}`, `movie:${"a".repeat(200)}`];
+    const response = await POST(postRequest({ tags }, SECRET));
+    expect(response.status).toBe(200);
+    expect(mockRevalidateTag.mock.calls.map((call) => call[0])).toEqual(tags);
   });
 
   test("error responses are no-store too", async () => {

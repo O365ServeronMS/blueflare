@@ -118,6 +118,10 @@ What the blocks do:
 - Both `reverse_proxy` lines use `transport http { keepalive 30s }`, below the 65 s
   `keepAliveTimeout` of the API (`keepAlive.js`) and of the frontend balancer (`cluster.mjs`), so
   Caddy drops idle sockets first.
+- Both also set `lb_try_duration 30s` (`lb_try_interval 250ms`): a deploy recreates the container
+  and the port refuses connections for 10–17 s, so Caddy holds the request and redials instead of
+  answering 502. A refused dial is retried for any method, body included; a request already inside
+  the stopping container can still fail.
 - No access logs: a file log needs a writable `/var/log/caddy` owned by `caddy`, and once caused a
   silent reload failure. Use `journalctl -u caddy`.
 - A route loaded through the Caddy admin API is lost at the next restart unless the Caddyfile

@@ -216,7 +216,10 @@ phim.bluesia.net {
 	}
 	respond @authdirect 403
 
+	# Deploy dựng lại container, cổng đóng 10–17 s: giữ request và thử lại thay vì trả 502.
 	reverse_proxy 127.0.0.1:3100 {
+		lb_try_duration 30s
+		lb_try_interval 250ms
 		transport http {
 			keepalive 30s
 		}
@@ -233,6 +236,8 @@ img.bluesia.net {
 	respond @account 404
 
 	reverse_proxy 127.0.0.1:3200 {
+		lb_try_duration 30s
+		lb_try_interval 250ms
 		transport http {
 			keepalive 30s
 		}

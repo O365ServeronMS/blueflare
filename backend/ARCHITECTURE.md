@@ -122,7 +122,6 @@ everything marked irreplaceable here.
 | `ai_quota_ledger` (031/032/033) | disposable | wiping resets the day's counts until a provider answers 429 |
 | `catalog_audit_group_memory` (041) | disposable | wiping makes the audit ask the model again |
 | `provider_health`, `image_host_health`, `mdblist_budget` | disposable | operational counters; wiping resets provider failure counts, dead-host verdicts and the day's MDBList key budget |
-| `omdb_budget` | disposable | left over from the removed OMDb ratings, no code reads it |
 | `tmdb_match_ai_runs` (028) | disposable at a cost | wiping reopens every title to the AI match (model spend) |
 | image cache `/data/images` | disposable | rebuilds from `image_assets`, prewarm refills it |
 | Valkey | disposable | rebuilt from PostgreSQL |

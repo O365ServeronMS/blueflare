@@ -332,7 +332,7 @@ test('listAiMatchCandidates priority scope adds the fresh/retry filter and one p
   const { sql, params } = calls[0];
   assert.deepEqual(params, [1, 2, 'dry-run', 5, 3000]);
   assert.match(sql, /m\.created_at > now\(\) - \$5::bigint/);
-  assert.match(sql, /e\.outcome = 'error'/);
+  assert.match(sql, /ORDER BY e\.created_at DESC, e\.id DESC LIMIT 1\) = 'error'/);
   assert.equal(Math.max(...[...sql.matchAll(/\$(\d+)/g)].map((m) => Number(m[1]))), params.length);
 });
 

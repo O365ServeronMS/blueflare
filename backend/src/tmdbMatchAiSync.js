@@ -54,7 +54,8 @@ export async function listAiMatchCandidates({ mode, limit, retryMs, errorRetryMs
   if (scope === 'priority') {
     params.push(Math.max(1, Math.floor(freshMs)));
     priority = "  AND (m.created_at > now() - $5::bigint * interval '1 millisecond' " +
-      "    OR EXISTS (SELECT 1 FROM tmdb_match_ai_runs e WHERE e.movie_id = m.id AND e.outcome = 'error')) ";
+      "    OR (SELECT e.outcome FROM tmdb_match_ai_runs e WHERE e.movie_id = m.id " +
+      "        ORDER BY e.created_at DESC, e.id DESC LIMIT 1) = 'error') ";
   }
   const result = await pool.query(
     'SELECT m.id, m.canonical_slug, m.title, m.original_title, m.year, m.media_type, m.display_type, ' +

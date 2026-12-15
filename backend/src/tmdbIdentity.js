@@ -268,6 +268,26 @@ async function setColumns(client, id, values) {
   );
 }
 
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * A copy of `values` with every `*asset_id` that no longer exists in image_assets set to null, so an
+ * undo does not fail on the movies_*_asset_id_fkey after the asset was purged. Source URLs are kept;
+ * the next provider upsert recreates the asset. Only uuid-shaped strings are looked up (a stray value
+ * would raise 22P02 on the cast).
+ */
+async function withExistingAssets(client, values) {
+  if (!values || typeof values !== 'object' || Array.isArray(values)) return values;
+  const keys = Object.keys(values).filter((key) => key.endsWith('asset_id') &&
+    typeof values[key] === 'string' && UUID_TEXT.test(values[key]));
+  if (!keys.length) return values;
+  const found = await client.query('SELECT id FROM image_assets WHERE id = ANY($1::uuid[])', [keys.map((key) => values[key])]);
+  const existing = new Set(found.rows.map((r) => String(r.id).toLowerCase()));
+  const copy = { ...values };
+  for (const key of keys) if (!existing.has(values[key].toLowerCase())) copy[key] = null;
+  return copy;
+}
+
 function fillPlan(survivor, drop, sourcesAfter, identity) {
   const values = {};
   for (const column of FILL_TEXT) if (blank(survivor[column]) && !blank(drop[column])) values[column] = drop[column];
@@ -593,7 +613,7 @@ export async function undoTmdbIdentity(changeId) {
     };
     const restoreIdentity = async () => {
       await clearConflictingImdb();
-      const values = { ...(change.before || {}) };
+      const values = { ...(await withExistingAssets(client, change.before || {})) };
       if (imdbCleared) delete values.imdb_id;
       await setColumns(client, row.id, values);
     };
@@ -611,9 +631,9 @@ export async function undoTmdbIdentity(changeId) {
       slugs.push(merge.dropped_slug);
       // Survivor first (frees the identity if it took it from the holder), then the dropped row.
       await restoreIdentity();
-      await setColumns(client, row.id, meta.changedBefore || {});
+      await setColumns(client, row.id, await withExistingAssets(client, meta.changedBefore || {}));
       await client.query('DELETE FROM movie_slug_aliases WHERE slug=$1', [merge.dropped_slug]);
-      await client.query('INSERT INTO movies SELECT (jsonb_populate_record(null::movies, $1::jsonb)).*', [JSON.stringify(merge.dropped_row)]);
+      await client.query('INSERT INTO movies SELECT (jsonb_populate_record(null::movies, $1::jsonb)).*', [JSON.stringify(await withExistingAssets(client, merge.dropped_row))]);
       await client.query('UPDATE movie_provider_sources SET movie_id=$1, updated_at=now() WHERE id = ANY($2::bigint[]) AND movie_id=$3',
         [restoredId, merge.moved_source_ids, row.id]);
       if (meta.favoritesInserted?.length) {

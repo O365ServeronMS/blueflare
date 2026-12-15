@@ -28,12 +28,21 @@ dbTest('listAiMatchCandidates: priority keeps new films and retries, all keeps t
     "SELECT gen_random_uuid(), 'dry-run', m.id, 'rejected', 'none', now() - interval '30 days', " + key + ' FROM movies m, generate_series(1, 3) WHERE m.id=$1', [id]);
   await tried(await insert('ailist-giveup', { created: "now() - interval '30 days'" }), META_KEY_SQL);
   await tried(await insert('ailist-renamed', { created: "now() - interval '30 days'" }), "md5('old title')");
+  // Priority means the newest run errored, not any run ever: an old error followed by an answer is backlog.
+  const runAt = (id, status, outcome, ago) => pool.query("INSERT INTO tmdb_match_ai_runs (run_id, mode, movie_id, status, outcome, created_at, meta_key) " +
+    "SELECT gen_random_uuid(), 'dry-run', m.id, $2, $3, now() - $4::interval, " + META_KEY_SQL + ' FROM movies m WHERE m.id=$1', [id, status, outcome, ago]);
+  const errThenNone = await insert('ailist-err-then-none', { created: "now() - interval '30 days'" });
+  await runAt(errThenNone, 'error', 'error', '8 hours');
+  await runAt(errThenNone, 'rejected', 'none', '7 hours');
+  const noneThenErr = await insert('ailist-none-then-err', { created: "now() - interval '30 days'" });
+  await runAt(noneThenErr, 'rejected', 'none', '8 hours');
+  await runAt(noneThenErr, 'error', 'error', '7 hours');
   const base = { mode: 'dry-run', limit: 50, retryMs: 3600000, errorRetryMs: 3600000, freshMs: 3 * 86400000 };
   const all = (await listAiMatchCandidates({ ...base, scope: 'all' })).map((r) => r.canonical_slug).filter((s) => s.startsWith('ailist-'));
   assert.equal(all[0], 'ailist-old-cast', 'a cast of two or more goes first');
-  assert.deepEqual(all.sort(), ['ailist-new', 'ailist-old', 'ailist-old-cast', 'ailist-renamed', 'ailist-retry']);
+  assert.deepEqual(all.sort(), ['ailist-err-then-none', 'ailist-new', 'ailist-none-then-err', 'ailist-old', 'ailist-old-cast', 'ailist-renamed', 'ailist-retry']);
   const priority = (await listAiMatchCandidates({ ...base, scope: 'priority' })).map((r) => r.canonical_slug).filter((s) => s.startsWith('ailist-'));
-  assert.deepEqual(priority.sort(), ['ailist-new', 'ailist-retry']);
+  assert.deepEqual(priority.sort(), ['ailist-new', 'ailist-none-then-err', 'ailist-retry']);
   await pool.query('DELETE FROM tmdb_match_ai_runs');
   await pool.query("DELETE FROM movies WHERE canonical_slug LIKE 'ailist-%'");
 });

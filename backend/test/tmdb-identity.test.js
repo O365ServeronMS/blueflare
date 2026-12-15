@@ -256,6 +256,43 @@ dbTest('the row that lacks the id survives when it has more providers; the ident
   assert.equal(Number((await one('SELECT tmdb_id FROM movies WHERE id=$1', [holder.id])).tmdb_id), 400);
 });
 
+dbTest('undo restores a merged row whose image asset was purged since: the asset id goes null, the source url stays', async () => {
+  await reset();
+  const asset = async (url) => (await one('INSERT INTO image_assets (source_url) VALUES ($1) RETURNING id', [url])).id;
+  const keptAsset = await asset('https://img.test/kept.jpg');
+  const goneAsset = await asset('https://img.test/gone.jpg');
+  const holder = await movie({ slug: 'purged-holder', tmdb_id: 500, tmdb_media_type: 'movie', tmdb_id_source: 'provider', tmdb_identity_status: 'verified',
+    created_at: '2024-02-01', thumb_source_url: 'https://img.test/gone.jpg', thumb_asset_id: goneAsset });
+  const target = await movie({ slug: 'purged-target', created_at: '2024-01-01', thumb_source_url: 'https://img.test/kept.jpg', thumb_asset_id: keptAsset });
+  await source(holder.id, 'nguonc', 'purged-holder');
+  await source(target.id, 'kkphim', 'purged-target');
+  await source(target.id, 'nguonc', 'purged-target-n');
+  const result = await identity.assignTmdbIdentity(target.id, { tmdbId: 500, mediaType: 'movie' });
+  assert.deepEqual([result.action, result.survivorId], ['merged', target.id]);
+  // nothing references the dropped row's asset any more, so an orphan purge deletes it
+  await pool.query('DELETE FROM image_assets WHERE id=$1', [goneAsset]);
+  const undone = await identity.undoTmdbIdentity(result.changeId);
+  assert.equal(undone.action, 'undone');
+  const back = await one('SELECT thumb_asset_id, thumb_source_url FROM movies WHERE id=$1', [holder.id]);
+  assert.deepEqual([back.thumb_asset_id, back.thumb_source_url], [null, 'https://img.test/gone.jpg']);
+  assert.equal((await one('SELECT thumb_asset_id FROM movies WHERE id=$1', [target.id])).thumb_asset_id, keptAsset);
+});
+
+dbTest('undo of an assign whose snapshotted tmdb asset was purged since restores the identity with that asset null', async () => {
+  await reset();
+  const oldAsset = (await one('INSERT INTO image_assets (source_url) VALUES ($1) RETURNING id', ['https://img.test/old-tmdb.jpg'])).id;
+  const m = await movie({ slug: 'purged-before', tmdb_identity_status: 'ineligible', tmdb_thumb_asset_id: oldAsset });
+  const result = await identity.assignTmdbIdentity(m.id, { tmdbId: 600, mediaType: 'movie' });
+  assert.equal(result.action, 'assigned');
+  // the image refresh for the new id replaces the asset; the old one is then an orphan and gets purged
+  await pool.query('UPDATE movies SET tmdb_thumb_asset_id=NULL WHERE id=$1', [m.id]);
+  await pool.query('DELETE FROM image_assets WHERE id=$1', [oldAsset]);
+  const undone = await identity.undoTmdbIdentity(result.changeId);
+  assert.equal(undone.action, 'undone');
+  const back = await one('SELECT tmdb_id, tmdb_identity_status, tmdb_thumb_asset_id FROM movies WHERE id=$1', [m.id]);
+  assert.deepEqual([back.tmdb_id, back.tmdb_identity_status, back.tmdb_thumb_asset_id], [null, 'ineligible', null]);
+});
+
 dbTest('three rows converge on one page one call at a time, and the second tv season stays separate', async () => {
   await reset();
   const a = await movie({ slug: 'a', media_type: 'series', title: 'Show (Phần 1)', created_at: '2024-01-01' });

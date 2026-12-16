@@ -90,8 +90,11 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: full-tier-logs
+          # e2e.sh's work dir survives a timeout (it is never signalled); app/ is its 38 MB copy of the
+          # standalone build, rebuilt from the SHA at will (ci-trial 2026-12-16: 1137 of 1143 files).
           path: |
             ${{ runner.temp }}/verify
             /tmp/bf-test-e2e.*
+            !/tmp/bf-test-e2e.*/app/**
           if-no-files-found: ignore
           retention-days: 14

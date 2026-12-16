@@ -80,7 +80,9 @@ cleanup() {
   exit "$code"
 }
 trap cleanup EXIT
-# Interrupted (a CI step timeout sends TERM): keep the work dir, it is the only trace of a hang.
+# Interrupted (Ctrl-C, or TERM from a caller): keep the work dir, it is the only trace of a hang. A CI
+# step timeout never reaches this script (the runner signals only the step's top shell, then kills
+# it), so there cleanup never runs and ci.yml uploads $WORK without app/.
 trap 'keep_work=1; exit 130' INT TERM
 
 mem_ok 1500 || exit 1

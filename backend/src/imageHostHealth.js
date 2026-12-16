@@ -38,8 +38,10 @@ export async function probeUrl(url, { timeoutMs = 10000, fetchImpl = fetch } = {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    // A 3xx already proves the host answers; following it could reach any address the worker sees.
     const response = await fetchImpl(url, {
       headers: { 'user-agent': 'BlueflareImageCache/1.0', range: 'bytes=0-0' },
+      redirect: 'manual',
       signal: controller.signal
     });
     await response.body?.cancel().catch(() => {});

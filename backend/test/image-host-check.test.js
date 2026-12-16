@@ -1,4 +1,5 @@
 import test from 'node:test';
+import http from 'node:http';
 import assert from 'node:assert/strict';
 import { classifyProbe, judgeSamples, nextHostState, probeUrl } from '../src/imageHostHealth.js';
 import { runImageHostCheck } from '../src/imageHostCheck.js';
@@ -42,6 +43,25 @@ test('probeUrl reports network failure as transient and 404 as gone', async () =
   const body = { cancel: async () => {} };
   assert.equal(await probeUrl('https://a/x', { fetchImpl: async () => ({ status: 404, body }) }), 'gone');
   assert.equal(await probeUrl('https://a/x', { fetchImpl: async () => { throw new Error('boom'); } }), 'transient');
+});
+
+// The probe runs in the worker, which reaches postgres, valkey and the api: a sample URL on an
+// allowed host that redirects must not take it anywhere. A 3xx already proves the host is alive.
+test('probeUrl never follows a redirect and counts the 3xx as a live host', async () => {
+  const hits = [];
+  const server = http.createServer((request, response) => {
+    hits.push(request.url);
+    if (request.url === '/img/a.jpg') response.writeHead(302, { location: '/internal-probe' }).end();
+    else response.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const outcome = await probeUrl('http://127.0.0.1:' + server.address().port + '/img/a.jpg');
+    assert.equal(outcome, 'ok');
+    assert.deepEqual(hits, ['/img/a.jpg']);
+  } finally {
+    server.close();
+  }
 });
 
 function harness(rows, samples) {

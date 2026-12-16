@@ -207,7 +207,8 @@ another provider's stored image into movies that still have none. Re-run: delete
 ### Host check
 
 Once per `IMAGE_HOST_CHECK_INTERVAL_MS`, ranged GETs on `IMAGE_HOST_CHECK_SAMPLES` random stored
-URLs of every `IMAGE_ALLOWED_HOSTS` host; verdicts in `image_host_health`.
+URLs of every `IMAGE_ALLOWED_HOSTS` host; verdicts in `image_host_health`. A redirect is not
+followed and counts as a live answer.
 
 - Dead only when every sample is 404/410, DNS-gone or connection refused. 429/5xx/timeouts are
   inconclusive, one live sample clears it, and all hosts failing at once is treated as our own

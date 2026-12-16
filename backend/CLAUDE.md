@@ -1,7 +1,8 @@
 # Backend rules
 
 Loaded when working under `backend/`. The root [CLAUDE.md](../CLAUDE.md) still applies and wins.
-How things work is in the topic docs ([README.md](README.md)); this file holds what must not break.
+How things work is in the topic docs (root [doc map](../CLAUDE.md#documentation-map)); this file holds
+what must not break.
 
 ## Source map
 
@@ -95,22 +96,13 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
 
 ## Accounts
 
-- Account routes are never cached; responses are `no-store`.
-- 429 + `Retry-After` when rate-limited; 503 `{error:"busy"}` + `Retry-After: 2` when the scrypt gate
-  is full; login failures lock out with 429 instead of sleeping.
+Contracts: [API.md](API.md#accounts); limits and internals: [ARCHITECTURE.md](ARCHITECTURE.md#accounts).
+
+- Account responses are `no-store`; login failures lock out with 429, never by sleeping.
 - `AUTH_HASH_CONCURRENCY` (2) stays well below `UV_THREADPOOL_SIZE` (8, set on `api` in
   `infra/compose.yml`): scrypt shares the threadpool with image I/O and sharp.
-- Signup verifies a Turnstile token (`turnstileToken`) when `TURNSTILE_SECRET_KEY` is set; failure 400
-  `captcha_failed`, siteverify outage 503 `busy`.
-- `/admin` access is a session whose email is in `ADMIN_EMAILS`; everything else gets 404. Admin
-  accounts cannot be deleted through it: registration is unverified, so a freed admin email could be
-  claimed by anyone.
-- `GET /api/cards?slugs=` is public, cached 60 s, keyed by the sorted slug list only.
-
-## Reviews API
-
-`GET /api/movies/:slug/reviews` is public, cached 60 s, keyed `reviews:<slug>:<page>:<limit>` only.
-Page 1 (2 reviews) rides along in `GET /api/movie/:slug`. Contract: [API.md](API.md#reviews).
+- `/admin` is only for a session whose email is in `ADMIN_EMAILS` (everyone else 404). Admin accounts
+  cannot be deleted through it: registration is unverified, so a freed admin email could be claimed.
 
 ## Migrations
 

@@ -5,21 +5,19 @@ Not here: edge caching per route ([../infra/CLOUDFLARE.md](../infra/CLOUDFLARE.m
 cache layers and account internals ([ARCHITECTURE.md](ARCHITECTURE.md)), the cache-key rules
 (root `CLAUDE.md`).
 
-`api` listens on `127.0.0.1:3200`; the public host is `img.bluesia.net`. Server Components reach it
-as `INTERNAL_CATALOG_URL` on the Docker network. Catalog responses carry `x-blueflare-cache`
-([OBSERVABILITY.md](OBSERVABILITY.md#runtime-signals)). Cache keys never include `returnTo`,
-cookies, authorization, user agent or analytics parameters.
-Catalog lists, search, cards and detail expose only `catalog_state='ready'` rows; hidden
-(`unavailable`) rows answer 404.
+`api` listens on `127.0.0.1:3200` (public host `img.bluesia.net`; Server Components use
+`INTERNAL_CATALOG_URL`). Catalog responses carry `x-blueflare-cache`
+([OBSERVABILITY.md](OBSERVABILITY.md#runtime-signals)); per-route Cache-Control:
+[CLOUDFLARE.md](../infra/CLOUDFLARE.md#api-routes-at-the-edge). Lists, search, cards and detail expose
+only `catalog_state='ready'` rows; hidden (`unavailable`) rows answer 404.
 
 ## Endpoints
 
 | Endpoint | Notes |
 | --- | --- |
-| `GET /api/health` (also `/healthz`) | PostgreSQL/Valkey latency, provider health, cache version, worker heartbeat; `no-store`; 503 when PostgreSQL or Valkey fails, or the heartbeat is missing, stale, unreadable or `failed` |
-| `GET /api/metrics` | in-memory counters; needs `METRICS_TOKEN` in header `x-blueflare-metrics`, 404 while the token is empty |
+| `GET /api/health` (also `/healthz`), `GET /api/metrics` | [OBSERVABILITY.md](OBSERVABILITY.md#runtime-signals) |
 | `GET /api/home-data` | home ViewModel, precomputed by the worker |
-| `GET /api/list?type=phim-le&page=1[&sort=rating]` | list ViewModel; `type` (trimmed, lowercased, default `phim-moi-cap-nhat`) is one of `phim-moi-cap-nhat`, `phim-le`, `phim-bo`, `hoat-hinh`, `tv-shows`, anything else 404 `{ error: 'List type not found' }` (short public cache, no Valkey key); `sort=rating` see [List sort](#list-sort) |
+| `GET /api/list?type=phim-le&page=1[&sort=rating]` | `type` (trimmed, lowercased, default `phim-moi-cap-nhat`): `phim-moi-cap-nhat`, `phim-le`, `phim-bo`, `hoat-hinh`, `tv-shows`; anything else 404 `{ error: 'List type not found' }` (short public cache, no Valkey key); [sort](#list-sort) |
 | `GET /api/search?keyword=ren%20yu&page=1` | request-specific; not in the public render cache |
 | `GET /api/movie/:canonicalSlug` | detail; an old slug kept in `movie_slug_aliases` resolves to its row |
 | `GET /api/recommendations/:canonicalSlug` | TMDB recommendation/similar rail |
@@ -53,7 +51,7 @@ any other value or type gives the default list, same builder and key `list:<type
   arrays; the plain-text `actor` / `director` fields stay filled either way.
 - `movie.reviews` (first 2 reviews) and `movie.reviewCount` (total stored), empty/0 without
   reviews.
-- Image fields: `poster_url` is the landscape `d` variant, `thumb_url` the portrait `m` variant.
+- Image fields (all payloads): `poster_url` is the landscape `d` variant, `thumb_url` the portrait `m`.
 
 ## Person
 
@@ -78,16 +76,12 @@ any other value or type gives the default list, same builder and key `list:<type
 | Review fields | `id`, `author`, `rating` (0-10 or null), `content` (plain English text; clients render it as text, never HTML), `createdAt`, `url` (themoviedb.org or null), `hasSpoiler` |
 | Unknown slug | 404 `{ error: 'Movie not found' }` |
 | Order | `hasSpoiler` first, then 10-wide score bands, then a shuffle stable per slug and UTC day (`reviewOrder.js`), so all pages of one day agree. Computed per request from stored rows; TMDB is never called here. Spoilers are flagged, not hidden. |
-| Cache | key `reviews:<slug>:<page>:<limit>` only, TTL 60 s. 200: `public, max-age=60, stale-while-revalidate=<stale>, stale-if-error=<stale>` + `x-blueflare-cache`; 404: `public, max-age=30, stale-while-revalidate=60` |
-| Invalidation | when a title's reviews change, the worker drops pages 1-4 for limits 2 (UI page size) and 10 (API default); others expire on the TTL |
-
-`hasSpoiler` and `score` are computed on the stored English text.
+| Cache | key `reviews:<slug>:<page>:<limit>` only, TTL 60 s; the worker drops pages 1-4 for limits 2 and 10 when reviews change ([SYNC.md](SYNC.md#invalidation)) |
 
 ## Accounts
 
-`meApi.js` + `meRepository.js`. Never response-cached; Valkey is used only for the rate-limit
-counters. Reachable only through the Next proxy on `phim.bluesia.net` (`lib/account-proxy.ts`);
-Caddy answers 404 for them on `img.bluesia.net`.
+`meApi.js` + `meRepository.js`; never response-cached, reachable only through the Next proxy (root
+`CLAUDE.md`, Accounts and auth).
 
 | Route | Methods |
 | --- | --- |

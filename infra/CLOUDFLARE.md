@@ -5,55 +5,43 @@ the edge, and the Caddy `@authdirect` rule.
 Not here: the API's own Valkey cache ([backend/ARCHITECTURE.md](../backend/ARCHITECTURE.md#cache)),
 the Caddy site blocks ([backend/OPERATIONS.md](../backend/OPERATIONS.md#caddy)).
 
-Cloudflare is a normal proxy/CDN in front of Caddy. No Worker, KV, Pages Function or edge
-rendering is deployed. No Cloudflare token is stored on the VPS.
-
-## Contents
-
-- [Cache boundaries](#cache-boundaries)
-- [API routes at the edge](#api-routes-at-the-edge)
-- [Cache rules in the repository](#cache-rules-in-the-repository)
-- [Auth hardening](#auth-hardening)
-- [Caddy `@authdirect` rule](#caddy-authdirect-rule)
+Cloudflare is a plain proxy/CDN in front of Caddy (no Worker, KV, Pages Function or edge rendering).
+No Cloudflare token is stored on the VPS.
 
 ## Cache boundaries
 
 - `/_next/static/*`: immutable, fingerprinted assets; use the scoped cache rule
   in `infra/cloudflare/cloudflare-frontend-static-rule.json` (one year).
 - Public HTML (`/`, `/list/*`, `/movie/*`, `/person/*`): the origin decides. `next.config.ts` sends
-  `public, max-age=0, s-maxage=60, stale-while-revalidate=300, stale-if-error=3600, no-transform`
-  (60 s fresh at the edge, then served stale while revalidating for up to 5 min, and for up to 1 h if the
-  origin errors; the browser always revalidates) for full documents only;
-  requests carrying `RSC`/`Next-Router-Prefetch` headers or a `_rsc` query keep `no-store`, as do search,
-  login/signup, favorites/history and `/admin`. Cloudflare must honour the origin's Cache-Control for
-  these paths (a Cache Rule "eligible for cache, use origin TTL"); with plain Standard cache level HTML is
-  never stored and `CF-Cache-Status` stays `DYNAMIC`. After a sync the edge copy can lag by up to
-  about a minute: Next tags are expired at the origin immediately, but the sync revalidate does not purge
-  the edge.
+  `public, max-age=0, s-maxage=60, stale-while-revalidate=300, stale-if-error=3600, no-transform` (60 s
+  fresh at the edge, stale while revalidating up to 5 min, up to 1 h if the origin errors; the browser
+  always revalidates) for full documents only; requests with `RSC`/`Next-Router-Prefetch` headers or a
+  `_rsc` query keep `no-store`, as do search, login/signup, favorites/history and `/admin`. Cloudflare
+  must honour the origin's Cache-Control there (Cache Rule "eligible for cache, use origin TTL"); with
+  plain Standard cache level HTML is never stored (`CF-Cache-Status: DYNAMIC`). After a sync the edge
+  copy lags up to about a minute: the sync revalidates Next tags at the origin but does not purge the edge.
   - Why the TTL is short: the root `loading.tsx` streams the shell first, so `notFound()` and `error.tsx`
-    are sent with HTTP 200 and the same `public` Cache-Control. A transient API error would otherwise
-    sit at the edge for the whole TTL. `src/app/error.tsx` therefore refreshes itself once per path
-    every 30 s, and `movie`/`person` call `notFound()` only on an API 404 (other errors reach `error.tsx`).
+    go out as HTTP 200 with the same `public` Cache-Control, and a transient API error would sit at the
+    edge for the whole TTL. Hence `src/app/error.tsx` refreshes itself once per path every 30 s, and
+    `movie`/`person` call `notFound()` only on an API 404.
   - `no-transform` also stops Next, Caddy's `encode` and Cloudflare from compressing these documents, so
-    the frontend balancer (`frontend/src/server/cluster.mjs`) sends them br/gzip itself; Cloudflare passes an
-    origin-encoded body through unchanged.
-  - A frontend deploy/rollback changes the `/_next/static` hashes, so the cached HTML must be purged.
-    No Cloudflare token is kept on the VPS on purpose: `scripts/deploy.sh` and `scripts/rollback.sh`
-    print an `ACTION (by hand)` line when `frontend` is involved, and the operator purges hostname
+    the frontend balancer (`frontend/src/server/cluster.mjs`) sends them br/gzip itself; Cloudflare passes
+    the br body through and decodes it for clients that do not accept br (checked 2026-12-16).
+  - A frontend deploy/rollback changes the `/_next/static` hashes, so the cached HTML must be purged:
+    `scripts/deploy.sh`/`rollback.sh` print an `ACTION (by hand)` line and the operator purges hostname
     `phim.bluesia.net` in the dashboard (Caching > Configuration > Purge Cache > Custom Purge). Skipped,
-    the edge converges within the 60 s TTL. Rule changes are applied with a temporary write token.
+    the edge converges within the 60 s TTL.
 - `/i/m/*` and `/i/d/*`: owned by `img.bluesia.net`, path-only and keyed by
   `image_assets.id` (`/i/{m,d}/<image_assets.id>.webp`); retain its origin TTL and
   shared two-variant cache contract (rule: `infra/cloudflare/cloudflare-image-cache-rule.json`).
 - API JSON: cache according to Blueflare response headers and Valkey state; do
   not cache health or internal revalidation requests.
-- Account routes (`/api/auth/*`, `/api/me/*`) are excluded: 404 on the img host, `no-store` on the phim host. Details per route are in [API routes at the edge](#api-routes-at-the-edge).
-- Search and user-local pages should remain bypass/no-store where applicable.
+- Account routes (`/api/auth/*`, `/api/me/*`) are excluded: 404 on the img host, `no-store` on the phim
+  host. Search and user-local pages stay bypass/no-store.
 
-Verify with repeated requests and inspect `CF-Cache-Status`, `Age`, and the
-origin `x-blueflare-cache` signal. Report HIT rates separately for static assets,
-images, public HTML, and API JSON; never average private/search/video traffic
-into a 95–99% claim.
+Verify with repeated requests (`CF-Cache-Status`, `Age`, origin `x-blueflare-cache`). Report HIT rates
+separately for static assets, images, public HTML and API JSON; never blend private, search, health or
+video traffic into a hit rate.
 
 ## API routes at the edge
 
@@ -93,7 +81,7 @@ Verify edge caching with two identical requests; the second should say `CF-Cache
 
 ## Auth hardening
 
-Steve applies these by hand; agents never touch Cloudflare or the live Caddyfile.
+The owner applies these by hand; agents never touch Cloudflare or the live Caddyfile.
 
 Rate limit and bot protection (dashboard):
 
@@ -108,8 +96,7 @@ Recommended (needs sudo, not done by us): firewall port 443 to Cloudflare ranges
 ## Caddy `@authdirect` rule
 
 In the `phim.bluesia.net` block, `@authdirect` answers 403 for `/api/auth/*` unless the peer is a
-Cloudflare address, so the account rate limit above cannot be bypassed by hitting the origin. The
-rule text is in `infra/scripts/bootstrap-vps.sh` (after `@internal_revalidate`, before
-`reverse_proxy`). Its ranges must match `CLOUDFLARE_RANGES` in `frontend/lib/account-proxy.ts`;
-refresh both from cloudflare.com/ips. `inject_caddy_block` skips an existing block, so a deployed
-Caddyfile is edited by hand, then validated and reloaded (needs sudo; [OPERATIONS.md](../backend/OPERATIONS.md#caddy)).
+Cloudflare address, so the account rate limit above cannot be bypassed by hitting the origin. Its text
+is in `infra/scripts/bootstrap-vps.sh` (after `@internal_revalidate`, before `reverse_proxy`); its
+ranges must match `CLOUDFLARE_RANGES` in `frontend/lib/account-proxy.ts` (refresh both from
+cloudflare.com/ips). A deployed Caddyfile is edited by hand ([OPERATIONS.md](../backend/OPERATIONS.md#caddy)).

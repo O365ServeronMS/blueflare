@@ -3,9 +3,8 @@
 Owns: the AI module (`backend/src/ai/`): call API, roles, routing, fallback, quota, AI env.
 Not here: what the callers do with answers ([IDENTITY.md](IDENTITY.md)).
 
-Every model call in the backend goes through `backend/src/ai/`. No other file talks to
-an LLM over HTTP, reads AI env variables or implements fallback. Callers today: the TMDB AI match (role `MATCH`,
-`tmdbMatchAi.js`) and the weekly catalog audit (role `DEDUPE`, `catalogAudit.js`).
+Every model call goes through `backend/src/ai/` (root `CLAUDE.md`). Callers today: the TMDB AI match
+(role `MATCH`, `tmdbMatchAi.js`) and the weekly catalog audit (role `DEDUPE`, `catalogAudit.js`).
 
 ## Calling it
 
@@ -58,7 +57,7 @@ provider is not down.
 
 ## Adding a role
 
-One line in `src/ai/config.js`:
+One line in `src/ai/config.js` (example; only `MATCH` and `DEDUPE` are registered):
 
 ```js
 registerRole('POSTER', { vision: true, defaultOr: 'google/gemini-2.5-flash', timeoutMs: 60000 });
@@ -76,24 +75,21 @@ which takes text only. A role gets a 9router route only from `NINEROUTER_MODEL_<
 
 ## Routing and fallback
 
-Which providers a role uses, and in what order, is `roleRouteOrder` (config.js): `AI_ROUTE_<ROLE>`, then
-`AI_ROUTE`, then the role's `routes` (registerRole), then `9router,openrouter`. Names are
-`9router|openrouter` (`ninerouter` is an alias, `router9` a deprecated one that warns at startup); an unknown name or an empty list is an
-`AiConfigError` at startup. A leftover `opencode` (the removed sidecar) is skipped with one startup
-warning, and a list naming only it counts as unset. The list only selects and orders: a listed provider with no keys or models
-is still skipped, and a vision role never gets 9router. `modelsFrom` shares models, never
-routes. MATCH has no `routes` (both); DEDUPE has `routes: 'openrouter'`, because in catalog audit
-run 8 9router authored only 7 of 624 groups. Back to the 9router chain:
-`AI_ROUTE_DEDUPE=9router,openrouter`.
+`roleRouteOrder` (config.js) picks a role's providers and their order: `AI_ROUTE_<ROLE>`, then
+`AI_ROUTE`, then the role's `routes`, then `9router,openrouter`. Names are `9router|openrouter`
+(`ninerouter` an alias, `router9` a deprecated one that warns at startup); an unknown name or an empty
+list is an `AiConfigError` at startup. A leftover `opencode` (the removed sidecar) is skipped with one
+startup warning, and a list naming only it counts as unset. The list only selects and orders: a
+provider with no keys or models is still skipped, and a vision role never gets 9router. `modelsFrom`
+shares models, never routes. MATCH has no `routes` (both); DEDUPE has `routes: 'openrouter'` because
+9router answered almost none of the audit's groups (back to the chain: `AI_ROUTE_DEDUPE=9router,openrouter`).
 
-- With `NINEROUTER_API_KEY` (+ `NINEROUTER_BASE_URL`, required with it): 9router first × `NINEROUTER_MODEL_<ROLE>`
-  (else `NINEROUTER_MODEL_PRIMARY`, else the role default; MATCH: `oc/deepseek-v4.1-flash-free`). It is a plain
-  OpenAI-compatible `POST {base}/chat/completions` with `Authorization: Bearer`, no OpenRouter-only
-  fields (`usage`, `reasoning`, referer headers, `/models`); reasoning goes as `reasoning_effort`. Text
-  only: a vision role gets no 9router route. 9router is a separate container stack (`/opt/stacks/9router`,
-  pinned image, its own backup); the worker reaches it at `http://9router:20128/v1` over the external
-  network `blueflare-ai` that only they share. Create it once: `docker network create blueflare-ai`.
-- With `OPENROUTER_API_KEY` alone: OpenRouter only. With 9router too: 9router first, then OpenRouter.
+- With `NINEROUTER_API_KEY` (+ `NINEROUTER_BASE_URL`, required with it): 9router first, models from
+  `NINEROUTER_MODEL_<ROLE>`, else `NINEROUTER_MODEL_PRIMARY`, else the role default. It is a plain
+  OpenAI-compatible `POST {base}/chat/completions` with `Authorization: Bearer`, without OpenRouter-only
+  fields (`usage: {include: true}`, `reasoning`, `HTTP-Referer`/`X-Title`, `/models`); reasoning goes as `reasoning_effort`. Its
+  stack and network: [OPERATIONS.md](OPERATIONS.md#9router-stack).
+- With `OPENROUTER_API_KEY` alone: OpenRouter only. With both: 9router first, then OpenRouter.
 - Next pair on 401 (key off), 402 / 403 "key limit" (model parked), 408/429/5xx (after
   `AI_RETRIES` tries), network error, timeout, empty answer, bad JSON, schema or `accept`
   failure, no vision. A daily 429 on an OpenRouter `:free` model parks all `:free` models of
@@ -104,12 +100,10 @@ run 8 9router authored only 7 of 624 groups. Back to the 9router chain:
   45 s doubling up to 5 min.
 - JSON: `response_format` goes `json_schema → json_object → none` (prompt instruction) and the
   level that worked is remembered per provider+model.
-- OpenRouter only: `usage: {include: true}`, `reasoning`, `HTTP-Referer`/`X-Title`, `/models`.
 - Budget: one place, the quota ledger (`ai_quota_ledger`): per key+model requests per day
   (`rpd`), RPM spacing, and `AI_PAID_DAILY_OUTPUT_TOKENS_<ROLE>` over paid models (free:
 `…:free`, `…-free`, `openrouter/free`).
-- Keys travel only in the `Authorization` header; logs name them
-  `k1 (<6 hex of sha256>)`.
+- Keys travel only in the `Authorization` header (log form: `backend/CLAUDE.md`).
 
 ## Env
 

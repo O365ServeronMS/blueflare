@@ -8,6 +8,9 @@ COPY . .
 RUN npm run build
 
 FROM node:26.13.1-bookworm-slim AS runner
+# Dockhand on the host keeps images with this label when it prunes unused images, so the
+# :prev rollback image survives (backend/OPERATIONS.md#deploy-and-rollback).
+LABEL dockhand.prune=false
 ENV NODE_ENV=production
 ENV HOSTNAME=0.0.0.0
 WORKDIR /app

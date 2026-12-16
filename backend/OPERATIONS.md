@@ -38,6 +38,9 @@ The Docker stack directory holds runtime only; the source lives elsewhere.
 - `scripts/rollback.sh [--dry-run] [svc...]`: swaps services back to `:prev` with the same gate.
   A rollback moves images only: it does not undo migrations or synced stack files. A deploy that
   changed `infra/compose.yml` is undone by reverting the commit and deploying again.
+- Every blueflare Dockerfile sets `LABEL dockhand.prune=false`: the host's Dockhand "prune all
+  unused images" would otherwise delete every `:prev` (no container uses it) and leave nothing to
+  roll back to (it did on 2026-12-16). `scripts/rollback.sh --dry-run` shows whether `:prev` exists.
 - Both print an `ACTION (by hand)` line when `frontend` is involved: purge `phim.bluesia.net` in
   the Cloudflare dashboard ([CLOUDFLARE.md](../infra/CLOUDFLARE.md#cache-boundaries)).
 - Do not replace them with a hand-run `docker compose up --build`; that skips every gate.

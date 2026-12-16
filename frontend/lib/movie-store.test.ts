@@ -61,6 +61,20 @@ describe("guest favorites and history (localStorage)", () => {
     expect(Object.keys(localStorage)).toEqual(["blueflare:favorites"]);
   });
 
+  test("the first load shares GlobalNav's /api/me request; a focus refresh asks again", async () => {
+    mockFetch(guest);
+    const store = await loadStore();
+    const { fetchMe } = await import("@/lib/account-me");
+    const nav = fetchMe(); // GlobalNav's check on the same page
+    const unsubscribe = store.subscribeMovieStore(() => {});
+    await nav;
+    await vi.waitFor(() => expect(store.parseSnapshot(store.getSnapshot("favorites")).mode).toBe("guest"));
+    expect(calls.filter((c) => c.url === "/api/me")).toHaveLength(1);
+    await store.refreshAccountStore();
+    expect(calls.filter((c) => c.url === "/api/me")).toHaveLength(2);
+    unsubscribe();
+  });
+
   test("snapshot reports guest mode and the stored items", async () => {
     mockFetch(guest);
     const store = await loadStore();

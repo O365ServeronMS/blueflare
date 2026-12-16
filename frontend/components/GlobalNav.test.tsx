@@ -7,6 +7,7 @@ vi.mock("next/navigation", () => ({ usePathname: () => nav.pathname }));
 vi.mock("@/lib/catalog", () => ({ searchMovies: vi.fn(async () => ({ title: "", items: [], page: 1 })) }));
 
 import { GlobalNav } from "./GlobalNav";
+import { resetMeForTests } from "@/lib/account-me";
 
 type MeReply = { status: number; body?: unknown } | "network";
 
@@ -37,6 +38,7 @@ function primaryLinks() {
 const current = () => primaryLinks().filter((a) => a.getAttribute("aria-current") === "page").map((a) => a.textContent);
 
 beforeEach(() => {
+  resetMeForTests();
   at("/");
 });
 
@@ -124,6 +126,7 @@ describe("GlobalNav account state", () => {
     expect(screen.queryByRole("menu")).toBeNull();
     view.unmount();
 
+    resetMeForTests(); // a new page load: the shared /api/me answer starts empty
     stubMe({ status: 200, body: { user: { id: 1 }, admin: true } });
     render(<GlobalNav />);
     fireEvent.click(await screen.findByRole("button", { name: "Tài khoản" }));

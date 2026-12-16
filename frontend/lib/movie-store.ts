@@ -1,5 +1,6 @@
 import type { MovieCard } from "@/lib/types";
 import { CATALOG_BASE } from "@/lib/catalog";
+import { fetchMe } from "@/lib/account-me";
 import { discardBody } from "@/lib/utils";
 import {
   buildImportPayload,
@@ -173,10 +174,11 @@ async function fetchList(list: ListKey): Promise<SlugEntry[] | null> {
   return parseServerItems(await res.json().catch(() => null));
 }
 
-async function refresh(): Promise<void> {
+// `fresh` is false only for the first load, which shares GlobalNav's request.
+async function refresh(fresh = true): Promise<void> {
   try {
-    const res = await api("GET", "/api/me");
-    const body = res.ok ? await res.json().catch(() => null) : await discardBody(res).then(() => null);
+    const me = await fetchMe({ fresh });
+    const body = me.ok ? me.body : null;
     if (!body?.user) return toGuest();
     if (shouldImport(body.imported, importing)) await runImport();
     const [favorites, history] = await Promise.all([fetchList("favorites"), fetchList("history")]);
@@ -192,7 +194,7 @@ async function refresh(): Promise<void> {
 function start(): Promise<void> {
   if (typeof window === "undefined") return Promise.resolve();
   if (!started) {
-    started = refresh();
+    started = refresh(false);
     window.addEventListener("focus", () => void refresh());
   }
   return started;

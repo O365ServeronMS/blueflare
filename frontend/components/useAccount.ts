@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { discardBody } from "@/lib/utils";
+import { useEffect, useRef, useState } from "react";
+import { fetchMe } from "@/lib/account-me";
 
 export type AccountState = "loading" | "guest" | "user";
 
@@ -17,26 +17,25 @@ export function useAccount(pathname: string): AccountState {
 export function useAccountDetails(pathname: string): { state: AccountState; admin: boolean } {
   const [state, setState] = useState<AccountState>("loading");
   const [admin, setAdmin] = useState(false);
+  const checked = useRef(false);
 
   useEffect(() => {
-    const controller = new AbortController();
-    fetch("/api/me", { credentials: "include", cache: "no-store", signal: controller.signal })
-      .then(async (res) => {
-        if (!res.ok) {
-          await discardBody(res);
-          return { next: "guest" as const, admin: false };
-        }
-        const body = await res.json().catch(() => null);
-        return body?.user ? { next: "user" as const, admin: body.admin === true } : { next: "guest" as const, admin: false };
-      })
-      .catch(() => (controller.signal.aborted ? null : { next: "guest" as const, admin: false }))
+    let active = true;
+    // The first check shares the page-load request with the library store;
+    // later ones (a client-side navigation) ask again.
+    const fresh = checked.current;
+    checked.current = true;
+    fetchMe({ fresh })
+      .then((me) => (me.ok && me.body?.user ? { next: "user" as const, admin: me.body.admin === true } : { next: "guest" as const, admin: false }))
+      .catch(() => ({ next: "guest" as const, admin: false }))
       .then((result) => {
-        if (!result) return;
+        if (!active) return;
         setState(result.next);
         setAdmin(result.admin);
       });
-    return () => controller.abort();
-    // Re-check after login/logout navigations (full page loads in practice).
+    return () => {
+      active = false;
+    };
   }, [pathname]);
 
   return { state, admin };

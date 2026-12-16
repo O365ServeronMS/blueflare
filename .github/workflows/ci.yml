@@ -1,6 +1,8 @@
 # Verification on GitHub's runners (TESTING.md "CI"). scripts/deploy.sh waits for this workflow's
 # run of the exact commit it ships, so every push to main must reach a conclusion: each main commit
-# gets its own concurrency group and is never cancelled; pull requests still cancel their older run.
+# gets its own concurrency group, so no later push cancels it. A group still holds one pending run: a
+# run by hand of the same commit replaces a pending one, and the gate then fails closed on the
+# cancelled run (rerun it). Pull requests cancel their older run.
 # It never reaches production (--ci skips the live probes), holds no secrets, and uses the
 # runner's own Docker for the throwaway Postgres/Valkey and the pinned Playwright container.
 # Actions: GitHub-owned ones on their major tag; any other action must be pinned to a full SHA.

@@ -109,7 +109,8 @@ from `.nvmrc` and the runner's Docker for the throwaway services and the Playwri
 
 - It is the deploy gate: `scripts/deploy.sh` waits for the run of the exact commit it ships
   ([OPERATIONS.md](backend/OPERATIONS.md#deploy-and-rollback)). So each `main` commit is its own
-  concurrency group and is never cancelled; a pull request cancels its own older run.
+  concurrency group and no later push cancels it; a run by hand of the same commit can replace one still
+  pending, and the gate then fails closed on it. A pull request cancels its own older run.
 - Results: the run page's summary holds one table row per check (the same lines as the terminal), the
   coverage totals against the baseline, and the last 30 log lines of each failure. It is rewritten as each
   check starts, so a step that hits its timeout still shows the check it stopped in. A failed job uploads

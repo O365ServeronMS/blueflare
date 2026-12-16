@@ -185,6 +185,22 @@ test('the newest push or workflow_dispatch run of this exact SHA decides', () =>
   assert.equal(newestDispatchFails.verdict, 'FAIL');
 });
 
+// A concurrency group keeps one pending run: a newer run of the same SHA (by hand, or a re-run) cancels
+// a pending one. The gate then fails closed on that cancelled run even though the push run passed,
+// and its hint re-runs exactly the cancelled one.
+test('a newest run cancelled by concurrency blocks, even after a green push run', () => {
+  const r = gate({
+    lists: [[
+      run({ databaseId: 1, createdAt: '2026-12-16T03:00:00Z' }),
+      run({ databaseId: 2, conclusion: 'cancelled', createdAt: '2026-12-16T03:05:00Z', event: 'workflow_dispatch' }),
+    ]],
+    view: { jobs: [] },
+  });
+  assert.equal(r.verdict, 'FAIL');
+  assert.match(r.msg, /^CI cancelled for bc36dbd: /);
+  assert.match(r.msg, /gh run rerun 2 --failed/);
+});
+
 test('a dry run asks once and never waits', () => {
   const inProgress = gate({ lists: [[run({ status: 'in_progress', conclusion: '' })], [run()]], dry: 1, env: { CI_WAIT_SECONDS: '60' } });
   assert.equal(inProgress.verdict, 'PASS');

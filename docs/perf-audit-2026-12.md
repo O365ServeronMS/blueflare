@@ -19,12 +19,13 @@ bản đang chạy production. Chưa push, chưa merge, chưa deploy. Production
 - **Trước → sau** (bản thử, median): mobile **67 → 82**, desktop **87 → 98**; SI mobile
   **14,35 → 1,89 s**; FCP mobile 1,67 → 0,94 s; dung lượng tải mobile 1121 → 464 KB; CLS
   0,048 → 0. Cảnh báo "page loaded too slowly": 10/10 → 0/13.
-- **Giữ 3 commit:** sửa đọc body (A), hero autoplay trì hoãn (B, theo quyết định của Steve), và
-  nén br/gzip trong balancer (C). HTML trang chủ giảm từ 190 KB xuống 23,6 KB.
+- **Giữ 4 commit:** sửa đọc body (A), hero autoplay trì hoãn (B, theo quyết định của Steve), nén
+  br/gzip trong balancer (C; HTML trang chủ giảm từ 190 KB xuống 23,6 KB), và ở đợt 2 là gộp
+  `/api/me` (một request mỗi trang thay vì hai).
 - **Đã thử và bỏ 2 thay đổi:** preconnect `img.bluesia.net` và bỏ preload font. Đo theo khối thì
   có vẻ mỗi thay đổi +4 điểm, nhưng đo xen kẽ 8 vòng thì không hơn (chi tiết ở dưới).
-- Điểm mobile giờ bị giới hạn bởi TBT (hydrate trang chủ, khoảng 2,2 s việc main thread giả lập),
-  không còn bởi SI. Hướng đi tiếp nằm ở [Đề xuất](#đề-xuất-chưa-làm).
+- Điểm mobile giờ bị giới hạn bởi TBT, không còn bởi SI. Đợt 2 cho thấy TBT đến từ runtime
+  Next/React chứ không phải code ứng dụng; xem [Đợt 2](#đợt-2-các-đề-xuất-steve-duyệt-2026-12-16).
 
 ## Phương pháp đo
 
@@ -190,6 +191,7 @@ LCP quan sát (không giả lập), median 8 vòng: C 590 ms, D 609 ms, E 609 ms
 | `a07176f` fix(frontend) | `discardBody()` trong `lib/utils.ts`; đọc body ở mọi nhánh `!res.ok` trên đường tải trang (`useAccount`, `movie-store`: me, danh sách, import, cards). Có test chứng minh `bodyUsed` (fail khi bỏ fix). |
 | `e1aaa3e` perf(hero) | `HeroSlider`: autoplay bắt đầu ở tương tác đầu tiên (pointer, phím, chạm, wheel, cuộn) hoặc 30 s sau `load` + idle. Dừng khi tab ẩn hoặc hero ra khỏi khung nhìn (IntersectionObserver). Ảnh kế tiếp được tải và `decode()` 2 s trước khi đổi slide, chưa xong thì chờ. Reduced motion vẫn không xoay. 7 test jsdom. `frontend/DESIGN.md`: thêm 1 dòng. |
 | `4ae9c80` perf(frontend) | `cluster.mjs` nén br q5 / gzip 6 các response văn bản chưa nén: flush mỗi chunk để không giữ shell stream; `Vary: Accept-Encoding` cả với bản không nén; ETag yếu. Bỏ qua HEAD, 204/206/304, body đã encode (JS/CSS Next tự gzip), kiểu nhị phân, body < 1 KB. Client bỏ đi giữa chừng thì huỷ encoder và request upstream. Thêm 7 test. `frontend/CLAUDE.md` và `infra/CLOUDFLARE.md`: mỗi file 1 chỗ. |
+| `e631fb0` perf(frontend) | đợt 2, #2: một request `/api/me` mỗi lần tải trang (`lib/account-me.ts`); 5 test mới. |
 | (commit docs) | báo cáo này |
 
 Kích thước response qua balancer (bản HEAD):
@@ -217,23 +219,49 @@ Hai commit này vẫn lấy lại được qua reflog của worktree cho tới k
 
 Thí nghiệm "tắt hẳn xoay" (`/tmp/bf-lh/src-norotate`) chỉ để kiểm chứng nguyên nhân, không commit.
 
-## Đề xuất chưa làm
+## Đợt 2: các đề xuất (Steve duyệt 2026-12-16)
 
-1. **TBT / hydrate trang chủ** là giới hạn kế tiếp. Điểm mobile hiện do TBT (trọng số 30%) quyết
-   định, với khoảng 2,2 s việc main thread giả lập (CPU ×4) và 7–8 long task. Hướng xử lý: bớt client
-   component trong các rail, hoặc hạ `HOME_SECTION_LIMIT` (16) cho phần dưới màn hình đầu. Chỉ nên
-   đánh giá bằng đo xen kẽ.
-2. **Gộp hai lần gọi `/api/me`** (GlobalNav + movie-store) thành một promise dùng chung: bớt một
-   request mỗi trang.
-3. **Poster 480×720 hiển thị khoảng 145 px** (`image-delivery-insight` 195 KiB). Cần biến thể ảnh
-   thứ ba hoặc `srcset`, mà invariant ở `CLAUDE.md` gốc đang cấm ("never a third variant"). Đây là
-   quyết định của Steve.
-4. **CSS chặn render** 9,7 KB (Lighthouse ước 310 ms giả lập). Có thể inline CSS quan trọng; cần đọc
-   docs Next 16 và đo xen kẽ trước khi làm.
-5. **`legacy-javascript` 14 KiB:** browserslist hiện là Chrome ≥ 90 / Safari ≥ 14; nâng lên thì bớt
-   polyfill. Lợi ích nhỏ.
-6. **Nghẽn ảnh lẻ tẻ:** khoảng 2/150 lần đo có một ảnh `img.bluesia.net` mất 7–22 s, dù Cloudflare báo
-   HIT (age 4–5 ngày). Nhiều khả năng do mạng giữa VPS và edge. Theo dõi bằng RUM thật nếu bật lại.
+Steve duyệt làm #1, #2, #4, #5 và bỏ #3 (biến thể ảnh thứ ba: chỉ lợi băng thông desktop, khoảng
+240 KiB ở màn hình đầu, gần như không đổi điểm; cần +0,6 GB đĩa và phải sửa invariant). Mỗi thay đổi
+được đo xen kẽ 8 vòng, mobile (`/tmp/bf-lh/out/il4-*`):
+
+| bản | điểm (min–max) | LCP | TBT | SI | việc main thread | LCP quan sát | request /api/me | HTML br |
+|---|---|---|---|---|---|---|---|---|
+| h0 = HEAD trước đợt 2 | 85 (81–89) | 3,76 s | 217 ms | 1,85 s | 2,31 s | 611 ms | 2 | 23,6 KB |
+| #2 gộp /api/me | 85 (70–90) | 3,70 s | 228 ms | 1,92 s | 2,24 s | 621 ms | **1** | 23,6 KB |
+| #2 + #1 SectionRow render ở server | 83 (76–89) | 3,81 s | 269 ms | 1,90 s | 2,28 s | 631 ms | 1 | 27,1 KB |
+| #2 + #1 + #4 `experimental.inlineCss` | 82 (76–87) | 3,38 s | 365 ms | 1,43 s | 2,69 s | 416 ms | 1 | 37,3 KB |
+
+- **#2: giữ (`e631fb0`).** `lib/account-me.ts` cho GlobalNav và movie-store dùng chung câu trả lời
+  của lần tải trang. Lần hỏi lại (focus cửa sổ, đổi đường dẫn phía client) vẫn gửi request mới. Điểm
+  không đổi, nhưng mỗi trang bớt một round trip và một lượt proxy + API.
+- **#1: không giữ.** Đã thử tách `SectionRow` thành phần server (tiêu đề và thẻ phim) cộng một island
+  client `RailScroller`, để khoảng 100 `MovieCard` không phải hydrate dưới dạng component client.
+  - Kết quả: việc main thread không giảm (2,24 → 2,28 s), còn HTML tăng 192 → 331 KB thô (br
+    +3,5 KB), vì thẻ phim nằm trong RSC payload dưới dạng cây phần tử.
+  - Phân tích long task cho thấy TBT đến từ runtime của framework: chunk router App Router của Next
+    khoảng 300 ms và React DOM khoảng 530 ms (giả lập CPU ×4), không phải từ component của ứng dụng.
+  - Trang có 1408 phần tử DOM. Muốn giảm TBT thật sự thì phải bớt nội dung (ít rail hoặc ít thẻ hơn ở
+    lần tải đầu), và đó là quyết định sản phẩm.
+- **#4: không giữ.** `experimental.inlineCss` cho LCP thật nhanh hơn 0,2 s và SI giả lập 1,9 → 1,4 s,
+  nhưng có nhiều cái giá:
+  - CSS bị nhân đôi (một bản trong `<style>`, một bản trong RSC): HTML thô 331 → 467 KB, br +10 KB mỗi
+    trang, và không cache riêng được cho khách quay lại.
+  - Main thread +0,4 s, TBT 269 → 365 ms; điểm không tăng (83 → 82).
+  - Tính năng vẫn là experimental.
+- **#5: để nguyên `browserslist`.** Build thử với target mặc định của Next 16 (chrome 111 / safari
+  16.4) thì các polyfill bị Lighthouse đánh dấu (`Array.prototype.at`, `Object.hasOwn`, `flat`…) vẫn
+  còn, vì đó là polyfill luôn-bật của Next. Tổng JS gzip chỉ giảm 1,7 KB (0,5%), trong khi sẽ mất hỗ trợ
+  iOS 14–16.3. `browserslist` hiện tại có từ commit đầu (`376dbd9`), giữ nguyên.
+
+## Còn lại (chưa làm)
+
+1. **TBT** chỉ còn giảm được bằng cách bớt DOM ở lần tải đầu, chẳng hạn ít rail hơn hoặc ít thẻ mỗi
+   rail hơn (`HOME_SECTION_LIMIT`, giới hạn 12 cho các rail sau), hoặc render các rail dưới màn hình đầu
+   sau tương tác. Đây là quyết định về nội dung trang chủ.
+2. **Biến thể ảnh thứ ba:** Steve đã quyết không làm (2026-12-16).
+3. **Nghẽn ảnh lẻ tẻ:** khoảng 2/150 lần đo có một ảnh `img.bluesia.net` mất 7–22 s, dù Cloudflare
+   báo HIT (age 4–5 ngày). Nhiều khả năng do mạng giữa VPS và edge, không phải code.
 
 ## Kiểm tra đã chạy
 
@@ -258,6 +286,11 @@ Thí nghiệm "tắt hẳn xoay" (`/tmp/bf-lh/src-norotate`) chỉ để kiểm 
   - JS/CSS `/_next/static` vẫn là gzip do Next tự nén, balancer chuyển nguyên.
 - **Log:** `docker logs bf-perf-app` không có dòng error/warn/unhandled ở bất kỳ bản nào đã chạy.
 - **Filmstrip trước/sau:** xem [Trước / sau](#trước--sau).
+- **Đợt 2 (`e631fb0`):**
+  - `scripts/verify.sh --changed`: 8 pass, 0 fail (vitest kèm coverage, build, smoke).
+  - `scripts/e2e.sh`: 90 pass, 1 skip. Hai lần thử đầu bị cơ chế bảo vệ RAM của script từ chối
+    (MemAvailable < 2,5 GB vì production và các phiên khác dùng chung host); chạy được khi RAM trống lại.
+  - Test mới: `lib/account-me.test.ts` (4) và một test movie-store dùng chung request với GlobalNav.
 
 ## Deploy và rollback (Steve làm tay)
 
@@ -317,5 +350,9 @@ Thí nghiệm "tắt hẳn xoay" (`/tmp/bf-lh/src-norotate`) chỉ để kiểm 
   lần Lighthouse tới `https://phim.bluesia.net/` ở phiên trước.
 - Hai thư mục `/tmp/bf-test-e2e.gdcpxz` và `/tmp/bf-test-e2e.nM2mZU` (tạo lúc 17:49 và 19:07) có từ
   trước phiên này, nên không đụng tới.
+- Đợt 2: đã xoá `bf-perf:h0`, `s2`, `s1`, `s4` và `bf-lighthouse:tmp` (dựng lại cho đợt này), cùng bản
+  sao build thử browserslist. `docker ps -a` vẫn giống hệt bản chụp ban đầu (không tính container
+  `bf-test-*` tạm thời của E2E, đã tự xoá). Frontend, api và worker production vẫn chạy từ 16:20,
+  restarts 0.
 - Giữ lại: worktree `/home/ubuntu/blueflare-perf` (có `node_modules` ở `frontend/` và `backend/`),
   branch `perf/home-audit-20261216`, dữ liệu `/tmp/bf-lh/` (JSON, script, cây mã từng bước).

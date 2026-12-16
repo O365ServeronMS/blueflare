@@ -129,6 +129,13 @@ export function createBalancer(upstreams) {
       void fanOutRevalidate(upstreams, req, res);
       return;
     }
+    // The app defines no Server Actions; a Next-Action call is a scanner, and Next would log
+    // every unknown action id as an error. Answer here, never at a worker.
+    if (req.headers["next-action"] !== undefined) {
+      res.writeHead(404, { "content-type": "text/plain", "cache-control": "no-store", connection: "close" });
+      res.end("Not Found");
+      return;
+    }
     cursor = (cursor + 1) % upstreams.length;
     const upstream = pickUpstream(upstreams, cursor);
     if (!upstream) {

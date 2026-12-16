@@ -96,6 +96,18 @@ describe("frontend balancer", () => {
     expect(worker.seen[0].url).toBe("/list/phim-le?page=2");
   });
 
+  it("answers 404 to a Server Action call without reaching a worker", async () => {
+    const worker = await fakeWorker("a");
+    const port = await listen(createBalancer([worker.upstream]));
+    const res = await request(port, "POST", "/", "[]", { "next-action": "af0b559741931f99706309b091592889c9eb529c", "content-type": "text/plain" });
+    expect(res.status).toBe(404);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(worker.seen).toHaveLength(0);
+    const plain = await request(port, "POST", "/", "[]", { "content-type": "text/plain" });
+    expect(plain.status).toBe(200);
+    expect(worker.seen).toHaveLength(1);
+  });
+
   it("returns 502 when the upstream is unreachable", async () => {
     const dead = makeUpstream(1);
     dead.up = true;

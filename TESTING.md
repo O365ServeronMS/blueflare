@@ -128,5 +128,5 @@ from `.nvmrc` and the runner's Docker for the throwaway services and the Playwri
   GitHub-owned actions stay on their major tag; any other action is pinned to a full commit SHA with a
   version comment.
 - Security scanning is configured in the repository settings, not in a workflow: CodeQL default setup
-  (JS/TS, Actions, Python; push, pull request, weekly) and Dependabot alerts (security-update and
-  version-update pull requests off). Each finding is fixed, or dismissed through the API with a reason.
+  (JS/TS, Actions, Python; push, pull request, weekly) and Dependabot alerts with security-update pull
+  requests (nothing merges by itself); no version-update pull requests (no `.github/dependabot.yml`). Each finding is fixed, or dismissed through the API with a reason.

@@ -86,8 +86,9 @@ if [[ -n $new_migrations ]]; then
 fi
 
 # 2b. CI gate: the ci.yml run for exactly this commit must have passed on GitHub. It then stands in
-#     for the local tests of step 6 (it ran a superset of them on the same SHA). No shortcut for a
-#     rev already deployed or a docs-only change: the stack sync below can still change production.
+#     for the local tests of step 6 (it ran a superset of them on the same SHA). It also runs for a
+#     docs-only change or named services on the running rev: the stack sync below can still change
+#     production. (HEAD already deployed and no service named has exited in step 2, changing nothing.)
 ci_passed=0
 if (( ci )); then
   tip=0

@@ -31,7 +31,8 @@ The Docker stack directory holds runtime only; the source lives elsewhere.
 
 ## Deploy and rollback
 
-- `scripts/deploy.sh [--dry-run] [--skip-ci] [svc...|all]`: ships only a clean, pushed `main`. It
+- `scripts/deploy.sh [--dry-run] [--force] [--skip-ci] [--skip-tests] [--no-rollback] [svc...|all]`
+  (flags explained in the script header): ships only a clean, pushed `main`. It
   picks the changed services from `git diff <.last-deploy>..HEAD`, waits for the CI gate (below),
   checks env keys, host pressure and pre-health, syncs the stack, tags each replaced image `:prev`,
   builds, recreates only what changed, health-gates (containers + smoke x3) and rolls back by itself
@@ -43,8 +44,9 @@ The Docker stack directory holds runtime only; the source lives elsewhere.
   run is waited for up to 90 s to appear). Anything
   unreadable (gh missing or logged out, GitHub down) fails closed. The gate passing replaces the
   local `node --test`/`vitest` (CI ran a superset on the same SHA). `--skip-ci` is for an emergency
-  only: no gate, the local tests run instead. A rollback never waits for CI.
-- `scripts/rollback.sh [--dry-run] [svc...]`: swaps services back to `:prev` with the same gate.
+  only: no gate, the local tests run instead.
+- `scripts/rollback.sh [--dry-run] [svc...]`: swaps services back to `:prev` and runs deploy's health
+  gate (containers + smoke); it never waits for CI.
   A rollback moves images only: it does not undo migrations or synced stack files. A deploy that
   changed `infra/compose.yml` is undone by reverting the commit and deploying again.
 - Every blueflare Dockerfile sets `LABEL dockhand.prune=false`: the host's Dockhand "prune all

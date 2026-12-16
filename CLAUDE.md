@@ -154,7 +154,7 @@ the keys listed under their `environment:` in `infra/compose.yml`. Never print t
 ## Verification
 
 `scripts/verify.sh` runs the fast tier and exits non-zero if anything failed; flags combine, except `--full-only` with `--changed`:
-`--changed` (only touched sections), `--full` (adds worker-cycle + E2E), `--full-only`, `--ci` (no production probes;
+`--changed` (only touched sections), `--full` (adds worker-cycle + E2E), `--full-only` (only those two), `--ci` (no production probes;
 GitHub Actions runs it, and `deploy.sh` waits for that run). Layers, test kit, seed, baselines and CI: [TESTING.md](TESTING.md). The local
 `verifier` agent runs it and reports only failures.
 
@@ -168,7 +168,7 @@ GitHub Actions runs it, and `deploy.sh` waits for that run). Layers, test kit, s
 | `compose` | `docker compose … -f infra/compose.yml config --quiet` with `backend/.env.example` | `infra/` or `.env.example` changed |
 | `shell` | `bash -n` on `scripts/`, `scripts/lib/`, `infra/scripts/`, `infra/backup/` | a shell script changed |
 | `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, coverage ratchet | `scripts/` changed |
-| `env-keys` / `env-stray` | live `.env.example` keys exist in the stack `.env` / warning for undocumented stack keys | `.env.example` changed / always |
+| `env-keys` / `env-stray` | live `.env.example` keys exist in the stack `.env` / warning for undocumented stack keys | `.env.example` changed / always; not `--ci` |
 | `docs` | warning: broken links/anchors, CLAUDE.md over budget, doc missing from the map | a `.md` changed |
 | `worker-cycle` / `e2e` | real `worker.js` against fake providers / `scripts/e2e.sh` (Playwright container) | `--full`/`--full-only`, CI |
 | `smoke` / `revalidate` / `api-health` | live `/healthz`, list, movie, person pages; unauthenticated revalidate rejected; `/api/health` (warning) | always, not `--ci` |

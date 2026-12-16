@@ -5,7 +5,11 @@
 #   scripts/verify.sh            the fast tier: every check
 #   scripts/verify.sh --changed  only the sections the working tree touches
 #   scripts/verify.sh --full     also the worker-cycle tests and scripts/e2e.sh
+#   scripts/verify.sh --full-only  only the worker-cycle tests and scripts/e2e.sh (CI's full-tier job)
 #   scripts/verify.sh --ci       skip the checks that probe production or read /opt/stacks
+#
+# VERIFY_LOG_DIR sets the log directory (CI uploads it on failure). With $GITHUB_STEP_SUMMARY set,
+# the results are also written there as a markdown table; the terminal output does not change.
 #
 # Read-only against production: it builds locally, runs tests against throwaway
 # bf-test-* containers on random loopback ports, and probes the running containers
@@ -16,24 +20,41 @@ set -uo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 STACK_ENV=${BLUEFLARE_STACK_DIR:-/opt/stacks/blueflare}/.env
-LOG_DIR=$(mktemp -d /tmp/blueflare-verify.XXXXXX)
+if [[ -n "${VERIFY_LOG_DIR:-}" ]]; then
+  LOG_DIR=$VERIFY_LOG_DIR
+  mkdir -p "$LOG_DIR" || exit 2
+else
+  LOG_DIR=$(mktemp -d /tmp/blueflare-verify.XXXXXX)
+fi
 HEAVY_LOCK=${BF_TEST_HEAVY_LOCK:-/tmp/bf-test-heavy.lock}
 RUN_START_MS=$(date +%s%3N)
-mode=all full=0 ci=0
+# shellcheck source=lib/pull-image.sh
+source "$ROOT/scripts/lib/pull-image.sh"
+mode=all full=0 fullonly=0 ci=0
 for arg in "$@"; do
   case "$arg" in
     --changed) mode=changed ;;
     --full) full=1 ;;
+    --full-only) full=1 fullonly=1 ;;
     --ci) ci=1 ;;
-    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "unknown flag: $arg (use --changed, --full, --ci)" >&2; exit 2 ;;
+    -h|--help) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown flag: $arg (use --changed, --full, --full-only, --ci)" >&2; exit 2 ;;
   esac
 done
+if ((fullonly)) && [[ "$mode" == changed ]]; then
+  echo "--full-only runs the whole full tier; it does not combine with --changed" >&2
+  exit 2
+fi
 
 changed=$(cd "$ROOT" && { git diff --name-only HEAD; git ls-files --others --exclude-standard; } | sort -u)
 touches() { [[ "$mode" == all ]] || grep -Eq "$1" <<<"$changed"; }
 
 pass=0 fail=0 warn=0
+
+# record <PASS|FAIL|SKIP|WARN> <name> <seconds or -> <note>: every result line printed below is also
+# recorded, in order, for the $GITHUB_STEP_SUMMARY table. US (\x1f) separates the fields.
+results=()
+record() { results+=("$1"$'\x1f'"$2"$'\x1f'"$3"$'\x1f'"$4"); }
 
 # run <name> <command...> — runs in a subshell from the repo root so no check
 # can leave the next one in the wrong directory.
@@ -41,13 +62,15 @@ run() {
   local name=$1 log="$LOG_DIR/$1.log" start=$SECONDS; shift
   if (cd "$ROOT" && "$@") >"$log" 2>&1; then
     printf 'PASS  %-13s %4ss\n' "$name" $((SECONDS - start)); pass=$((pass + 1))
+    record PASS "$name" $((SECONDS - start)) ""
   else
     printf 'FAIL  %-13s %4ss  log: %s\n' "$name" $((SECONDS - start)) "$log"
     tail -n 30 "$log" | sed 's/^/      | /'
     fail=$((fail + 1))
+    record FAIL "$name" $((SECONDS - start)) "$log"
   fi
 }
-skip() { printf 'SKIP  %-13s        %s\n' "$1" "$2"; }
+skip() { printf 'SKIP  %-13s        %s\n' "$1" "$2"; record SKIP "$1" - "$2"; }
 
 http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$@"; }
 
@@ -88,15 +111,16 @@ heavy() {
 # subshell: the traps remove both containers when that subshell ends, however it ends.
 start_test_services() {
   local pg="bf-test-$1-pg-$$" vk="bf-test-$1-valkey-$$" i pg_port vk_port
+  local pg_image=${POSTGRES_IMAGE:-postgres:18.6-trixie} vk_image=${VALKEY_IMAGE:-valkey/valkey:9.2-trixie}
   # shellcheck disable=SC2064 # expand the names now
   trap "docker rm -f -v $pg $vk >/dev/null 2>&1" EXIT
   # shellcheck disable=SC2064
   trap "docker rm -f -v $pg $vk >/dev/null 2>&1; exit 130" INT TERM
   # tmpfs: the image declares VOLUME /var/lib/postgresql; without it each run left an anonymous volume.
+  pull_image "$pg_image" && pull_image "$vk_image" || return 1
   docker run -d --rm --name "$pg" --tmpfs /var/lib/postgresql -e POSTGRES_PASSWORD=verify -e POSTGRES_DB=bf_test \
-    -p 127.0.0.1::5432 --memory 512m "${POSTGRES_IMAGE:-postgres:18.6-trixie}" >/dev/null || return 1
-  docker run -d --rm --name "$vk" -p 127.0.0.1::6379 --memory 128m \
-    "${VALKEY_IMAGE:-valkey/valkey:9.2-trixie}" >/dev/null || return 1
+    -p 127.0.0.1::5432 --memory 512m "$pg_image" >/dev/null || return 1
+  docker run -d --rm --name "$vk" -p 127.0.0.1::6379 --memory 128m "$vk_image" >/dev/null || return 1
   for i in $(seq 1 60); do
     docker exec "$pg" pg_isready -U postgres -d bf_test -h 127.0.0.1 >/dev/null 2>&1 && break
     sleep 1
@@ -181,10 +205,9 @@ check_vitest() {
   npx vitest run
 }
 
-# The ratchet's own unit test, then this run's summaries against coverage-baseline.json.
+# This run's summaries against coverage-baseline.json (the ratchet's own unit test runs in `scripts`).
 check_coverage() {
-  node --test scripts/coverage-ratchet.test.mjs &&
-    node scripts/coverage-ratchet.mjs check --since "$RUN_START_MS"
+  node scripts/coverage-ratchet.mjs check --since "$RUN_START_MS"
 }
 
 # vitest only runs what vitest.config.ts includes; a test file outside those
@@ -235,6 +258,12 @@ check_shell() {
   return "$bad"
 }
 
+# Unit tests of the repo scripts themselves: the deploy CI gate (scripts/lib/ci-gate.sh with a fake
+# gh) and the coverage ratchet.
+check_scripts() {
+  node --test scripts/*.test.mjs
+}
+
 check_smoke() {
   local p code bad=0 slug person
   for p in /healthz "/list/phim-le?page=2" "/list/phim-le?page=3"; do
@@ -282,75 +311,122 @@ check_revalidate() {
   [[ "$code" =~ ^(401|403|404)$ ]]
 }
 
+# md_cell <text>: one markdown table cell (pipes escaped, newlines flattened).
+md_cell() { local t=${1//|/\\|}; printf '%s' "${t//$'\n'/ }"; }
+
+# write_summary: the recorded results as markdown in $GITHUB_STEP_SUMMARY (GitHub Actions); no-op elsewhere.
+write_summary() {
+  [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] || return 0
+  local r status name secs note cov
+  {
+    printf '\n### verify.sh (%s)\n\n' "$flags"
+    printf '| Check | Result | Time | Note |\n| --- | --- | --- | --- |\n'
+    for r in "${results[@]}"; do
+      IFS=$'\x1f' read -r status name secs note <<<"$r"
+      [[ "$status" == FAIL ]] && { status="**FAIL**"; note="log below"; }
+      [[ "$secs" == - ]] && secs="" || secs="${secs}s"
+      printf '| `%s` | %s | %s | %s |\n' "$name" "$status" "$secs" "$(md_cell "$note")"
+    done
+    cov=$(grep -E '^(backend|frontend): total |DROP > |^notice: (backend|frontend)' "$LOG_DIR/coverage.log" 2>/dev/null)
+    if [[ -n "$cov" ]]; then
+      printf '\n**Coverage (lines)**\n\n'
+      while IFS= read -r r; do printf -- '- %s\n' "$(md_cell "$r")"; done <<<"$cov"
+    fi
+    for r in "${results[@]}"; do
+      IFS=$'\x1f' read -r status name secs note <<<"$r"
+      [[ "$status" == FAIL ]] || continue
+      printf '\n<details><summary><code>%s</code> failed: last 30 log lines</summary>\n\n````text\n' "$name"
+      tail -n 30 "$note" 2>/dev/null
+      printf '\n````\n\n</details>\n'
+    done
+    printf '\n**%s passed, %s failed, %s warnings**\n' "$pass" "$fail" "$warn"
+  } >>"$GITHUB_STEP_SUMMARY"
+}
+
 cd "$ROOT" || exit 2
 flags=$mode
 ((full)) && flags+=" full"
+((fullonly)) && flags+="-only"
 ((ci)) && flags+=" ci"
 echo "blueflare verify ($flags) — logs in $LOG_DIR"
 
-run whitespace git diff --check HEAD
+# --full-only (CI's full-tier job): the fast tier runs in its own job.
+if ((fullonly)); then
+  skip fast-tier "--full-only: whitespace, unit, DB, vitest, build, coverage, lint run elsewhere"
+else
+  run whitespace git diff --check HEAD
 
-if touches '^backend/'; then
-  run backend check_backend
-  if [[ "${VERIFY_DB:-1}" == 0 ]]; then
-    skip backend-db "VERIFY_DB=0"
+  if touches '^backend/'; then
+    run backend check_backend
+    if [[ "${VERIFY_DB:-1}" == 0 ]]; then
+      skip backend-db "VERIFY_DB=0"
+    else
+      run backend-db heavy check_backend_db
+    fi
   else
-    run backend-db heavy check_backend_db
+    skip backend "no backend/ changes"
+    skip backend-db "no backend/ changes"
   fi
-else
-  skip backend "no backend/ changes"
-  skip backend-db "no backend/ changes"
-fi
 
-if touches '^frontend/'; then
-  run vitest-scope check_vitest_scope
-  run vitest heavy check_vitest
-  run build heavy bash -c "cd frontend && npm run build"
-else
-  skip vitest "no frontend changes"
-  skip build "no frontend changes"
-fi
-
-# After backend-db and vitest: compares only the summaries this run wrote.
-run coverage check_coverage
-
-if touches '^infra/|^backend/\.env\.example$'; then
-  run compose check_compose
-else
-  skip compose "no infra/ or .env.example changes"
-fi
-
-if touches '^(scripts|infra)/.*\.sh$'; then
-  run shell check_shell
-else
-  skip shell "no shell script changes"
-fi
-
-if ((ci)); then
-  skip env-keys "--ci: no stack .env"
-elif ! touches '^backend/\.env\.example$'; then
-  skip env-keys "backend/.env.example unchanged"
-elif [[ ! -r "$STACK_ENV" ]]; then
-  skip env-keys "$STACK_ENV not readable"
-else
-  run env-keys check_env_keys
-fi
-
-if ((!ci)) && [[ -r "$STACK_ENV" ]] && stray=$(stray_env_keys) && [[ -n "$stray" ]]; then
-  printf 'WARN  %-13s        in the stack .env but not in .env.example: %s\n' env-stray "$stray"
-  warn=$((warn + 1))
-fi
-
-# Doc lint is advice, not a gate: broken links, CLAUDE.md budgets, doc map coverage.
-if touches '\.md$'; then
-  if docs=$(cd "$ROOT" && python3 scripts/lib/check-docs.py); then
-    printf 'PASS  %-13s\n' docs; pass=$((pass + 1))
+  if touches '^frontend/'; then
+    run vitest-scope check_vitest_scope
+    run vitest heavy check_vitest
+    run build heavy bash -c "cd frontend && npm run build"
   else
-    printf 'WARN  %-13s        %s\n' docs "$(tr '\n' ';' <<<"$docs")"
+    skip vitest "no frontend changes"
+    skip build "no frontend changes"
+  fi
+
+  # After backend-db and vitest: compares only the summaries this run wrote.
+  run coverage check_coverage
+
+  if touches '^infra/|^backend/\.env\.example$'; then
+    run compose check_compose
+  else
+    skip compose "no infra/ or .env.example changes"
+  fi
+
+  if touches '^(scripts|infra)/.*\.sh$'; then
+    run shell check_shell
+  else
+    skip shell "no shell script changes"
+  fi
+
+  if touches '^scripts/'; then
+    run scripts check_scripts
+  else
+    skip scripts "no scripts/ changes"
+  fi
+
+  if ((ci)); then
+    skip env-keys "--ci: no stack .env"
+  elif ! touches '^backend/\.env\.example$'; then
+    skip env-keys "backend/.env.example unchanged"
+  elif [[ ! -r "$STACK_ENV" ]]; then
+    skip env-keys "$STACK_ENV not readable"
+  else
+    run env-keys check_env_keys
+  fi
+
+  if ((!ci)) && [[ -r "$STACK_ENV" ]] && stray=$(stray_env_keys) && [[ -n "$stray" ]]; then
+    printf 'WARN  %-13s        in the stack .env but not in .env.example: %s\n' env-stray "$stray"
     warn=$((warn + 1))
+    record WARN env-stray - "in the stack .env but not in .env.example: $stray"
   fi
-else
-  skip docs "no .md changes"
+
+  # Doc lint is advice, not a gate: broken links, CLAUDE.md budgets, doc map coverage.
+  if touches '\.md$'; then
+    if docs=$(cd "$ROOT" && python3 scripts/lib/check-docs.py); then
+      printf 'PASS  %-13s\n' docs; pass=$((pass + 1))
+      record PASS docs - ""
+    else
+      printf 'WARN  %-13s        %s\n' docs "$(tr '\n' ';' <<<"$docs")"
+      warn=$((warn + 1))
+      record WARN docs - "$(tr '\n' ';' <<<"$docs")"
+    fi
+  else
+    skip docs "no .md changes"
+  fi
 fi
 
 # The full tier: written by later phases, so a missing piece is a SKIP, not a failure.
@@ -373,6 +449,8 @@ if ((ci)); then
   skip smoke "--ci: probes production"
   skip revalidate "--ci: probes production"
   skip api-health "--ci: probes production"
+elif ((fullonly)); then
+  skip production "--full-only: smoke, revalidate and api-health run with the fast tier"
 else
   # The smoke test probes the deployed containers, not the working tree.
   run smoke check_smoke
@@ -382,12 +460,15 @@ else
   health=$(curl -s --max-time 10 http://127.0.0.1:3200/api/health | jq -c '{status, worker}' 2>/dev/null)
   if [[ "$(jq -r '.status' <<<"$health" 2>/dev/null)" == ok ]]; then
     printf 'PASS  %-13s\n' api-health; pass=$((pass + 1))
+    record PASS api-health - ""
   else
     printf 'WARN  %-13s        production api/worker not healthy: %s (use the prod-health skill)\n' \
       api-health "${health:-no response}"
     warn=$((warn + 1))
+    record WARN api-health - "production api/worker not healthy: ${health:-no response}"
   fi
 fi
 
 echo "== $pass passed, $fail failed, $warn warnings =="
+write_summary
 [[ "$fail" -eq 0 ]]

@@ -3,7 +3,7 @@
 # change touches, recreate them, wait for health, smoke-test, and put the
 # previous images back if that gate fails.
 #
-#   scripts/deploy.sh [--dry-run] [--force] [--skip-tests] [--no-rollback] [service...|all]
+#   scripts/deploy.sh [--dry-run] [--force] [--skip-ci] [--skip-tests] [--no-rollback] [service...|all]
 #
 # With no service names, they come from `git diff <deployed rev>..HEAD`, the
 # rev recorded in $STACK_DIR/.last-deploy. The first deploy has no record, so
@@ -11,16 +11,19 @@
 #
 #   --dry-run      print the plan, every check and the sync preview; change nothing
 #   --force        deploy despite CPU steal, low RAM, or an already-unhealthy API
+#   --skip-ci      do not wait for the GitHub CI result of HEAD; run node --test / vitest here instead
 #   --skip-tests   skip node --test / vitest (the image build still runs next build)
 #   --no-rollback  leave the new containers running when the health gate fails
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/stack.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/ci-gate.sh"
 
-dry=0 force=0 tests=1 rollback=1 services=()
+dry=0 force=0 ci=1 tests=1 rollback=1 services=()
 for a in "$@"; do
   case $a in
     --dry-run) dry=1 ;;
     --force) force=1 ;;
+    --skip-ci) ci=0 ;;
     --skip-tests) tests=0 ;;
     --no-rollback) rollback=0 ;;
     all) services+=("${BUILT_SERVICES[@]}") ;;
@@ -82,6 +85,23 @@ if [[ -n $new_migrations ]]; then
   sed 's/^/    /' <<<"$new_migrations"
 fi
 
+# 2b. CI gate: the ci.yml run for exactly this commit must have passed on GitHub. It then stands in
+#     for the local tests of step 6 (it ran a superset of them on the same SHA). No shortcut for a
+#     rev already deployed or a docs-only change: the stack sync below can still change production.
+ci_passed=0
+if (( ci )); then
+  tip=0
+  [[ $rev == "$(git rev-parse origin/main)" ]] && tip=1
+  if ci_gate "$rev" "$tip" "$dry"; then
+    log "$CI_GATE_MSG"
+    ci_passed=1
+  else
+    gate "$CI_GATE_MSG"
+  fi
+else
+  log "WARNING --skip-ci: deploying ${rev:0:7} without its CI result; the local tests run instead"
+fi
+
 # 3. Every live (uncommented) key .env.example defines must already be in the stack .env
 #    (apply-env.sh enforces the same). Key names only, never values.
 missing=$(comm -23 <(grep -oE '^[A-Z][A-Z_0-9]*=' backend/.env.example | sort -u) \
@@ -115,8 +135,11 @@ if (( dry )); then
   exit 0
 fi
 
-# 6. Fast tests. The image build runs next build, so it is not repeated here.
-if (( tests )); then
+# 6. Fast tests, only without a CI pass (--skip-ci). The image build runs next build, so it is not
+#    repeated here.
+if (( ci_passed )); then
+  log "tests: covered by the CI run above"
+elif (( tests )); then
   if has api || has worker; then
     log "backend: node --test"
     (cd backend && node --test) >/tmp/blueflare-deploy-backend.log 2>&1 \

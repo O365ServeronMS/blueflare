@@ -17,7 +17,8 @@ The Docker stack directory holds runtime only; the source lives elsewhere.
 
 - Compose builds from the codebase through `BLUEFLARE_SRC` (contexts `${BLUEFLARE_SRC}/backend`
   for `api` and `worker`, `${BLUEFLARE_SRC}/frontend`, `${BLUEFLARE_SRC}/infra/backup`, each with
-  its own `Dockerfile`). No registry or CI.
+  its own `Dockerfile`). No registry: images are built on this host; GitHub CI only tests
+  ([TESTING.md](../TESTING.md#ci)) and gates the deploy.
 - `infra/compose.yml`, `infra/scripts/*` and `infra/cloudflare/*.json` are the source of truth;
   `infra/scripts/sync-stack.sh [--dry-run]` copies `compose.yml` and `backend/.env.example` to the
   stack root and the scripts (except itself) and JSON files into `deploy/`. It never touches `.env`
@@ -25,16 +26,24 @@ The Docker stack directory holds runtime only; the source lives elsewhere.
 - Keep `name: blueflare` in compose. Renaming the project makes Compose create new volumes and
   the Postgres data would appear lost.
 - Never run `docker compose down -v`: `-v` deletes the named volumes, i.e. all of Postgres.
-- Why not a registry: it needs CI and a build/push/pull loop, worth it only with a second host.
+- Why not a registry: it needs a build/push/pull loop in CI, worth it only with a second host.
   What cannot be cloned (Postgres volume, image cache, `.env`) sits in the stack directory.
 
 ## Deploy and rollback
 
-- `scripts/deploy.sh [--dry-run] [svc...|all]`: ships only a clean, pushed `main`. It picks the
-  changed services from `git diff <.last-deploy>..HEAD`, checks env keys, host pressure and
-  pre-health, runs the tests, syncs the stack, tags each replaced image `:prev`, builds, recreates
-  only what changed, health-gates (containers + smoke x3) and rolls back by itself on failure.
-  On success it writes `.last-deploy`.
+- `scripts/deploy.sh [--dry-run] [--skip-ci] [svc...|all]`: ships only a clean, pushed `main`. It
+  picks the changed services from `git diff <.last-deploy>..HEAD`, waits for the CI gate (below),
+  checks env keys, host pressure and pre-health, syncs the stack, tags each replaced image `:prev`,
+  builds, recreates only what changed, health-gates (containers + smoke x3) and rolls back by itself
+  on failure. On success it writes `.last-deploy`.
+- CI gate (`scripts/lib/ci-gate.sh`): the `ci.yml` run on GitHub for exactly HEAD must have
+  concluded `success`. A run still going is polled every 20 s for up to 15 min; a failed or cancelled
+  one aborts with its URL and failed jobs (`gh run rerun <id> --failed` for a flaky test). A commit
+  pushed together with later ones has no run of its own: deploy the tip of `origin/main` (the tip's
+  run is waited for up to 90 s to appear). Anything
+  unreadable (gh missing or logged out, GitHub down) fails closed. The gate passing replaces the
+  local `node --test`/`vitest` (CI ran a superset on the same SHA). `--skip-ci` is for an emergency
+  only: no gate, the local tests run instead. A rollback never waits for CI.
 - `scripts/rollback.sh [--dry-run] [svc...]`: swaps services back to `:prev` with the same gate.
   A rollback moves images only: it does not undo migrations or synced stack files. A deploy that
   changed `infra/compose.yml` is undone by reverting the commit and deploying again.

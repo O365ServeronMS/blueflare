@@ -71,12 +71,12 @@ Frontend commands run from `frontend/` (or `npm --prefix frontend <cmd>`).
 | `npm run build` / `npm run start` / `npm run preview` | production build / `.next/standalone/server.js` / serve the standalone build |
 | `npm test` | vitest, frontend |
 | `cd backend && node --test` | backend suite |
-| `scripts/verify.sh [--changed] [--full] [--ci]` | fast tier by default, see [Verification](#verification) |
+| `scripts/verify.sh [--changed] [--full\|--full-only] [--ci]` | fast tier by default, see [Verification](#verification) |
 | `scripts/e2e.sh [--update-snapshots]` | browser E2E in the pinned Playwright container ([TESTING.md](TESTING.md)) |
-| `scripts/deploy.sh [--dry-run] [svc...\|all]` | build changed services, recreate, health gate, auto-rollback; prints an `ACTION (by hand)` reminder to purge the `phim.bluesia.net` Cloudflare cache when `frontend` is involved |
+| `scripts/deploy.sh [--dry-run] [--skip-ci] [svc...\|all]` | wait for HEAD's green CI run, build changed services, recreate, health gate, auto-rollback; prints an `ACTION (by hand)` reminder to purge the `phim.bluesia.net` Cloudflare cache when `frontend` is involved |
 | `scripts/rollback.sh [--dry-run] [svc...]` | swap services back to their `:prev` images; same purge reminder |
 
-`scripts/deploy.sh` ships only a clean, pushed `main`, records the running rev in
+`scripts/deploy.sh` ships only a clean, pushed `main` whose HEAD has a green `ci.yml` run (`--skip-ci` aside), records the running rev in
 `/opt/stacks/blueflare/.last-deploy` and tags each replaced image `:prev`. A rollback moves images
 only; it does not undo migrations or synced stack files.
 
@@ -153,9 +153,9 @@ the keys listed under their `environment:` in `infra/compose.yml`. Never print t
 
 ## Verification
 
-`scripts/verify.sh` runs the fast tier and exits non-zero if anything failed; flags combine:
-`--changed` (only touched sections), `--full` (adds worker-cycle + E2E), `--ci` (no production probes;
-GitHub Actions runs it). Layers, test kit, seed, baselines and CI: [TESTING.md](TESTING.md). The local
+`scripts/verify.sh` runs the fast tier and exits non-zero if anything failed; flags combine, except `--full-only` with `--changed`:
+`--changed` (only touched sections), `--full` (adds worker-cycle + E2E), `--full-only`, `--ci` (no production probes;
+GitHub Actions runs it, and `deploy.sh` waits for that run). Layers, test kit, seed, baselines and CI: [TESTING.md](TESTING.md). The local
 `verifier` agent runs it and reports only failures.
 
 | Check | What | When |
@@ -167,9 +167,10 @@ GitHub Actions runs it). Layers, test kit, seed, baselines and CI: [TESTING.md](
 | `coverage` | `scripts/coverage-ratchet.mjs check` against `coverage-baseline.json` | always (skips a side with no fresh summary) |
 | `compose` | `docker compose … -f infra/compose.yml config --quiet` with `backend/.env.example` | `infra/` or `.env.example` changed |
 | `shell` | `bash -n` on `scripts/`, `scripts/lib/`, `infra/scripts/`, `infra/backup/` | a shell script changed |
+| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, coverage ratchet | `scripts/` changed |
 | `env-keys` / `env-stray` | live `.env.example` keys exist in the stack `.env` / warning for undocumented stack keys | `.env.example` changed / always |
 | `docs` | warning: broken links/anchors, CLAUDE.md over budget, doc missing from the map | a `.md` changed |
-| `worker-cycle` / `e2e` | real `worker.js` against fake providers / `scripts/e2e.sh` (Playwright container) | `--full` |
+| `worker-cycle` / `e2e` | real `worker.js` against fake providers / `scripts/e2e.sh` (Playwright container) | `--full`/`--full-only`, CI |
 | `smoke` / `revalidate` / `api-health` | live `/healthz`, list, movie, person pages; unauthenticated revalidate rejected; `/api/health` (warning) | always, not `--ci` |
 
 `node --test` must be fully green; if `providers.test.js` fails with `Cannot find package 'pg'`,

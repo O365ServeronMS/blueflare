@@ -80,9 +80,22 @@ function docker(args) {
   return result.stdout.trim();
 }
 
+// A registry hiccup must not fail a test run (Docker Hub answered 502 in CI on 2026-12-16): pull with
+// three attempts, 10 s and 20 s apart. A bare `docker run` pulls once and gives up.
+async function ensureImage(image) {
+  if (spawnSync('docker', ['image', 'inspect', image], { stdio: 'ignore' }).status === 0) return;
+  for (let attempt = 1; ; attempt += 1) {
+    const result = spawnSync('docker', ['pull', '-q', image], { encoding: 'utf8' });
+    if (result.status === 0) return;
+    if (attempt === 3) throw new Error('docker pull ' + image + ' failed 3 times: ' + (result.stderr || result.stdout).trim());
+    await new Promise((resolve) => setTimeout(resolve, attempt * 10_000));
+  }
+}
+
 async function startContainer(purpose, image, containerPort, memory, extraArgs = []) {
   const available = memAvailableMiB();
   if (available < 1500) throw new Error('MemAvailable ' + available + ' MiB < 1500 MiB: not starting ' + purpose + ' container');
+  await ensureImage(image);
   const name = 'bf-test-' + purpose + '-' + process.pid;
   docker(['run', '-d', '--rm', '--name', name, '-p', '127.0.0.1::' + containerPort, '--memory', memory, ...extraArgs, image]);
   containers.add(name);

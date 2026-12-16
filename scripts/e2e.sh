@@ -17,6 +17,8 @@ FRONTEND="$ROOT/frontend"
 HEAVY_LOCK=${BF_TEST_HEAVY_LOCK:-/tmp/bf-test-heavy.lock}
 PW_IMAGE=${PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.66.0-noble}
 E2E_MIN_MIB=${E2E_MIN_MIB:-2500}
+# shellcheck source=lib/pull-image.sh
+source "$ROOT/scripts/lib/pull-image.sh"
 
 update=0 build=auto grep_args=()
 while (($#)); do
@@ -78,7 +80,8 @@ cleanup() {
   exit "$code"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+# Interrupted (a CI step timeout sends TERM): keep the work dir, it is the only trace of a hang.
+trap 'keep_work=1; exit 130' INT TERM
 
 mem_ok 1500 || exit 1
 
@@ -156,6 +159,7 @@ echo "== playwright"
 pw_args=(npx --no-install playwright test)
 ((update)) && pw_args+=(--update-snapshots)
 pw_args+=("${grep_args[@]}")
+pull_image "$PW_IMAGE" || { keep_work=1; echo "cannot pull $PW_IMAGE" >&2; exit 1; }
 start=$SECONDS
 docker run --rm --name "$PW_NAME" --init --network host --shm-size 512m --memory 2g \
   --user "$(id -u):$(id -g)" -e HOME=/tmp -e CI=1 \

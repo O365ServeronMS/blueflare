@@ -176,6 +176,8 @@ age limit of the read path.
   identity is `image_assets.id` plus variant, never the requester host or route. The legacy
   HMAC `?url=&sig=` form is still accepted by `images.js` (which is why `IMAGE_SIGNING_SECRET`
   is still required) but nothing emits it.
+- `images.js` fetches a source only over https from an `IMAGE_ALLOWED_HOSTS` host, and follows at
+  most 3 redirects, each to such a host; any other redirect is a 502 (retried after 30 s).
 - A future remote backend for the image cache must keep keys aligned with
   `images/v2/{variant}/{hash-prefix}/{sha256}.webp` and the public URL contract.
 

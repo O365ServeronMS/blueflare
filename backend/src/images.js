@@ -76,8 +76,14 @@ function respondSourceFailure(response, failure) {
   response.writeHead(failure.responseStatus, headers).end();
 }
 
+// Redirects are followed by hand and each hop must pass the same https + IMAGE_ALLOWED_HOSTS check as
+// the first URL: fetch's own `follow` goes wherever an allowed host points, plain http inside the
+// Docker network included (blind SSRF). None of 120 sampled live sources redirected (2026-12-16).
+// A refused hop, or a 4th redirect, is an ImageSourceError with the 3xx status (502, retried in 30 s).
+const MAX_SOURCE_REDIRECTS = 3;
+
 async function fetchSource(url) {
-  const parsed = new URL(url);
+  let parsed = new URL(url);
   if (parsed.protocol === 'https:' && isDeadImageHost(parsed.hostname)) throw new ImageSourceError(410);
   if (parsed.protocol !== 'https:' || !allowedImageHost(parsed.hostname)) {
     throw new Error('Image source host is not allowed');
@@ -85,10 +91,27 @@ async function fetchSource(url) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), config.requestTimeoutMs);
   try {
-    const response = await fetch(url, {
-      headers: { 'user-agent': 'BlueflareImageCache/1.0' },
-      signal: controller.signal
-    });
+    let response;
+    for (let redirects = 0; ; redirects += 1) {
+      response = await fetch(parsed, {
+        headers: { 'user-agent': 'BlueflareImageCache/1.0' },
+        redirect: 'manual',
+        signal: controller.signal
+      });
+      if (response.status < 300 || response.status > 399) break;
+      await response.body?.cancel().catch(() => {});
+      const location = response.headers.get('location');
+      let next = null;
+      try {
+        next = location ? new URL(location, parsed) : null;
+      } catch {
+        // An unparsable Location is refused below like a foreign host.
+      }
+      if (!next || redirects >= MAX_SOURCE_REDIRECTS || next.protocol !== 'https:' || !allowedImageHost(next.hostname)) {
+        throw new ImageSourceError(response.status);
+      }
+      parsed = next;
+    }
     if (!response.ok) {
       throw new ImageSourceError(response.status);
     }

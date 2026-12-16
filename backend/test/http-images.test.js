@@ -21,10 +21,13 @@ before(async () => {
   ctx = await openHttpContext('http-images', {
     prepare: async ({ stack, fake, seed }) => {
       // Extra assets owned by this file: a source the upstream answers 404 for, a host outside
-      // IMAGE_ALLOWED_HOSTS (the 127.0.0.1 literal).
+      // IMAGE_ALLOWED_HOSTS (the 127.0.0.1 literal), and sources the tests below turn into redirects.
       const rows = {
         missing: fake.imageBaseUrl + '/does-not-exist.jpg',
-        foreign: 'https://127.0.0.1:' + fake.httpsPort + '/img/thumb-01.jpg'
+        foreign: 'https://127.0.0.1:' + fake.httpsPort + '/img/thumb-01.jpg',
+        redirectOut: fake.imageBaseUrl + '/redirect-out.jpg',
+        redirectIn: fake.imageBaseUrl + '/redirect-in.jpg',
+        redirectLoop: fake.imageBaseUrl + '/redirect-loop.jpg'
       };
       for (const [name, url] of Object.entries(rows)) {
         extra[name] = seed.seedUuid('http-images:' + name);
@@ -158,6 +161,44 @@ dbTest('/i/: a source host outside IMAGE_ALLOWED_HOSTS is never fetched', async 
   assert.ok(result.status >= 400, String(result.status));
   assert.equal(result.headers.get('content-type') === 'image/webp', false);
   assert.equal(ctx.fake.calls({ prefix: '/img/' }).length, 0);
+});
+
+/** A route answering `status` with `location`, counted in fake.calls like any other. */
+function redirectTo(location, status = 302) {
+  return (request, response) => {
+    response.writeHead(status, { location });
+    response.end();
+  };
+}
+
+// An allowed source host must not be able to send the API anywhere else: before the fix fetch
+// followed the redirect to plain http on 127.0.0.1 (inside Docker: postgres, valkey, frontend...).
+dbTest('/i/: a source redirecting outside IMAGE_ALLOWED_HOSTS is refused before the second request', async () => {
+  ctx.fake.reset();
+  ctx.fake.setRoute('GET', '/img/redirect-out.jpg', redirectTo(ctx.fake.httpUrl + '/internal-probe'));
+  const result = await get('/i/m/' + extra.redirectOut + '.webp');
+  assert.equal(result.status, 502);
+  assert.equal(result.headers.get('cache-control'), 'no-store');
+  assert.equal(ctx.fake.calls({ prefix: '/img/redirect-out.jpg' }).length, 1);
+  assert.deepEqual(ctx.fake.calls({ prefix: '/internal-probe' }), []);
+  assert.deepEqual(ctx.fake.calls({ listener: 'http' }), []);
+});
+
+dbTest('/i/: a redirect to an allowed https host is followed; a loop stops after 3 redirects', async () => {
+  ctx.fake.reset();
+  ctx.fake.setRoute('GET', '/img/redirect-in.jpg', redirectTo('/img/poster-03.png', 301));
+  const result = await get('/i/d/' + extra.redirectIn + '.webp');
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get('content-type'), 'image/webp');
+  const meta = await sharp(result.buffer).metadata();
+  assert.deepEqual([meta.width, meta.height], [1280, 720]);
+  assert.equal(ctx.fake.calls({ prefix: '/img/redirect-in.jpg' }).length, 1);
+  assert.equal(ctx.fake.calls({ prefix: '/img/poster-03.png' }).length, 1);
+
+  ctx.fake.setRoute('GET', '/img/redirect-loop.jpg', redirectTo(ctx.fake.imageBaseUrl + '/redirect-loop.jpg'));
+  const loop = await get('/i/m/' + extra.redirectLoop + '.webp');
+  assert.equal(loop.status, 502);
+  assert.equal(ctx.fake.calls({ prefix: '/img/redirect-loop.jpg' }).length, 4, 'first request + 3 redirects');
 });
 
 dbTest('/i/ legacy ?url=&sig=: v2 and v1 signatures serve the image', async () => {

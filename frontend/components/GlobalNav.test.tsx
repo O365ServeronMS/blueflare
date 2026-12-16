@@ -89,6 +89,14 @@ describe("GlobalNav account state", () => {
     expect(login.getAttribute("href")).toBe(`/login?returnTo=${encodeURIComponent("/list/phim-bo?page=4&country=han-quoc")}`);
   });
 
+  test("a guest's 401 body is read, so the request finishes (Lighthouse waits on it)", async () => {
+    const fetchMock = stubMe({ status: 401, body: { error: "unauthorized" } });
+    render(<GlobalNav />);
+    await waitFor(() => expect(screen.getByRole("link", { name: "Đăng nhập" })).toBeTruthy());
+    const reply = (await fetchMock.mock.results[0].value) as Response;
+    expect(reply.bodyUsed).toBe(true);
+  });
+
   test("the login link is the loading default and stays on network failure", async () => {
     const fetchMock = stubMe("network");
     render(<GlobalNav />);

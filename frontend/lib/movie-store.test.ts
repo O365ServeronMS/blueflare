@@ -185,6 +185,25 @@ describe("signed-in user (server lists)", () => {
     expect(items).toEqual([{ ...card("h"), savedAt: 3, ep: { server: "S", key: "k", name: "Tập 1" } }]);
   });
 
+  test("non-OK replies are read to the end, so no request stays open", async () => {
+    const replies: Response[] = [];
+    const keep = (res: Response) => (replies.push(res), res);
+    mockFetch({ "GET /api/me": () => keep(json(401, { error: "unauthorized" })) });
+    let store = await loadStore();
+    await store.refreshAccountStore();
+    localStorage.setItem("blueflare:favorites", JSON.stringify([{ ...card("f"), savedAt: 2 }]));
+    mockFetch({
+      ...me(false),
+      "POST /api/me/import": () => keep(json(500, {})),
+      "GET /api/me/favorites": () => keep(json(503, {})),
+      "GET /api/me/history": () => json(200, { items: [] }),
+    });
+    store = await loadStore();
+    await store.refreshAccountStore();
+    expect(replies).toHaveLength(3);
+    expect(replies.map((res) => res.bodyUsed)).toEqual([true, true, true]);
+  });
+
   test("a failed import keeps the guest data for the next refresh", async () => {
     localStorage.setItem("blueflare:favorites", JSON.stringify([{ ...card("f"), savedAt: 2 }]));
     mockFetch({

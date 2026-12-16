@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { discardBody } from "@/lib/utils";
 
 export type AccountState = "loading" | "guest" | "user";
 
@@ -21,7 +22,10 @@ export function useAccountDetails(pathname: string): { state: AccountState; admi
     const controller = new AbortController();
     fetch("/api/me", { credentials: "include", cache: "no-store", signal: controller.signal })
       .then(async (res) => {
-        if (!res.ok) return { next: "guest" as const, admin: false };
+        if (!res.ok) {
+          await discardBody(res);
+          return { next: "guest" as const, admin: false };
+        }
         const body = await res.json().catch(() => null);
         return body?.user ? { next: "user" as const, admin: body.admin === true } : { next: "guest" as const, admin: false };
       })

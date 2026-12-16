@@ -1,5 +1,6 @@
 import type { MovieCard } from "@/lib/types";
 import { CATALOG_BASE } from "@/lib/catalog";
+import { discardBody } from "@/lib/utils";
 import {
   buildImportPayload,
   chunk,
@@ -120,7 +121,7 @@ async function resolveMissingCards(): Promise<void> {
           credentials: "omit",
           headers: { Accept: "application/json" },
         });
-        if (!res.ok) return;
+        if (!res.ok) return discardBody(res);
         const cards = parseCardsResponse(await res.json().catch(() => null));
         if (cards.length) {
           rememberCards(cards);
@@ -150,7 +151,10 @@ async function runImport(): Promise<void> {
     const history = readGuestList("history");
     rememberCards([...favorites, ...history]);
     const res = await api("POST", "/api/me/import", buildImportPayload(favorites, history));
-    if (!res.ok) return; // keep guest data; retried on the next refresh
+    if (!res.ok) {
+      await discardBody(res);
+      return; // keep guest data; retried on the next refresh
+    }
     for (const list of ["favorites", "history"] as const) {
       localStorage.removeItem(KEYS[list]);
     }
@@ -165,14 +169,14 @@ async function runImport(): Promise<void> {
 
 async function fetchList(list: ListKey): Promise<SlugEntry[] | null> {
   const res = await api("GET", `/api/me/${list}`);
-  if (!res.ok) return null;
+  if (!res.ok) return discardBody(res).then(() => null);
   return parseServerItems(await res.json().catch(() => null));
 }
 
 async function refresh(): Promise<void> {
   try {
     const res = await api("GET", "/api/me");
-    const body = res.ok ? await res.json().catch(() => null) : null;
+    const body = res.ok ? await res.json().catch(() => null) : await discardBody(res).then(() => null);
     if (!body?.user) return toGuest();
     if (shouldImport(body.imported, importing)) await runImport();
     const [favorites, history] = await Promise.all([fetchList("favorites"), fetchList("history")]);

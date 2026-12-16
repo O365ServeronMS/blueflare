@@ -124,3 +124,14 @@ export function normalizeEpisodeName(value?: string, index = 0) {
   if (!clean) return `Tập ${index + 1}`;
   return clean.toLowerCase().startsWith("tập") ? clean : `Tập ${clean}`;
 }
+
+/**
+ * Reads and drops a response body the caller has no use for. Chrome only marks
+ * a fetch finished once its body has been read: a 401 from /api/me left
+ * unread stays "in flight" for the life of the page, and Lighthouse (which
+ * waits for critical requests to settle) then recorded the home page for its
+ * full 45 s, hero rotations included.
+ */
+export async function discardBody(res: Response): Promise<void> {
+  await res.arrayBuffer().catch(() => undefined);
+}

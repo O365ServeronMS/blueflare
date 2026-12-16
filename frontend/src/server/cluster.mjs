@@ -152,8 +152,9 @@ function proxy(upstream, req, res) {
   const proxyReq = http.request(
     { host: upstream.host, port: upstream.port, method: req.method, path: req.url, headers: stripHopByHop(req.headers), agent: upstream.agent },
     (proxyRes) => {
-      const varies = compressible(proxyRes);
-      const encoding = varies && req.method !== "HEAD" ? pickEncoding(req.headers["accept-encoding"]) : null;
+      // A 304 carries the Vary its 200 would have (RFC 9110 15.4.5).
+      const varies = compressible(proxyRes) || proxyRes.statusCode === 304;
+      const encoding = varies && req.method !== "HEAD" && proxyRes.statusCode !== 304 ? pickEncoding(req.headers["accept-encoding"]) : null;
       const headers = stripHopByHop(proxyRes.headers);
       res.writeHead(proxyRes.statusCode || 502, encoding ? compressedHeaders(headers, encoding) : varies ? varyOnEncoding(headers) : headers);
       const encoder = encoding ? pipeCompressed(proxyRes, res, encoding) : null;

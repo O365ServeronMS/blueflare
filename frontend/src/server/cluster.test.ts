@@ -321,6 +321,48 @@ describe("balancer compression", () => {
     expect(upstream.inflight).toBe(0);
   });
 
+  it("a 304 for a revalidated page keeps its weak ETag and says it varies by encoding", async () => {
+    const server = http.createServer((req, res) => {
+      if (req.headers["if-none-match"] === "W/\"abc\"") {
+        res.writeHead(304, { etag: "W/\"abc\"", vary: "rsc" });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html", etag: "\"abc\"", vary: "rsc" });
+      res.end(PAGE);
+    });
+    const upstream = makeUpstream(await listen(server));
+    upstream.up = true;
+    const port = await listen(createBalancer([upstream]));
+    const first = await rawGet(port, "/", { "accept-encoding": "br" });
+    expect(first.headers.etag).toBe("W/\"abc\"");
+    const again = await rawGet(port, "/", { "accept-encoding": "br", "if-none-match": String(first.headers.etag) });
+    expect(again.status).toBe(304);
+    expect(again.headers["content-encoding"]).toBeUndefined();
+    expect(again.headers.vary).toBe("rsc, Accept-Encoding");
+    expect(again.body.length).toBe(0);
+  });
+
+  it("a slow reader gets the whole compressed page (backpressure)", async () => {
+    const big = PAGE.repeat(400);
+    const port = await pageWorker({ "content-type": "text/html" }, big);
+    const body = await new Promise<Buffer>((resolve, reject) => {
+      const req = http.get({ host: "127.0.0.1", port, path: "/", agent: false, headers: { "accept-encoding": "gzip" } }, (res) => {
+        const chunks: Buffer[] = [];
+        res.pause();
+        const pump = () => {
+          let chunk;
+          while ((chunk = res.read(4096)) !== null) chunks.push(chunk);
+          if (!res.readableEnded) setTimeout(pump, 2);
+        };
+        res.on("end", () => resolve(Buffer.concat(chunks)));
+        setTimeout(pump, 20);
+      });
+      req.on("error", reject);
+    });
+    expect(zlib.gunzipSync(body).toString()).toBe(big);
+  });
+
   it("flushes each upstream chunk so a streamed shell is not held back", async () => {
     let finish: () => void = () => {};
     const server = http.createServer((_req, res) => {

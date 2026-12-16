@@ -13,6 +13,10 @@ const SLIDE_INTERVAL_MS = 7000;
 // The next backdrop is fetched and decoded this long before its slide shows,
 // so the swap never fades in a half-loaded image.
 const PRELOAD_LEAD_MS = 2000;
+// A backdrop that never finishes loading must not freeze the hero: past this
+// much extra wait the slide changes anyway (the fallback handler covers a
+// broken image).
+const PRELOAD_MAX_WAIT_MS = 3000;
 // Without any interaction, rotation starts this long after `load` plus an idle
 // period. Lab tools (Lighthouse, Cloudflare Synthetic Monitoring) record the
 // load until the network settles; a slide change inside that window re-paints
@@ -136,11 +140,15 @@ export function HeroSlider({ items }: { items: MovieCard[] }) {
     const advance = () => {
       if (!cancelled) setActiveSlug(next.slug);
     };
+    const ready = () => {
+      if (loaded) return;
+      loaded = true;
+      if (due) advance();
+    };
+    let giveUpTimer: number | undefined;
     const preloadTimer = window.setTimeout(() => {
-      void preloadImage(next.poster || next.thumb).then(() => {
-        loaded = true;
-        if (due) advance();
-      });
+      giveUpTimer = window.setTimeout(ready, PRELOAD_LEAD_MS + PRELOAD_MAX_WAIT_MS);
+      void preloadImage(next.poster || next.thumb).then(ready);
     }, SLIDE_INTERVAL_MS - PRELOAD_LEAD_MS);
     const advanceTimer = window.setTimeout(() => {
       due = true;
@@ -150,6 +158,7 @@ export function HeroSlider({ items }: { items: MovieCard[] }) {
       cancelled = true;
       window.clearTimeout(preloadTimer);
       window.clearTimeout(advanceTimer);
+      if (giveUpTimer !== undefined) window.clearTimeout(giveUpTimer);
     };
   }, [rotating, slides, visibleIndex, interactionTick]);
 

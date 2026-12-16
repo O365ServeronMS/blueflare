@@ -100,11 +100,21 @@ describe("HeroSlider autoplay", () => {
     decode.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
     render(<HeroSlider items={movies} />);
     fireEvent.pointerDown(window);
-    await elapse(SLIDE_MS + 3000);
+    await elapse(SLIDE_MS + 2000);
     expect(title()).toBe("Một");
     await act(async () => {
       finish();
     });
+    expect(title()).toBe("Hai");
+  });
+
+  test("a backdrop that never loads holds the slide at most 3 s past its turn", async () => {
+    decode.mockImplementationOnce(() => new Promise<void>(() => {}));
+    render(<HeroSlider items={movies} />);
+    fireEvent.pointerDown(window);
+    await elapse(SLIDE_MS + 2999);
+    expect(title()).toBe("Một");
+    await elapse(1);
     expect(title()).toBe("Hai");
   });
 

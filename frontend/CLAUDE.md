@@ -1,7 +1,7 @@
 # Frontend rules
 
 Loaded when working under `frontend/`. The root [CLAUDE.md](../CLAUDE.md) still applies and wins.
-UI direction: [DESIGN.md](DESIGN.md); pagination: [PAGINATION.md](PAGINATION.md).
+UI direction: [DESIGN.md](DESIGN.md).
 
 ## Source map
 
@@ -11,9 +11,9 @@ Paths are relative to `frontend/`.
 | --- | --- |
 | `src/app/` | routes: `/`, `/list/[type]`, `/search`, `/movie/[slug]`, `/person/[slug]`, `/login`, `/signup`, `/favorites`, `/history`, `/admin`, `/healthz`; `api/auth/*`, `api/me/*` (account proxy), `api/internal/revalidate` |
 | `src/app/loading.tsx`, `error.tsx`, `not-found.tsx` | streamed shell; error page with one self-retry per path per 30 s; 404 page |
-| `src/server/cluster.mjs` | balancer + `FRONTEND_WORKERS` Next workers; replays revalidation to all of them; answers 404 to any `Next-Action` request (the app has no Server Actions; adding one means removing that guard); br/gzip-compresses text responses that arrive uncompressed (`no-transform` makes Next, Caddy and Cloudflare skip it) |
-| `src/styles/globals.css` | Tailwind and shared tokens; accent red `#e4312a` |
-| `components/` | shared UI: nav, cards, rails, `Pagination`, `CastStrip`, `MoviePlayer`/`HlsVideo`/`IframePlayerFacade`, `ReviewsSection` (server) + `ReviewList` (client "Xem thêm"), `AuthForm`, `LastWatchedBadge`, `useAccount`, `AdminDashboard`, `TurnstileWidget` |
+| `src/server/cluster.mjs` | balancer + `FRONTEND_WORKERS` Next workers; replays revalidation to all of them (503 while one restarts); answers 404 to any `Next-Action` request (no Server Actions exist; adding one means removing that guard); br/gzip-compresses text responses that arrive uncompressed (`no-transform` makes Next, Caddy and Cloudflare skip it) |
+| `src/styles/globals.css` | Tailwind and shared tokens |
+| `components/` | shared UI: nav, cards, rails (`SectionRow`), `Pagination`, `CastStrip`, `MoviePlayer`/`HlsVideo`/`IframePlayerFacade`, `ReviewsSection` (server) + `ReviewList` (client), `AuthForm`, `LastWatchedBadge`, `useAccount`, `AdminDashboard`, `TurnstileWidget` |
 | `lib/catalog-server.ts` | cached server API helpers (`"use cache"`, tags), `CatalogHttpError` |
 | `lib/catalog.ts` | browser-safe catalog client (calls `img.bluesia.net`) |
 | `lib/navigation.ts` | `returnTo`/page URL contracts |
@@ -30,32 +30,35 @@ Tests live next to the code and must match an include glob in `vitest.config.ts`
 
 - Catalog data comes only from the API: server components via `lib/catalog-server.ts`
   (`INTERNAL_CATALOG_URL`), browser code via `lib/catalog.ts`. No provider calls.
-- Public list/search/detail routes keep every query parameter. Category context travels only as
-  `returnTo=<encoded path+search>` (`lib/navigation.ts`); no hash fragments. Exception: `/list/[type]`
-  reads only `sort` and `page` (no country/category filter) and drops the rest; page links and
-  returnTo keep both. Its header is the title plus the chips "Mới cập nhật"/"Điểm cao"
-  (`?sort=rating`, phim-le/phim-bo/tv-shows only).
-- Pagination follows [PAGINATION.md](PAGINATION.md); page links keep type and filters.
+- Public list/search/detail routes keep every query parameter; category context travels only as
+  `returnTo=<encoded path+search>` (`lib/navigation.ts`), no hash fragments. Exception: `/list/[type]`
+  reads only `sort` and `page` and drops the rest; page links and returnTo keep both. Its header is the
+  title plus the chips "Mới cập nhật"/"Điểm cao" (`?sort=rating`, phim-le/phim-bo/tv-shows only).
 - `movie`/`person` call `notFound()` only on an API 404 (`getMovieServer`/`getPersonServer` return
-  `null`); any other failure throws `CatalogHttpError` to `error.tsx`. Public HTML is 200 even when a
-  stream errors and Cloudflare caches it, so a transient error must never become a cached 404.
+  `null`); any other failure throws `CatalogHttpError` to `error.tsx`, so a transient error never
+  becomes a 404 that Cloudflare caches.
 
-## Cache
+## Pagination
 
-- Render-cache tags never vary by `returnTo`, cookies, authorization, user agent or analytics
-  parameters. Search and user pages stay out of the public render cache.
-- `"use cache"` is per process: revalidation goes to the balancer, which replays it to every worker
-  and answers 503 while one restarts. Never target one worker port.
+`components/Pagination.tsx` owns the Netflix-style compact window; never replace it with endless
+scrolling, a fixed 10-page window or bare prev/next.
+
+- Show first, last, current and 2 pages either side; a non-clickable `...` between non-contiguous
+  ranges, except a gap of exactly 2, which shows the missing page. No duplicate or out-of-range pages;
+  the current page is visibly active.
+- Links change only `page` and keep every other query parameter and the list type (for `/list/[type]`:
+  `sort`).
+- Examples (`Pagination.test.tsx`; `e2e/journeys.spec.ts` scales them to 12 pages): 15 of 777 →
+  `1 ... 13 14 15 16 17 ... 777`; 3 → `1 2 3 4 5 ... 777`; 776 → `1 ... 774 775 776 777`;
+  5 → `1 2 3 4 5 6 7 ... 777`.
+
+## Cache and accounts
+
+- Search and user pages stay out of the public render cache.
 - Keep `FRONTEND_WORKERS`, `cpus` and the per-worker `--max-old-space-size` (`NODE_OPTIONS` in
   `infra/compose.yml`) inside the container `mem_limit`.
-
-## Accounts
-
-- The browser talks to `/api/auth/*` and `/api/me/*` on its own origin only; `lib/account-proxy.ts`
-  forwards them. `CLOUDFLARE_RANGES` there must match the Caddy `@authdirect` rule in
-  `infra/scripts/bootstrap-vps.sh`; refresh both from cloudflare.com/ips. Stale ranges only make the
-  proxy fall back to the peer address.
-- Guests keep favorites/history in `localStorage`; signed-in users sync them to the account.
+- Refresh `CLOUDFLARE_RANGES` together with the Caddy `@authdirect` rule from cloudflare.com/ips; stale
+  ranges only make the proxy fall back to the peer address.
 - The signup page reads the public `TURNSTILE_SITE_KEY` at runtime.
 
 ## Playback and loading

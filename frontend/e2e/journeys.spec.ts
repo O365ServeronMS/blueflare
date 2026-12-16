@@ -48,7 +48,7 @@ test.describe("list", () => {
     expect(await paginationText(page)).toBe(`1 2 3 … ${PHIM_LE_PAGES}`);
     await expect(page.getByRole("link", { name: "Mới cập nhật", exact: true }).last()).toHaveAttribute("aria-current", "true");
 
-    // PAGINATION.md examples, scaled to 12 pages.
+    // frontend/CLAUDE.md#pagination examples, scaled to 12 pages.
     const windows: Array<[number, string]> = [
       [5, "1 2 3 4 5 6 7 … 12"],
       [6, "1 … 4 5 6 7 8 … 12"],

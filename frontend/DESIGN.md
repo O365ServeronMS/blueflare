@@ -1,142 +1,71 @@
-# Blueflare UI v2
+# Blueflare UI
 
-Owns: the visual direction, tokens, layout and motion rules. Not here: data, cache and playback rules
-([CLAUDE.md](CLAUDE.md)). Token values: `design/`.
+Owns: the visual direction, tokens, layout and motion rules. Not here: data, cache, pagination and
+playback rules ([CLAUDE.md](CLAUDE.md)). Token values: `design/`; components: `components/`.
 
-## Contents
+Blueflare is a cinematic discovery surface: content is the interface, pure black is the stage, artwork
+supplies nearly all colour, and the accent red marks only the brand, active state and primary playback.
+Dense, compact and confident rather than decorative.
 
-- [Product direction](#product-direction)
-- [Token model](#token-model)
-- [Component hierarchy](#component-hierarchy)
-- [Home architecture](#home-architecture)
-- [Media behavior](#media-behavior)
-- [Detail and playback](#detail-and-playback)
-- [Search and lists](#search-and-lists)
-- [Responsive rules](#responsive-rules)
-- [Interaction and motion](#interaction-and-motion)
-- [Accessibility](#accessibility)
-- [Image and LCP strategy](#image-and-lcp-strategy)
-- [Performance budget](#performance-budget)
+## Tokens
 
-## Product direction
+- Canvas `#000000`; text `#ffffff` / secondary `#b3b3b3` / quiet `#808080`; surfaces `#2d2d2d` and
+  `#414141`, only where controls need separation; accent `#e4312a`.
+- Be Vietnam Pro only, weights 400/500/700/900 loaded explicitly (not a variable font).
+- 4px spacing scale; radius 4px controls, 8px compact media, 16px only large feature surfaces.
+- Elevation through image overlap, scale, opacity and surface contrast; no card shadows.
 
-Blueflare is a premium cinematic discovery surface. Content is the interface, pure black is the stage, artwork supplies nearly all color, and `#e4312a` is reserved for the brand, active indicators, and primary playback actions. The visual language is dense, compact, and confident rather than decorative.
+## Layout
 
-## Token model
-
-- Canvas: `#000000`.
-- Primary text: `#ffffff`; secondary text: `#b3b3b3`; quiet text: `#808080`.
-- Surfaces: `#2d2d2d` and `#414141`, used only where controls require separation.
-- Accent: `#e4312a`, restricted to brand, active state, and primary playback urgency.
-- Typography: Be Vietnam Pro. One family, 400/500/700/900. Not a variable font — weights are loaded explicitly.
-- Spacing: 4px base scale from the root token source.
-- Radius: 4px controls, 8px compact media, 16px only for large feature surfaces.
-- Elevation: image overlap, scale, opacity, and surface contrast; no traditional card shadows.
-
-## Component hierarchy
-
-```text
-BaseLayout
-├── GlobalNav
-│   ├── Brand
-│   ├── DesktopLinks
-│   ├── SearchOverlay
-│   └── MobileMenu
-├── RouteContent
-│   ├── Home
-│   │   ├── CinematicHero
-│   │   └── ContentRail[]
-│   │       ├── RailControls
-│   │       └── MediaCard[]
-│   ├── CatalogList
-│   │   ├── PageHeading
-│   │   ├── FilterStrip
-│   │   ├── MediaGrid
-│   │   └── Pagination
-│   ├── MovieDetail
-│   │   ├── DetailHero
-│   │   ├── MoviePlayer
-│   │   ├── EpisodeSelector
-│   │   ├── EditorialMetadata
-│   │   └── RelatedRail
-│   └── Search / LocalLibrary / Login / Signup / Error
-└── GlobalFooter
-```
-
-## Home architecture
-
-The fixed navigation begins transparent and becomes near-black after scroll. The hero occupies roughly 74–82vh on desktop and 64–72vh on mobile, with a full-bleed backdrop, left and bottom fades, a short metadata row, two actions, and a restrained synopsis. The first rail overlaps the hero fade slightly. All sections after the hero are horizontal native-scroll rails, not fixed grids. Desktop exposes about five to six landscape cards; mobile exposes roughly 2.2 cards to signal continuation.
-
-## Media behavior
-
-- API image field naming is counter-intuitive: `poster_url` is the landscape `d` variant (1280x720) and `thumb_url` is the portrait `m` variant (480x720) (`backend/src/viewmodels.js`).
-- Home rails use landscape `poster_url` (`d`) backdrops in 16:9 frames when available.
-- Catalog, search, favorites, and history use 2:3 `thumb_url` (`m`) posters.
-- Poster cards carry only the Top-10 numeral over the artwork; status, ratings and year share one meta line below the title.
-- Desktop hover scales inside an overlay layer without changing document flow; keyboard focus reveals the same treatment.
-- Rail arrows use native `scrollBy`; touch remains native horizontal swipe.
-- Every media frame has an intrinsic ratio and a controlled fallback.
-
-## Detail and playback
-
-The detail route opens on a full-width backdrop that fades into black. Title, critical metadata, overview, and the Play action remain above the fold. The player expands below the hero and keeps the existing two-step no-autoplay contract. Episodes are grouped by server in compact horizontal selectors instead of a wall of bordered cards. Credits and secondary data follow as quiet editorial copy. Recommendations reuse the home rail.
-
-TMDB user reviews sit in a block below the cast (hidden when a title has none):
-
-- Heading with the review count.
-- Two-column grid of text cards: author initial in a circle (never an avatar image, so the two-variant image rule holds), rating, date, body clamped to 4 lines with "Đọc tiếp", and a "Xem trên TMDB" link.
-- A "Xem thêm đánh giá" button loads 2 more at a time (`PAGE_SIZE` in `components/ReviewList.tsx`; page 1 arrives with the detail payload).
-- Reviews flagged as spoilers sort first and carry a red "Spoiler" label; they are deliberately not blurred or collapsed (product decision).
-
-## Search and lists
-
-Search can be opened from the global navigation and keeps the existing dedicated route. Suggestions are poster-led and keyboard accessible. Empty search states link back into discovery. Lists use a wide responsive poster grid and compact horizontal filters. Pagination retains the repository’s strict compact window.
-
-## Responsive rules
+- Fixed navigation: transparent, near-black after scroll. Hero ~74–82vh desktop, ~64–72vh mobile:
+  full-bleed backdrop with left and bottom fades, short metadata row, two actions, short synopsis; the
+  first rail overlaps the fade slightly.
+- Everything after the hero is a horizontal native-scroll rail, not a fixed grid. Rail arrows animate
+  `scrollLeft` with snap off during the move (`SectionRow.tsx`), also under reduced motion (a click is
+  deliberate); touch keeps native swipe.
+- Home rails use the landscape `poster_url` (`d`, 16:9); catalog, search, favorites and history use the
+  portrait `thumb_url` (`m`, 2:3). Poster cards carry only the Top-10 numeral over the artwork; status,
+  ratings and year share one meta line below the title. Every media frame has an intrinsic ratio and a
+  controlled fallback.
+- Detail: full-width backdrop fading to black; title, key metadata, overview and Play above the fold;
+  the player expands below the hero and stays two-step (the iframe mounts only on the second, explicit
+  Play); episodes grouped by server in compact horizontal selectors;
+  credits and secondary data as quiet copy; recommendations reuse the home rail.
+- Reviews (below the cast, hidden when none): heading with the count; two-column text cards with the
+  author's initial in a circle (never an avatar image: the two-variant image rule), rating, date, body
+  clamped to 4 lines with "Đọc tiếp", a "Xem trên TMDB" link; "Xem thêm đánh giá" loads 2 more
+  (`PAGE_SIZE` in `components/ReviewList.tsx`). Spoilers sort first with a red "Spoiler" label and are
+  deliberately not blurred or collapsed.
+- Search opens from the global navigation and keeps its own route; suggestions are poster-led and
+  keyboard accessible; an empty search links back into discovery. Lists use a wide poster grid.
 
 | Width | Navigation | Hero | Rails / grid |
 |---|---|---|---|
-| 360–430 | wordmark, search, menu | shorter crop, 2–3 lines copy, 44px controls | ~2.2 landscape rail cards; 2 poster columns |
-| 768 | compact desktop transition | 70vh | ~3.4 landscape cards; 4 poster columns |
-| 1024 | full desktop links | 76vh | ~4.4 landscape cards; 5 poster columns |
-| 1280–1440 | full navigation | 78vh | ~5.5 landscape cards; 6 poster columns |
-| 1920 | bounded text, full-bleed art | 80vh | ~6.5 landscape cards; 7 poster columns |
+| 360–430 | wordmark, search, menu | shorter crop, 2–3 lines copy, 44px controls | ~2.2 landscape cards; 2 poster columns |
+| 768 | compact desktop transition | 70vh | ~3.4; 4 columns |
+| 1024 | full desktop links | 76vh | ~4.4; 5 columns |
+| 1280–1440 | full navigation | 78vh | ~5.5; 6 columns |
+| 1920 | bounded text, full-bleed art | 80vh | ~6.5; 7 columns |
 
-Horizontal page gutters are fluid from 16px mobile to 4vw desktop. The content canvas is full-width with a 1920px editorial cap; it is not constrained to the old 720px shell.
+Page gutters run from 16px on mobile to 4vw on desktop; the canvas is full-width with a 1920px cap.
 
-## Interaction and motion
+## Motion and accessibility
 
-- Feedback: 140–180ms.
-- Media emphasis: 180–240ms.
-- Hero crossfade: 600ms between two stacked layers; only the first image is requested eagerly.
-- Reduced motion disables automatic hero rotation and scale transitions.
+- Feedback 140–180ms; media emphasis 180–240ms; hero crossfade 600ms between two stacked layers.
+- Reduced motion stops the automatic hero rotation and scale transitions.
 - Hero rotation (7 s) starts only after the first interaction, or 30 s after `load` plus idle; it pauses while the tab is hidden or the hero is off screen, and each next backdrop is fetched and decoded 2 s before it shows.
-- Focus rings are visible white/red outlines with offset; controls remain at least 44px on touch.
+- Focus rings: visible white/red outlines with offset; touch controls at least 44px.
+- Semantic navigation, headings, buttons and lists; named rail regions and arrow controls; keyboard
+  for rails, search, menu, player and episodes; descriptive poster alt text, empty alt on decorative
+  backdrops; no colour-only state (active navigation and episodes also use text/ARIA).
 
-## Accessibility
+## Images and performance
 
-- Semantic navigation, headings, buttons, and lists.
-- Named rail regions and arrow controls.
-- Keyboard rail scrolling, search, menu, player, and episode selection.
-- Descriptive poster alt text; decorative backdrops use empty alt text.
-- No color-only state communication; active navigation and episodes use text/ARIA state too.
-- Contrast meets dark-canvas legibility requirements.
-
-## Image and LCP strategy
-
-- Use only the `i/m` and `i/d` URLs the catalog API emits; never create new variants, and never sign or re-key an image URL client-side.
-- Hero #1: server-rendered in the initial HTML with `loading="eager"` and `fetchpriority="high"` (`components/HeroSlider.tsx`).
-- Other hero candidates are not mounted as images until active.
-- All cards and recommendations: `loading="lazy"`, `decoding="async"`.
-- Preserve 2:3 and 16:9 aspect ratios to avoid layout shift.
-- Do not add broad preload, route prefetch, video preload, or a carousel dependency.
-- The home page is a Server Component over the cached home ViewModel (`getHomeServer`); there is no static build and no client refetch of it.
-
-## Performance budget
-
-- No new UI framework or carousel package.
-- Existing icon package only; tree-shaken imports.
-- Initial interactive JavaScript remains limited to the global nav and current route island.
-- One eager image maximum per screen.
-- Player iframe mounts only after the explicit second Play interaction; direct video preload remains `metadata`.
-- Target LCP < 2.5s, CLS < 0.1, INP < 200ms on the deployed site, to be measured where the catalog API is reachable.
+- At most one eager image per screen. Hero #1 is server-rendered in the initial HTML with `loading="eager"` and `fetchpriority="high"`
+  (`components/HeroSlider.tsx`); other hero candidates mount only when active; cards and
+  recommendations use `loading="lazy"`, `decoding="async"`.
+- No broad preload, route prefetch, video preload (direct video preloads `metadata` only), new UI
+  framework or carousel package; icons only from the existing package, tree-shaken.
+- The home page is a Server Component over the cached home ViewModel (`getHomeServer`): no static build,
+  no client refetch. Initial interactive JavaScript is the global nav and the current route island.
+- Targets on the deployed site: LCP < 2.5s, CLS < 0.1, INP < 200ms.

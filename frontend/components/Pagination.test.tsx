@@ -17,7 +17,7 @@ function windowOf(currentPage: number, totalPages: number) {
   return items.join(" ");
 }
 
-describe("Pagination window (frontend/PAGINATION.md examples)", () => {
+describe("Pagination window (frontend/CLAUDE.md#pagination examples)", () => {
   test("middle page", () => {
     expect(windowOf(15, 777)).toBe("1 ... 13 14 [15] 16 17 ... 777");
   });

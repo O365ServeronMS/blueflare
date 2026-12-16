@@ -60,6 +60,7 @@ record() { results+=("$1"$'\x1f'"$2"$'\x1f'"$3"$'\x1f'"$4"); }
 # can leave the next one in the wrong directory.
 run() {
   local name=$1 log="$LOG_DIR/$1.log" start=$SECONDS; shift
+  write_summary "$name"
   if (cd "$ROOT" && "$@") >"$log" 2>&1; then
     printf 'PASS  %-13s %4ss\n' "$name" $((SECONDS - start)); pass=$((pass + 1))
     record PASS "$name" $((SECONDS - start)) ""
@@ -314,10 +315,14 @@ check_revalidate() {
 # md_cell <text>: one markdown table cell (pipes escaped, newlines flattened).
 md_cell() { local t=${1//|/\\|}; printf '%s' "${t//$'\n'/ }"; }
 
-# write_summary: the recorded results as markdown in $GITHUB_STEP_SUMMARY (GitHub Actions); no-op elsewhere.
+# write_summary [running-check]: the results so far as markdown in $GITHUB_STEP_SUMMARY (GitHub
+# Actions); no-op elsewhere. run() rewrites it before each check with that check as RUNNING: a step
+# timeout signals only this shell and kills it ~5 s later (ci-trial 2026-12-16), so no trap could
+# finish the table, but the runner still publishes what the file holds. The last call adds coverage,
+# the failed logs and the totals.
 write_summary() {
   [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] || return 0
-  local r status name secs note cov
+  local running=${1:-} r status name secs note cov
   {
     printf '\n### verify.sh (%s)\n\n' "$flags"
     printf '| Check | Result | Time | Note |\n| --- | --- | --- | --- |\n'
@@ -327,6 +332,10 @@ write_summary() {
       [[ "$secs" == - ]] && secs="" || secs="${secs}s"
       printf '| `%s` | %s | %s | %s |\n' "$name" "$status" "$secs" "$(md_cell "$note")"
     done
+    if [[ -n "$running" ]]; then
+      printf '| `%s` | **RUNNING** | | the step ended here (timeout or kill); its log is in the artifact |\n' "$running"
+      return 0
+    fi
     cov=$(grep -E '^(backend|frontend): total |DROP > |^notice: (backend|frontend)' "$LOG_DIR/coverage.log" 2>/dev/null)
     if [[ -n "$cov" ]]; then
       printf '\n**Coverage (lines)**\n\n'
@@ -340,7 +349,7 @@ write_summary() {
       printf '\n````\n\n</details>\n'
     done
     printf '\n**%s passed, %s failed, %s warnings**\n' "$pass" "$fail" "$warn"
-  } >>"$GITHUB_STEP_SUMMARY"
+  } >"$GITHUB_STEP_SUMMARY"
 }
 
 cd "$ROOT" || exit 2

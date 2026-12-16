@@ -111,7 +111,8 @@ from `.nvmrc` and the runner's Docker for the throwaway services and the Playwri
   ([OPERATIONS.md](backend/OPERATIONS.md#deploy-and-rollback)). So each `main` commit is its own
   concurrency group and is never cancelled; a pull request cancels its own older run.
 - Results: the run page's summary holds one table row per check (the same lines as the terminal), the
-  coverage totals against the baseline, and the last 30 log lines of each failure. A failed job uploads
+  coverage totals against the baseline, and the last 30 log lines of each failure. It is rewritten as each
+  check starts, so a step that hits its timeout still shows the check it stopped in. A failed job uploads
   `fast-tier-logs` / `full-tier-logs` (verify logs; for E2E also traces, screenshot diffs and stack logs),
   kept 14 days. Mail on failure is GitHub's own setting (Settings > Notifications > Actions).
 - A flaky failure: `gh run rerun <id> --failed`, then deploy again. Image pulls retry three times

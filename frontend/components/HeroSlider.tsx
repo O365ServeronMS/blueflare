@@ -1,6 +1,6 @@
 "use client";
 
-import { KeyboardEvent, TouchEvent, useEffect, useMemo, useRef, useState } from "react";
+import { KeyboardEvent, RefObject, TouchEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Info, Plus, Play } from "lucide-react";
 import { ExpandableSynopsis } from "@/components/ExpandableSynopsis";
 import { useFavoriteToggle } from "@/components/LocalMovieActions";
@@ -10,7 +10,82 @@ import { getDisplayRating } from "@/lib/utils";
 import { ScoreBadges } from "@/components/ScoreBadges";
 
 const SLIDE_INTERVAL_MS = 7000;
+// The next backdrop is fetched and decoded this long before its slide shows,
+// so the swap never fades in a half-loaded image.
+const PRELOAD_LEAD_MS = 2000;
+// Without any interaction, rotation starts this long after `load` plus an idle
+// period. Lab tools (Lighthouse, Cloudflare Synthetic Monitoring) record the
+// load until the network settles; a slide change inside that window re-paints
+// the largest image and inflates Speed Index (with a request that never ended,
+// the trace ran to Lighthouse's 45 s cap and Speed Index read 12-25 s). 30 s
+// also covers a trace held open ~25 s by one stalled poster download.
+export const AUTOPLAY_IDLE_DELAY_MS = 30_000;
+const AUTOPLAY_INTERACTION_EVENTS = ["pointerdown", "pointermove", "keydown", "touchstart", "wheel", "scroll"] as const;
 const EMPTY_MOVIE: MovieCard = { name: "", slug: "", poster: "", thumb: "" };
+
+function prefersReducedMotion() {
+  return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+function preloadImage(src: string): Promise<void> {
+  const image = new Image();
+  image.decoding = "async";
+  image.src = src;
+  // A broken image still advances; the global fallback handler swaps its src.
+  return image.decode().catch(() => undefined);
+}
+
+/**
+ * True once rotation may start: the first user interaction, or a long quiet
+ * period after the page has loaded. Never true under reduced motion.
+ */
+function useAutoplayArmed(enabled: boolean) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!enabled || armed || prefersReducedMotion()) return;
+    let timer: number | undefined;
+    let idle: number | undefined;
+    const arm = () => setArmed(true);
+    const startCountdown = () => {
+      timer = window.setTimeout(arm, AUTOPLAY_IDLE_DELAY_MS);
+    };
+    const afterLoad = () => {
+      if (typeof window.requestIdleCallback === "function") idle = window.requestIdleCallback(startCountdown, { timeout: 5000 });
+      else startCountdown();
+    };
+    for (const name of AUTOPLAY_INTERACTION_EVENTS) window.addEventListener(name, arm, { passive: true });
+    if (document.readyState === "complete") afterLoad();
+    else window.addEventListener("load", afterLoad);
+    return () => {
+      for (const name of AUTOPLAY_INTERACTION_EVENTS) window.removeEventListener(name, arm);
+      window.removeEventListener("load", afterLoad);
+      if (timer !== undefined) window.clearTimeout(timer);
+      if (idle !== undefined && typeof window.cancelIdleCallback === "function") window.cancelIdleCallback(idle);
+    };
+  }, [enabled, armed]);
+  return armed;
+}
+
+/** False while the tab is hidden or the element is scrolled out of view. */
+function useOnScreen(ref: RefObject<HTMLElement | null>) {
+  const [inView, setInView] = useState(true);
+  const [pageVisible, setPageVisible] = useState(true);
+  useEffect(() => {
+    const syncVisibility = () => setPageVisible(document.visibilityState !== "hidden");
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    const element = ref.current;
+    const observer = element && typeof IntersectionObserver === "function"
+      ? new IntersectionObserver(([entry]) => setInView(entry.isIntersecting))
+      : null;
+    if (element) observer?.observe(element);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+      observer?.disconnect();
+    };
+  }, [ref]);
+  return inView && pageVisible;
+}
 
 export function HeroSlider({ items }: { items: MovieCard[] }) {
   const slides = useMemo(
@@ -37,6 +112,9 @@ export function HeroSlider({ items }: { items: MovieCard[] }) {
     return src ? [src] : [];
   });
   const touchStart = useRef<{ x: number; y: number } | null>(null);
+  const shellRef = useRef<HTMLElement>(null);
+  const autoplayArmed = useAutoplayArmed(slides.length > 1);
+  const onScreen = useOnScreen(shellRef);
 
   useEffect(() => {
     if (!slides.length) return;
@@ -46,19 +124,34 @@ export function HeroSlider({ items }: { items: MovieCard[] }) {
   const visibleIndex = Math.max(0, slides.findIndex((movie) => movie.slug === activeSlug));
 
   // Rotation pauses while a synopsis is expanded so the text cannot slide out
-  // from under someone who is reading it.
+  // from under someone who is reading it, and while nobody can see the hero.
+  // Each step loads only the next backdrop, PRELOAD_LEAD_MS before it shows.
+  const rotating = autoplayArmed && onScreen && slides.length > 1 && !synopsisExpanded && !interactionPaused;
   useEffect(() => {
-    if (slides.length <= 1 || synopsisExpanded || interactionPaused || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const timer = window.setInterval(() => {
-      if (!document.hidden) {
-        setActiveSlug((current) => {
-          const currentIndex = slides.findIndex((movie) => movie.slug === current);
-          return slides[(Math.max(0, currentIndex) + 1) % slides.length].slug;
-        });
-      }
+    if (!rotating) return;
+    const next = slides[(visibleIndex + 1) % slides.length];
+    let cancelled = false;
+    let loaded = false;
+    let due = false;
+    const advance = () => {
+      if (!cancelled) setActiveSlug(next.slug);
+    };
+    const preloadTimer = window.setTimeout(() => {
+      void preloadImage(next.poster || next.thumb).then(() => {
+        loaded = true;
+        if (due) advance();
+      });
+    }, SLIDE_INTERVAL_MS - PRELOAD_LEAD_MS);
+    const advanceTimer = window.setTimeout(() => {
+      due = true;
+      if (loaded) advance();
     }, SLIDE_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [slides, interactionTick, synopsisExpanded, interactionPaused]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(preloadTimer);
+      window.clearTimeout(advanceTimer);
+    };
+  }, [rotating, slides, visibleIndex, interactionTick]);
 
   const active = slides[visibleIndex];
   // `active` là undefined khi slides rỗng, nên phải guard: dòng này chạy trước
@@ -113,6 +206,7 @@ export function HeroSlider({ items }: { items: MovieCard[] }) {
 
   return (
     <section
+      ref={shellRef}
       className="bf-hero-shell relative h-[72vh] min-h-[520px] max-h-[880px] overflow-hidden bg-deep-space md:h-[78vh]"
       tabIndex={0}
       onKeyDown={handleKeyDown}

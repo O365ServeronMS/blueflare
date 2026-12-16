@@ -110,6 +110,7 @@ Horizontal page gutters are fluid from 16px mobile to 4vw desktop. The content c
 - Media emphasis: 180–240ms.
 - Hero crossfade: 600ms between two stacked layers; only the first image is requested eagerly.
 - Reduced motion disables automatic hero rotation and scale transitions.
+- Hero rotation (7 s) starts only after the first interaction, or 30 s after `load` plus idle; it pauses while the tab is hidden or the hero is off screen, and each next backdrop is fetched and decoded 2 s before it shows.
 - Focus rings are visible white/red outlines with offset; controls remain at least 44px on touch.
 
 ## Accessibility

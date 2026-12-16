@@ -1,10 +1,83 @@
 import http from "node:http";
+import zlib from "node:zlib";
 import { fork } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 const REVALIDATE_PATH = "/api/internal/revalidate";
 const MAX_REVALIDATE_BODY = 64 * 1024;
 const HOP_BY_HOP = ["connection", "keep-alive", "proxy-connection", "upgrade"];
+const COMPRESSIBLE_TYPE = /^(text\/|application\/(json|javascript|manifest\+json|xml)|image\/svg\+xml)/i;
+const MIN_COMPRESS_BYTES = 1024;
+
+// Pages carry `Cache-Control: no-transform` (next.config.ts) so Cloudflare
+// never rewrites them, and that same directive makes Next's gzip, Caddy's
+// `encode` and Cloudflare all skip compression: the home page left the origin
+// as ~190 KB of raw HTML. The origin choosing an encoding is not a transform,
+// and Cloudflare passes an origin-compressed body through untouched, so the
+// balancer compresses whatever still arrives uncompressed.
+export function pickEncoding(acceptEncoding = "") {
+  const accepted = new Set();
+  for (const part of String(acceptEncoding).toLowerCase().split(",")) {
+    const [token, ...params] = part.trim().split(";");
+    const q = params.map((p) => p.trim()).find((p) => p.startsWith("q="));
+    if (token && !(q && Number(q.slice(2)) === 0)) accepted.add(token.trim());
+  }
+  if (accepted.has("br")) return "br";
+  if (accepted.has("gzip")) return "gzip";
+  return null;
+}
+
+// Whether this response's body depends on Accept-Encoding: a text type that
+// is not already encoded, not a bodyless status and not tiny. The client's
+// header then only picks the encoding (or none).
+function compressible(proxyRes) {
+  const status = proxyRes.statusCode || 0;
+  if (status < 200 || status === 204 || status === 206 || status === 304) return false;
+  const headers = proxyRes.headers;
+  if (headers["content-encoding"] || !COMPRESSIBLE_TYPE.test(String(headers["content-type"] || ""))) return false;
+  const length = Number(headers["content-length"]);
+  return !(Number.isFinite(length) && length < MIN_COMPRESS_BYTES);
+}
+
+function createEncoder(encoding) {
+  // Quality 5: within 1% of q8 on the home page at ~3.5 ms for 190 KB; q11 (Node's default) is far too slow per request.
+  return encoding === "br"
+    ? zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5, [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT } })
+    : zlib.createGzip({ level: 6 });
+}
+
+// Every compressible response says it varies by Accept-Encoding, the
+// uncompressed ones too, so no cache hands one client's encoding to another.
+function varyOnEncoding(headers) {
+  const vary = String(headers.vary || "");
+  if (/(^|,)\s*(accept-encoding|\*)\s*(,|$)/i.test(vary)) return headers;
+  return { ...headers, vary: vary ? `${vary}, Accept-Encoding` : "Accept-Encoding" };
+}
+
+function compressedHeaders(headers, encoding) {
+  const out = varyOnEncoding({ ...headers, "content-encoding": encoding });
+  delete out["content-length"];
+  if (typeof out.etag === "string" && !out.etag.startsWith("W/")) out.etag = `W/${out.etag}`;
+  return out;
+}
+
+// Flush after every upstream chunk: the root loading.tsx streams the shell
+// first, and a compressor that buffers would hold it back until the page ends.
+function pipeCompressed(proxyRes, res, encoding) {
+  const encoder = createEncoder(encoding);
+  const flushKind = encoding === "br" ? zlib.constants.BROTLI_OPERATION_FLUSH : zlib.constants.Z_SYNC_FLUSH;
+  encoder.on("error", () => res.destroy());
+  encoder.on("drain", () => proxyRes.resume());
+  // A client that goes away mid-page must not leave the native zlib state behind.
+  res.on("close", () => encoder.destroy());
+  encoder.pipe(res);
+  proxyRes.on("data", (chunk) => {
+    if (!encoder.write(chunk)) proxyRes.pause();
+    encoder.flush(flushKind);
+  });
+  proxyRes.on("end", () => encoder.end());
+  return encoder;
+}
 
 function stripHopByHop(headers) {
   const out = { ...headers };
@@ -79,11 +152,16 @@ function proxy(upstream, req, res) {
   const proxyReq = http.request(
     { host: upstream.host, port: upstream.port, method: req.method, path: req.url, headers: stripHopByHop(req.headers), agent: upstream.agent },
     (proxyRes) => {
-      res.writeHead(proxyRes.statusCode || 502, stripHopByHop(proxyRes.headers));
-      proxyRes.pipe(res);
+      const varies = compressible(proxyRes);
+      const encoding = varies && req.method !== "HEAD" ? pickEncoding(req.headers["accept-encoding"]) : null;
+      const headers = stripHopByHop(proxyRes.headers);
+      res.writeHead(proxyRes.statusCode || 502, encoding ? compressedHeaders(headers, encoding) : varies ? varyOnEncoding(headers) : headers);
+      const encoder = encoding ? pipeCompressed(proxyRes, res, encoding) : null;
+      if (!encoder) proxyRes.pipe(res);
       proxyRes.on("end", release);
       proxyRes.on("error", () => {
         release();
+        encoder?.destroy();
         res.destroy();
       });
     }

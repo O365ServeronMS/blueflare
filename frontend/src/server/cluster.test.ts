@@ -2,7 +2,8 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import net from "node:net";
-import { createBalancer, makeUpstream, pickUpstream, waitUntilListening } from "./cluster.mjs";
+import zlib from "node:zlib";
+import { createBalancer, makeUpstream, pickEncoding, pickUpstream, waitUntilListening } from "./cluster.mjs";
 
 const servers: http.Server[] = [];
 
@@ -186,6 +187,166 @@ describe("frontend balancer", () => {
     const res = await request(port, "POST", "/api/internal/revalidate", "{}");
     expect(res.status).toBe(503);
     expect(a.seen).toHaveLength(0);
+  });
+});
+
+describe("balancer compression", () => {
+  const PAGE = `<!DOCTYPE html><html><body>${"<div class=\"bf-media-card\">Phim</div>".repeat(200)}</body></html>`;
+
+  async function pageWorker(headers: http.OutgoingHttpHeaders, body = PAGE) {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, headers);
+      res.end(req.method === "HEAD" ? undefined : body);
+    });
+    const upstream = makeUpstream(await listen(server));
+    upstream.up = true;
+    return listen(createBalancer([upstream]));
+  }
+
+  function rawGet(port: number, path: string, headers: Record<string, string>, method = "GET") {
+    return new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, path, method, headers, agent: false }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+  }
+
+  it("prefers br, falls back to gzip, honours q=0", () => {
+    expect(pickEncoding("gzip, deflate, br")).toBe("br");
+    expect(pickEncoding("gzip, br;q=0")).toBe("gzip");
+    expect(pickEncoding("GZIP")).toBe("gzip");
+    expect(pickEncoding("identity")).toBeNull();
+    expect(pickEncoding("")).toBeNull();
+    expect(pickEncoding(undefined)).toBeNull();
+  });
+
+  it("brotli-compresses a no-transform HTML page and keeps its other headers", async () => {
+    const port = await pageWorker({
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "public, max-age=0, s-maxage=60, no-transform",
+      vary: "rsc, next-router-state-tree",
+      etag: "\"abc\""
+    });
+    const res = await rawGet(port, "/", { "accept-encoding": "gzip, deflate, br" });
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBe("br");
+    expect(res.headers["content-length"]).toBeUndefined();
+    expect(res.headers["cache-control"]).toBe("public, max-age=0, s-maxage=60, no-transform");
+    expect(res.headers.vary).toBe("rsc, next-router-state-tree, Accept-Encoding");
+    expect(res.headers.etag).toBe("W/\"abc\"");
+    expect(res.body.length).toBeLessThan(PAGE.length / 5);
+    expect(zlib.brotliDecompressSync(res.body).toString()).toBe(PAGE);
+  });
+
+  it("gzips for a client without br", async () => {
+    const port = await pageWorker({ "content-type": "text/x-component" });
+    const res = await rawGet(port, "/", { "accept-encoding": "gzip" });
+    expect(res.headers["content-encoding"]).toBe("gzip");
+    expect(zlib.gunzipSync(res.body).toString()).toBe(PAGE);
+  });
+
+  it("passes through identity requests, encoded bodies, binary types, small bodies and HEAD", async () => {
+    const html = { "content-type": "text/html" };
+    const plain = await rawGet(await pageWorker(html), "/", {});
+    expect(plain.headers["content-encoding"]).toBeUndefined();
+    expect(plain.headers.vary).toBe("Accept-Encoding");
+    expect(plain.body.toString()).toBe(PAGE);
+
+    const pre = zlib.gzipSync(PAGE);
+    const encoded = await rawGet(await pageWorker({ ...html, "content-encoding": "gzip" }, pre as unknown as string), "/", { "accept-encoding": "br" });
+    expect(encoded.headers["content-encoding"]).toBe("gzip");
+    expect(zlib.gunzipSync(encoded.body).toString()).toBe(PAGE);
+
+    const image = await rawGet(await pageWorker({ "content-type": "image/webp" }), "/", { "accept-encoding": "br" });
+    expect(image.headers["content-encoding"]).toBeUndefined();
+    expect(image.headers.vary).toBeUndefined();
+
+    const small = await rawGet(await pageWorker({ ...html, "content-length": "4" }, "tiny"), "/", { "accept-encoding": "br" });
+    expect(small.headers["content-encoding"]).toBeUndefined();
+    expect(small.body.toString()).toBe("tiny");
+
+    const head = await rawGet(await pageWorker(html), "/", { "accept-encoding": "br" }, "HEAD");
+    expect(head.headers["content-encoding"]).toBeUndefined();
+    expect(head.headers.vary).toBe("Accept-Encoding");
+  });
+
+  it("cuts a compressed response when the upstream dies, and frees the worker slot", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.write(PAGE);
+      setTimeout(() => res.socket?.destroy(), 10);
+    });
+    const upstream = makeUpstream(await listen(server));
+    upstream.up = true;
+    const port = await listen(createBalancer([upstream]));
+    const outcome = await new Promise<string>((resolve) => {
+      const req = http.get({ host: "127.0.0.1", port, path: "/", agent: false, headers: { "accept-encoding": "br" } }, (res) => {
+        res.on("error", () => resolve("cut"));
+        res.on("aborted", () => resolve("cut"));
+        res.on("end", () => resolve("complete"));
+        res.resume();
+      });
+      req.on("error", () => resolve("cut"));
+    });
+    expect(outcome).toBe("cut");
+    expect(upstream.inflight).toBe(0);
+  });
+
+  it("a client leaving mid-stream cancels the upstream request", async () => {
+    let upstreamClosed: () => void = () => {};
+    const closed = new Promise<void>((resolve) => { upstreamClosed = resolve; });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.write(PAGE);
+      res.on("close", () => upstreamClosed());
+    });
+    const upstream = makeUpstream(await listen(server));
+    upstream.up = true;
+    const port = await listen(createBalancer([upstream]));
+    await new Promise<void>((resolve) => {
+      const req = http.get({ host: "127.0.0.1", port, path: "/", agent: false, headers: { "accept-encoding": "br" } }, (res) => {
+        res.once("data", () => {
+          req.destroy();
+          resolve();
+        });
+      });
+      req.on("error", () => {});
+    });
+    await closed;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(upstream.inflight).toBe(0);
+  });
+
+  it("flushes each upstream chunk so a streamed shell is not held back", async () => {
+    let finish: () => void = () => {};
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html", "cache-control": "no-transform" });
+      res.write("<html><body><div id=shell>loading</div>");
+      finish = () => res.end("<div id=page>done</div></body></html>");
+    });
+    const upstream = makeUpstream(await listen(server));
+    upstream.up = true;
+    const port = await listen(createBalancer([upstream]));
+    const body = await new Promise<string>((resolve, reject) => {
+      const req = http.get({ host: "127.0.0.1", port, path: "/", agent: false, headers: { "accept-encoding": "br" } }, (res) => {
+        const decoder = zlib.createBrotliDecompress();
+        let text = "";
+        decoder.on("data", (chunk: Buffer) => {
+          text += chunk.toString();
+          // The tail is only sent once the shell has been decoded on this side.
+          if (text.includes("id=shell") && !text.includes("id=page")) finish();
+        });
+        decoder.on("end", () => resolve(text));
+        decoder.on("error", reject);
+        res.pipe(decoder);
+      });
+      req.on("error", reject);
+    });
+    expect(body).toBe("<html><body><div id=shell>loading</div><div id=page>done</div></body></html>");
   });
 });
 

@@ -34,6 +34,9 @@ rendering is deployed. No Cloudflare token is stored on the VPS.
     are sent with HTTP 200 and the same `public` Cache-Control. A transient API error would otherwise
     sit at the edge for the whole TTL. `src/app/error.tsx` therefore refreshes itself once per path
     every 30 s, and `movie`/`person` call `notFound()` only on an API 404 (other errors reach `error.tsx`).
+  - `no-transform` also stops Next, Caddy's `encode` and Cloudflare from compressing these documents, so
+    the frontend balancer (`frontend/src/server/cluster.mjs`) sends them br/gzip itself; Cloudflare passes an
+    origin-encoded body through unchanged.
   - A frontend deploy/rollback changes the `/_next/static` hashes, so the cached HTML must be purged.
     No Cloudflare token is kept on the VPS on purpose: `scripts/deploy.sh` and `scripts/rollback.sh`
     print an `ACTION (by hand)` line when `frontend` is involved, and the operator purges hostname

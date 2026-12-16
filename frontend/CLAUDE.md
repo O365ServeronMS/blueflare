@@ -11,7 +11,7 @@ Paths are relative to `frontend/`.
 | --- | --- |
 | `src/app/` | routes: `/`, `/list/[type]`, `/search`, `/movie/[slug]`, `/person/[slug]`, `/login`, `/signup`, `/favorites`, `/history`, `/admin`, `/healthz`; `api/auth/*`, `api/me/*` (account proxy), `api/internal/revalidate` |
 | `src/app/loading.tsx`, `error.tsx`, `not-found.tsx` | streamed shell; error page with one self-retry per path per 30 s; 404 page |
-| `src/server/cluster.mjs` | balancer + `FRONTEND_WORKERS` Next workers; replays revalidation to all of them; answers 404 to any `Next-Action` request (the app has no Server Actions; adding one means removing that guard) |
+| `src/server/cluster.mjs` | balancer + `FRONTEND_WORKERS` Next workers; replays revalidation to all of them; answers 404 to any `Next-Action` request (the app has no Server Actions; adding one means removing that guard); br/gzip-compresses text responses that arrive uncompressed (`no-transform` makes Next, Caddy and Cloudflare skip it) |
 | `src/styles/globals.css` | Tailwind and shared tokens; accent red `#e4312a` |
 | `components/` | shared UI: nav, cards, rails, `Pagination`, `CastStrip`, `MoviePlayer`/`HlsVideo`/`IframePlayerFacade`, `ReviewsSection` (server) + `ReviewList` (client "Xem thêm"), `AuthForm`, `LastWatchedBadge`, `useAccount`, `AdminDashboard`, `TurnstileWidget` |
 | `lib/catalog-server.ts` | cached server API helpers (`"use cache"`, tags), `CatalogHttpError` |

@@ -9,6 +9,7 @@ export interface Upstream {
 }
 
 export function makeUpstream(port: number, host?: string): Upstream;
+export function pickEncoding(acceptEncoding?: string): "br" | "gzip" | null;
 export function pickUpstream(upstreams: Upstream[], start?: number): Upstream | null;
 export function createBalancer(upstreams: Upstream[]): http.Server;
 

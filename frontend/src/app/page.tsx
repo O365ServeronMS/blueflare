@@ -5,7 +5,7 @@ import { toCardViews } from "@/lib/catalog";
 import { getHomeServer } from "@/lib/catalog-server";
 import { readFrontendFeatures } from "@/lib/features";
 
-// Chặn tới khi trang render xong (không loading.tsx): preload ảnh LCP luôn ở <head>, không còn khung xương. Status vẫn 200 (shell layout tĩnh gửi trước): infra/CLOUDFLARE.md.
+// Không có loading.tsx nên trang render chặn (preload ảnh LCP luôn ở <head>, không khung xương); instant = false chỉ tắt kiểm tra instant-navigation. Status vẫn 200: infra/CLOUDFLARE.md.
 export const instant = false;
 
 export const metadata = {

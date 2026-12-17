@@ -44,7 +44,7 @@ test('a finished run writes the table, the failed log (pipes escaped) and the to
     assert.equal(result.status, 1, result.stdout + result.stderr);
     const md = box.read();
     assert.match(md, /^\| Check \| Result \| Time \| Note \|$/m);
-    assert.match(md, /^\| `whitespace` \| PASS \| 0s \|/m);
+    assert.match(md, /^\| `whitespace` \| PASS \| \d+s \|/m);
     assert.match(md, /^\| `coverage` \| \*\*FAIL\*\* \| \d+s \| log below \|$/m);
     assert.match(md, /^\| `shell` \| SKIP \| {2}\| no shell script changes \|$/m);
     assert.match(md, /<summary><code>coverage<\/code> failed: last 30 log lines<\/summary>/);
@@ -72,7 +72,7 @@ test('a step timeout still leaves the table, naming the check that was running',
     process.kill(child.pid, 'SIGKILL');
     await exited;
     const md = box.read();
-    assert.match(md, /^\| `whitespace` \| PASS \| 0s \|/m, md);
+    assert.match(md, /^\| `whitespace` \| PASS \| \d+s \|/m, md);
     assert.match(md, /^\| `coverage` \| \*\*RUNNING\*\* \|/m, md);
     assert.doesNotMatch(md, /passed, .* failed/);
   } finally {

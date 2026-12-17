@@ -118,7 +118,8 @@ export async function control(path: string, body?: unknown) {
   return json;
 }
 
-/** Wait until the streamed page replaced the loading.tsx skeleton (aria-busy). */
+/** Wait until no streamed skeleton (aria-busy) is left in <main>. No route has a loading.tsx since
+ * the pages set `instant = false`; kept as a guard for in-page Suspense fallbacks. */
 export async function streamed(page: Page) {
   await expect(page.locator('main [aria-busy="true"]')).toHaveCount(0, { timeout: 15_000 });
 }

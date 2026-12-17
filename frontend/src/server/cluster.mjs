@@ -65,8 +65,8 @@ function compressedHeaders(headers, encoding) {
   return out;
 }
 
-// Flush after every upstream chunk: the root loading.tsx streams the shell
-// first, and a compressor that buffers would hold it back until the page ends.
+// Flush after every upstream chunk: the prerendered static shell (root layout)
+// streams first, and a compressor that buffers would hold it back until the page ends.
 function pipeCompressed(proxyRes, res, encoding) {
   const encoder = createEncoder(encoding);
   const flushKind = encoding === "br" ? zlib.constants.BROTLI_OPERATION_FLUSH : zlib.constants.Z_SYNC_FLUSH;

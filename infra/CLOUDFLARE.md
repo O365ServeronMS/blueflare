@@ -20,7 +20,8 @@ No Cloudflare token is stored on the VPS.
   must honour the origin's Cache-Control there (Cache Rule "eligible for cache, use origin TTL"); with
   plain Standard cache level HTML is never stored (`CF-Cache-Status: DYNAMIC`). After a sync the edge
   copy lags up to about a minute: the sync revalidates Next tags at the origin but does not purge the edge.
-  - Why the TTL is short: the root `loading.tsx` streams the shell first, so `notFound()` and `error.tsx`
+  - Why the TTL is short: the prerendered root-layout shell streams first (the pages set
+    `instant = false` and have no `loading.tsx`, which does not change this), so `notFound()` and `error.tsx`
     go out as HTTP 200 with the same `public` Cache-Control, and a transient API error would sit at the
     edge for the whole TTL. Hence `src/app/error.tsx` refreshes itself once per path every 30 s, and
     `movie`/`person` call `notFound()` only on an API 404.

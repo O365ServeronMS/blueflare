@@ -18,6 +18,9 @@ import { ScoreBadges } from "@/components/ScoreBadges";
 import type { MovieCard } from "@/lib/types";
 import { heroImage } from "@/lib/hero-image";
 
+// Chặn tới khi trang render xong (không shell loading): LCP mobile không bị khung xương che, và notFound() trả 404 thật.
+export const instant = false;
+
 type Params = Promise<{ slug: string }>;
 type SearchParams = Promise<Record<string, string | string[] | undefined>>;
 

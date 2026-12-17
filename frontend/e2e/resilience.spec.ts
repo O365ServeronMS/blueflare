@@ -10,7 +10,8 @@ test("an unknown movie or person renders the not-found page", async ({ page }) =
     const response = await page.goto(path);
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Không tìm thấy trang.");
     await expect(page.getByText("Không tải được danh mục phim.")).toHaveCount(0);
-    // HTTP status: loading.tsx streams the shell before notFound() runs, so the document is a 200
+    // HTTP status: the prerendered layout shell streams before notFound() runs (no loading.tsx since
+    // `instant = false`, but the shell still commits the status), so the document is a 200
     // ("soft 404"); Next marks it noindex instead. Reported, not asserted as 404 (see report).
     expect([200, 404], path).toContain(response?.status());
     expect(await page.locator('meta[name="robots"][content*="noindex"]').count(), `${path} is noindex`).toBeGreaterThan(0);

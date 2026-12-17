@@ -5,6 +5,9 @@ import { toCardViews } from "@/lib/catalog";
 import { getHomeServer } from "@/lib/catalog-server";
 import { readFrontendFeatures } from "@/lib/features";
 
+// Chặn tới khi trang render xong (không shell loading): LCP mobile không bị khung xương che, và notFound() trả 404 thật.
+export const instant = false;
+
 export const metadata = {
   title: "Blueflare — Xem phim online",
   description: "Khám phá phim lẻ, phim bộ, TV Shows và hoạt hình trên Blueflare."

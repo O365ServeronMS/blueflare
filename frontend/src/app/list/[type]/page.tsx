@@ -6,6 +6,9 @@ import { Pagination } from "@/components/Pagination";
 import { getListServer } from "@/lib/catalog-server";
 import { createReturnToPath, listPageHref, listSortFromQuery, normalizePage } from "@/lib/navigation";
 
+// Chặn tới khi trang render xong (không shell loading): LCP mobile không bị khung xương che, và notFound() trả 404 thật.
+export const instant = false;
+
 type Params = Promise<{ type: string }>;
 type SearchParams = Promise<Record<string, string | string[] | undefined>>;
 

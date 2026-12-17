@@ -127,7 +127,7 @@ test.describe("list", () => {
       await expect(page.getByRole("heading", { level: 1 }), type).toHaveText("Không tìm thấy trang.");
       await expect(page.getByText("Không tải được danh mục phim.")).toHaveCount(0);
       await expect(page.getByRole("region", { name: "Danh sách phim" })).toHaveCount(0);
-      // Soft 404 like an unknown movie (loading.tsx streams first): 200 or 404, always noindex.
+      // Soft 404 like an unknown movie (the static layout shell streams first): 200 or 404, always noindex.
       expect([200, 404], type).toContain(response?.status());
       expect(await page.locator('meta[name="robots"][content*="noindex"]').count(), `${type} is noindex`).toBeGreaterThan(0);
     }

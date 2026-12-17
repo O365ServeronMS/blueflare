@@ -10,7 +10,7 @@ Paths are relative to `frontend/`.
 | Path | Role |
 | --- | --- |
 | `src/app/` | routes: `/`, `/list/[type]`, `/search`, `/movie/[slug]`, `/person/[slug]`, `/login`, `/signup`, `/favorites`, `/history`, `/admin`, `/healthz`; `api/auth/*`, `api/me/*` (account proxy), `api/internal/revalidate` |
-| `src/app/loading.tsx`, `error.tsx`, `not-found.tsx` | streamed shell; error page with one self-retry per path per 30 s; 404 page |
+| `src/app/error.tsx`, `not-found.tsx` | error page with one self-retry per path per 30 s; 404 page |
 | `src/server/cluster.mjs` | balancer + `FRONTEND_WORKERS` Next workers; replays revalidation to all of them (503 while one restarts); answers 404 to any `Next-Action` request (no Server Actions exist; adding one means removing that guard); br/gzip-compresses text responses that arrive uncompressed (`no-transform` makes Next, Caddy and Cloudflare skip it); serves the q11 `.br` the Docker build writes beside `/_next/static` JS/CSS (`scripts/precompress-static.mjs`) |
 | `src/styles/globals.css` | Tailwind and shared tokens |
 | `components/` | shared UI: nav, cards, rails (`SectionRow`), `Pagination`, `CastStrip`, `MoviePlayer`/`HlsVideo`/`IframePlayerFacade`, `ReviewsSection` (server) + `ReviewList` (client), `AuthForm`, `LastWatchedBadge`, `useAccount`, `AdminDashboard`, `TurnstileWidget` |

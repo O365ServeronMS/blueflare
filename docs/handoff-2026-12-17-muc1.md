@@ -32,7 +32,7 @@ Lý do status không đổi: với `cacheComponents`, `list`/`movie`/`person` v�
 `instant = false` không tắt shell đó. Vì vậy invariant "Public HTML is HTTP 200…" trong `CLAUDE.md` gốc vẫn đúng.
 Check 9 (soft 404) của `prod-tester` cũng không cần sửa.
 
-**Thay đổi SEO cần người duyệt:** khi API lỗi, HTML thô giờ có `<meta name="robots" content="noindex">`.
+**Thay đổi SEO, người dùng ĐÃ CHẤP NHẬN (2026-12-17):** khi API lỗi, HTML thô giờ có `<meta name="robots" content="noindex">`.
 Lỗi lọt lên root vì không còn boundary `loading.tsx`. Nếu Googlebot crawl đúng lúc API lỗi, trang có thể tạm
 rớt index, trong khi bản cũ để trang lỗi indexable. Cloudflare vẫn cache 200 đó tối đa 60 s, như trước.
 Cloudflare không cache 5xx vì không có 5xx nào được trả.
@@ -69,8 +69,9 @@ blueflare-handoff-latest, ~/.claude/reports/blueflare/handoff-2026-12-17.md (m�
    từ nhánh này (chặn api để có CatalogHttpError). Đọc header Cache-Control và CF-Cache-Status.
 3. Lighthouse 12.8.2 xen kẽ image prod hiện tại vs bản mới: mobile 8 + desktop 3 vòng,
    `/`, `/list/phim-le`, `/movie/<slug thật>`. Báo số.
-4. Báo tôi việc noindex khi lỗi API và số Lighthouse; CHỜ tôi duyệt.
-5. Sau khi tôi duyệt: scripts/verify.sh --changed, scripts/e2e.sh, agent advisor. Xanh thì merge vào main,
+4. Việc noindex khi lỗi API: tôi đã chấp nhận. Báo số Lighthouse; nếu có hành vi người dùng/SEO
+   đổi ngoài những gì file này ghi, CHỜ tôi duyệt.
+5. Rồi: scripts/verify.sh --changed, scripts/e2e.sh, agent advisor. Xanh thì merge vào main,
    push, scripts/deploy.sh frontend, prod-tester quick, Lighthouse production (median 6, mobile+desktop),
    nhắc tôi purge Cloudflare. Xoá file handoff này khi xong.
 

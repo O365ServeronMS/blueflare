@@ -66,6 +66,9 @@ Page gutters run from 16px on mobile to 4vw on desktop; the canvas is full-width
   `loading="eager"` and `fetchpriority="high"` (`components/HeroSlider.tsx`), as are the movie backdrop
   and the first two `/list` posters (a phone's top row); other hero candidates mount only when active;
   all other cards and recommendations use `loading="lazy"`, `decoding="async"`.
+- Home rails after the first section render their cards only near the viewport (`SectionRow`
+  `deferCards`, 400 px ahead): React hydrates every server-rendered element, so unseen cards cost main
+  thread before the page is usable. Heading links stay in the server HTML; placeholders keep the card box.
 - Below `md` the hero and movie backdrop show the portrait poster (`/i/m/`), above it the landscape
   frame: a phone's box is portrait and height-bound, so the pixel density is the same at half the bytes.
 - No broad preload, route prefetch, video preload (direct video preloads `metadata` only), new UI

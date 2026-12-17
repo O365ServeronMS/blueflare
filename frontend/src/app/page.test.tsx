@@ -101,6 +101,8 @@ describe("home page props", () => {
     rails.forEach((rail, index) => {
       expect(rail.props.items).toEqual(toCardViews(sources[index].items.map(normalizeCard), rail.props.itemLimit as number));
     });
+    // The trending rail and the first section fill the first screens; the three after defer their cards.
+    expect(findAll(tree, SectionRow).map((rail) => Boolean(rail.props.deferCards))).toEqual([false, false, true, true, true]);
     const card = (rails[1].props.items as Record<string, unknown>[])[0];
     for (const dropped of ["originName", "content", "tmdb", "imdb", "lang", "type", "status", "time", "country", "category", "tmdbRating"]) {
       expect(card).not.toHaveProperty(dropped);

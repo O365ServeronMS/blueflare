@@ -53,6 +53,9 @@ export default async function HomePage() {
               items={toCardViews(section.items, itemLimit)}
               returnTo="/"
               spotlight={index === 0 && !heroItems.length}
+              // Only the hero, the trending rail and this first section fill the
+              // first screens; the rails after it render their cards near the viewport.
+              deferCards={index > 0}
               itemLimit={itemLimit}
               slideDurationMs={features.railSlideDurationMs}
             />

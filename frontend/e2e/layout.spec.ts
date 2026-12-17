@@ -161,3 +161,34 @@ test("images keep their aspect box and the list does not shift while they load",
   expect(await eager.evaluateAll((images) => images.map((img) => img.getAttribute("fetchpriority")))).toEqual(["high", "high"]);
   expect(await page.locator(".bf-poster-frame img").nth(2).getAttribute("loading")).toBe("lazy");
 });
+
+test("home: the last rails render their cards near the viewport, keep their links and shift nothing", async ({ page, request }) => {
+  // Server HTML: every rail heading (with its link) is there; the deferred rails send placeholders, not cards.
+  const html = await (await request.get("/")).text();
+  expect(html.match(/class="bf-card-placeholder"/g)?.length ?? 0).toBeGreaterThan(0);
+  for (const href of ["/list/phim-le", "/list/phim-bo", "/list/hoat-hinh"]) {
+    expect(html, `rail heading link ${href}`).toMatch(new RegExp(`<a href="${href}"[^>]*><h2 id="rail-`));
+  }
+
+  await page.addInitScript(() => {
+    (window as unknown as { __cls: number }).__cls = 0;
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries() as Array<PerformanceEntry & { value: number; hadRecentInput: boolean }>) {
+        if (!entry.hadRecentInput) (window as unknown as { __cls: number }).__cls += entry.value;
+      }
+    }).observe({ type: "layout-shift", buffered: true });
+  });
+  await gotoSettled(page, "/");
+  const last = page.locator("section[aria-labelledby^='rail-']").last();
+  await expect(last.locator(".bf-card-placeholder").first()).toBeAttached();
+  await expect(last.locator("a.bf-media-card")).toHaveCount(0);
+
+  // Scroll down step by step like a reader; each rail swaps in its cards before it is on screen.
+  for (let y = 0; y < 4000; y += 300) {
+    await page.evaluate((top) => window.scrollTo(0, top), y);
+    await page.waitForTimeout(50);
+  }
+  await expect(page.locator(".bf-card-placeholder")).toHaveCount(0);
+  expect(await last.locator("a.bf-media-card").count()).toBeGreaterThan(0);
+  expect(await page.evaluate(() => (window as unknown as { __cls: number }).__cls)).toBeLessThan(0.01);
+});

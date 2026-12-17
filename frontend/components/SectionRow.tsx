@@ -1,10 +1,16 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { CardView } from "@/lib/types";
 import { getRailSlideTarget, type RailDirection } from "@/lib/rail-motion";
 import { MovieCard } from "@/components/MovieCard";
+
+// A deferred rail renders its cards once it comes this close to the viewport.
+// The home page's deferred rails start ~560-580 px below the first screen on
+// phone and desktop, so 400 px keeps them out of the initial render (and out
+// of hydration) yet renders each one well before a scrolling user reaches it.
+export const DEFERRED_RAIL_ROOT_MARGIN = "400px 0px";
 
 function easeOutCubic(progress: number) {
   return 1 - Math.pow(1 - progress, 3);
@@ -18,7 +24,8 @@ export function SectionRow({
   spotlight = false,
   itemLimit = 16,
   ranked = false,
-  slideDurationMs = 300
+  slideDurationMs = 300,
+  deferCards = false
 }: {
   title: string;
   href?: string;
@@ -29,11 +36,36 @@ export function SectionRow({
   itemLimit?: number;
   ranked?: boolean;
   slideDurationMs?: number;
+  /**
+   * Below-the-fold rails: the heading (and its link) render at once, the cards
+   * only near the viewport. React hydrates every element the server sent, so
+   * cards nobody sees yet are pure main-thread cost before the page is usable.
+   * Until then each slot is a box of the card's exact height, so nothing moves.
+   */
+  deferCards?: boolean;
 }) {
   const trackRef = useRef<HTMLDivElement>(null);
   const animationFrameRef = useRef<number | null>(null);
   const animationTargetRef = useRef<number | null>(null);
   const animatedTrackRef = useRef<HTMLDivElement | null>(null);
+  const sectionRef = useRef<HTMLElement>(null);
+  const [cardsReady, setCardsReady] = useState(!deferCards);
+
+  useEffect(() => {
+    if (cardsReady) return;
+    const section = sectionRef.current;
+    if (!section || typeof IntersectionObserver !== "function") {
+      setCardsReady(true);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      setCardsReady(true);
+    }, { rootMargin: DEFERRED_RAIL_ROOT_MARGIN });
+    observer.observe(section);
+    return () => observer.disconnect();
+  }, [cardsReady]);
 
   useEffect(() => () => {
     if (animationFrameRef.current !== null) window.cancelAnimationFrame(animationFrameRef.current);
@@ -107,7 +139,7 @@ export function SectionRow({
   }
 
   return (
-    <section className={spotlight ? "relative z-20 mt-6 pb-3 md:-mt-20" : "relative mt-7 pb-3 md:mt-10"} aria-labelledby={`rail-${title.replace(/\s+/g, "-").toLowerCase()}`}>
+    <section ref={sectionRef} className={spotlight ? "relative z-20 mt-6 pb-3 md:-mt-20" : "relative mt-7 pb-3 md:mt-10"} aria-labelledby={`rail-${title.replace(/\s+/g, "-").toLowerCase()}`}>
       <div className="bf-content-width bf-page-gutter mb-3 flex items-end justify-between gap-4">
         {href ? (
           <a href={href} className="group inline-flex min-w-0 items-center gap-2">
@@ -142,7 +174,16 @@ export function SectionRow({
       >
         {items.slice(0, itemLimit).map((movie, index) => (
           <div key={movie.slug} className="w-[32vw] min-w-[124px] max-w-[190px] shrink-0 snap-start sm:w-[22vw] lg:w-[13vw]">
-            <MovieCard movie={movie} compact returnTo={returnTo} rank={ranked ? index + 1 : undefined} />
+            {cardsReady ? (
+              <MovieCard movie={movie} compact returnTo={returnTo} rank={ranked ? index + 1 : undefined} />
+            ) : (
+              // Same boxes as a compact poster MovieCard: 2:3 frame, one title line, the fixed-height meta row.
+              <div className="bf-card-placeholder" aria-hidden="true">
+                <div className="aspect-[2/3] rounded bg-graphite" />
+                <div className="mt-2 text-control font-medium">&nbsp;</div>
+                <div className="bf-card-meta" />
+              </div>
+            )}
           </div>
         ))}
       </div>

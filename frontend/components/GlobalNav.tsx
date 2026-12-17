@@ -8,7 +8,6 @@ import { BlueflareIcon } from "@/components/logo/BlueflareIcon";
 import { BlueflareWordmark } from "@/components/logo/BlueflareWordmark";
 import { useAccountDetails } from "@/components/useAccount";
 import { createReturnToPath, getActiveNavKey } from "@/lib/navigation";
-import { cn } from "@/lib/utils";
 
 const primaryItems = [
   { key: "home", href: "/", label: "Trang chủ" },
@@ -128,10 +127,11 @@ export function GlobalNav({ featureSearch = true, featureLocalLibrary = true }: 
               key={item.key}
               href={item.href}
               aria-current={activeKey === item.key ? "page" : undefined}
-              className={cn(
-                "relative py-5 text-control font-medium text-silver transition-colors hover:text-chalk-white",
-                activeKey === item.key && "text-chalk-white after:absolute after:inset-x-0 after:bottom-3 after:h-0.5 after:bg-netflix-red"
-              )}
+              // No size utility: the old twMerge call dropped `text-control` (it reads
+              // `text-silver` as the same group), and this keeps the shipped look.
+              className={activeKey === item.key
+                ? "relative py-5 font-medium text-chalk-white transition-colors after:absolute after:inset-x-0 after:bottom-3 after:h-0.5 after:bg-netflix-red"
+                : "relative py-5 font-medium text-silver transition-colors hover:text-chalk-white"}
             >
               {item.label}
             </a>
@@ -226,10 +226,7 @@ export function GlobalNav({ featureSearch = true, featureLocalLibrary = true }: 
                 href={item.href}
                 onClick={closePanels}
                 aria-current={activeKey === item.key ? "page" : undefined}
-                className={cn(
-                  "border-b border-white/10 py-3.5 text-body font-medium text-silver",
-                  activeKey === item.key && "text-chalk-white"
-                )}
+                className={`border-b border-white/10 py-3.5 font-medium ${activeKey === item.key ? "text-chalk-white" : "text-silver"}`}
               >
                 {item.label}
               </a>

@@ -235,6 +235,14 @@ button, a { -webkit-tap-highlight-color: transparent; }
   contain-intrinsic-size: auto 300px;
 }
 
+/* Ô giữ chỗ của rail hoãn render (SectionRow `deferCards`): cùng hộp với thẻ
+   thật — kể cả chiều cao giả định khi nằm ngoài màn hình — để hàng thẻ không
+   đổi chiều cao lúc thẻ thật thay vào. */
+.bf-card-placeholder {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 300px;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .bf-media-card:hover,
   .bf-media-card:focus-within { z-index: 20; transform: scale(1.045); }

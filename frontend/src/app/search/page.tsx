@@ -5,7 +5,7 @@ import { Pagination } from "@/components/Pagination";
 import { searchServer } from "@/lib/catalog-server";
 import { createReturnToPath, hrefWithPage, normalizePage } from "@/lib/navigation";
 
-// Chặn tới khi trang render xong (không shell loading): LCP mobile không bị khung xương che, và notFound() trả 404 thật.
+// Chặn tới khi trang render xong (không loading.tsx): preload ảnh LCP luôn ở <head>, không còn khung xương. Status vẫn 200 (shell layout tĩnh gửi trước): infra/CLOUDFLARE.md.
 export const instant = false;
 
 type SearchParams = Promise<Record<string, string | string[] | undefined>>;

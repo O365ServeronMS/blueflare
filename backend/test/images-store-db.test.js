@@ -271,6 +271,28 @@ dbTest('a file unlinked after open still streams all its bytes', async () => {
   assert.deepEqual(fake.calls({ prefix: '/img/' }), [], 'served from the open handle');
 });
 
+dbTest('a client gone before the body closes the file handle instead of leaving it to GC (Node 26 crash)', async () => {
+  const id = await addAsset(fake.imageBaseUrl + '/thumb-07.jpg');
+  assert.equal((await get('/i/m/' + id + '.webp')).status, 200);
+  const file = path.join(cacheDir, 'm', id.slice(0, 2), id + '.webp');
+  const { Writable } = await import('node:stream');
+  for (const method of ['GET', 'HEAD']) {
+    const handles = [];
+    const response = new Writable({ write(chunk, encoding, callback) { callback(); } });
+    response.writeHead = () => response;
+    response.destroy(); // the socket closed while the asset row and the file were looked up
+    const handled = await withFsHook('open', (original) => async (target, ...rest) => {
+      const handle = await original(target, ...rest);
+      if (target === file) handles.push(handle);
+      return handle;
+    }, () => images.serveSignedImage({ method, headers: {} }, response, '/i/m/' + id + '.webp', new URLSearchParams()));
+    assert.equal(handled, true, method);
+    assert.equal(handles.length, 1, method + ' opened the cached file');
+    for (let i = 0; i < 50 && handles[0].fd !== -1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(handles[0].fd, -1, method + ' closed the handle explicitly');
+  }
+});
+
 dbTest('concurrent misses for one asset fetch the source once', async () => {
   fake.reset(); // reset() also restores the default routes, so it goes before setRoute
   fake.setRoute('GET', '/img/slow.jpg', (request, response) => new Promise((resolve) => {

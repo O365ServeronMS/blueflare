@@ -158,6 +158,13 @@ async function sendCached(request, response, handle, etag) {
     else response.writeHead(200, cachedHeaders(size, etag)).end();
     return;
   }
+  // A client gone during the lookups: pipeline() throws (ERR_STREAM_UNABLE_TO_PIPE) before it takes
+  // the read stream, and a FileHandle left to GC is a fatal ERR_INVALID_STATE on Node 26
+  // (api restart 2026-12-17). Nothing awaits between this check and pipeline().
+  if (response.destroyed) {
+    await handle.close().catch(() => {});
+    return;
+  }
   response.writeHead(200, cachedHeaders(size, etag));
   pipeline(handle.createReadStream(), response, () => {});
 }

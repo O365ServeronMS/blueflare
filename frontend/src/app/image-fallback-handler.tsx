@@ -20,8 +20,11 @@ export function ImageFallbackHandler() {
         tried = new Set<string>();
         attempted.set(image, tried);
       }
+      // With a srcset (hero/backdrop art direction) the failed request is
+      // currentSrc and `src` may be a candidate never fetched, so only an image
+      // without one counts its `src` as attempted.
       if (image.currentSrc) tried.add(image.currentSrc);
-      if (image.src) tried.add(absoluteImageUrl(image.src, window.location.href));
+      if (image.src && (!image.currentSrc || !image.hasAttribute("srcset"))) tried.add(absoluteImageUrl(image.src, window.location.href));
 
       const next = nextImageFallback(
         [image.dataset.fallbackSrc, image.dataset.originalSrc, image.dataset.placeholderSrc],

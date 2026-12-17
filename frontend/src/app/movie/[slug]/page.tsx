@@ -16,6 +16,7 @@ import { fallbackReturnToForSource, hrefWithReturnTo, inferNavSourceFromMovie, r
 import { getDisplayRating, stripHtml } from "@/lib/utils";
 import { ScoreBadges } from "@/components/ScoreBadges";
 import type { MovieCard } from "@/lib/types";
+import { heroImage } from "@/lib/hero-image";
 
 type Params = Promise<{ slug: string }>;
 type SearchParams = Promise<Record<string, string | string[] | undefined>>;
@@ -99,13 +100,14 @@ export default async function MoviePage({ params, searchParams }: { params: Para
   const returnTo = returnToFromSearchParams(urlParams) || fallbackReturnToForSource(navSource);
   const movieCard = toMovieCard(movie);
   const displayRating = getDisplayRating(movie);
+  const backdrop = heroImage(movie);
   const playerHref = hrefWithReturnTo(`/movie/${movie.slug}?server=${serverIndex}&ep=${encodeURIComponent(activeEpisodeKey)}&play=1#player`, returnTo, navSource);
 
 
   return (
     <article className="pb-10">
       <section className="bf-detail-shell relative min-h-[74vh] overflow-hidden bg-deep-space md:min-h-[78vh]">
-        {movie.poster || movie.thumb ? <img src={movie.poster || movie.thumb} alt="" width={1280} height={720} loading="eager" fetchPriority="high" decoding="async" className="absolute inset-0 h-full w-full object-cover" /> : null}
+        {backdrop.src ? <img src={backdrop.src} srcSet={backdrop.srcSet} sizes={backdrop.sizes} alt="" width={1280} height={720} loading="eager" fetchPriority="high" decoding="async" className="absolute inset-0 h-full w-full object-cover" /> : null}
         <div className="bf-detail-overlay absolute inset-0" />
         <div className="bf-detail-content bf-content-width bf-page-gutter relative z-10 flex min-h-[74vh] flex-col justify-end pb-16 pt-24 md:min-h-[78vh] md:pb-24">
           <div className="max-w-[42rem]">

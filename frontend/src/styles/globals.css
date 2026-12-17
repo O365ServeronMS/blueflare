@@ -325,9 +325,9 @@ button, a { -webkit-tap-highlight-color: transparent; }
 .movie-synopsis-icon { transition: transform var(--bf-motion-fast) ease; }
 .movie-synopsis.is-expanded .movie-synopsis-icon { transform: rotate(180deg); }
 
-/* Hai lớp ảnh chồng nhau cho hero. `:only-child` giữ khung hình đầu tiên hiện
-   ngay ở opacity 1 — nếu để nó fade vào thì LCP bị tính trễ đúng bằng thời
-   lượng transition. */
+/* Hai lớp ảnh chồng nhau cho hero. Ảnh đầu tiên được SSR sẵn với `is-active`
+   nên hiện ngay ở opacity 1, không chạy transition (transition chỉ chạy khi
+   class đổi sau lần style đầu), và LCP không bị trễ. */
 .bf-hero-layer {
   position: absolute;
   inset: 0;
@@ -339,7 +339,6 @@ button, a { -webkit-tap-highlight-color: transparent; }
   transition: opacity 600ms ease;
 }
 .bf-hero-layer.is-active { opacity: 1; }
-.bf-hero-layer:only-child { opacity: 1; transition: none; }
 
 @media (prefers-reduced-motion: reduce) {
   .bf-hero-layer { transition: none; }

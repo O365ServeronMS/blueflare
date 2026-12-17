@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Be_Vietnam_Pro } from "next/font/google";
+import localFont from "next/font/local";
 import { GlobalNav } from "@/components/GlobalNav";
 import { ScoreIconSprite } from "@/components/ScoreBadges";
 import { ImageFallbackHandler } from "@/src/app/image-fallback-handler";
@@ -8,11 +8,19 @@ import "@/src/styles/globals.css";
 
 // Be Vietnam Pro: dấu thanh tiếng Việt được vẽ chủ đích thay vì chắp thêm, quan
 // trọng với giao diện toàn tiếng Việt có nhiều tiêu đề nén chặt. Không phải
-// variable font nên weight phải liệt kê tường minh — 900 là bắt buộc, thiếu nó
-// thì numeral Top-10 và H1 hero bị trình duyệt tổng hợp faux-bold.
-const bodyFont = Be_Vietnam_Pro({
-  subsets: ["latin", "vietnamese"],
-  weight: ["400", "500", "700", "900"],
+// variable font nên mỗi weight là một file — 900 là bắt buộc, thiếu nó thì
+// numeral Top-10 và H1 hero bị trình duyệt tổng hợp faux-bold.
+// Tự subset (scripts/subset-fonts.sh): mỗi weight một file chứa Latin, Latin
+// Extended-A và đủ chữ Việt. Bản Google chia 3 file/weight và đặt đ ă ơ ư ĩ ũ
+// trong latin-ext — file next/font không preload, nên các chữ này tới muộn và
+// nháy font; 12 file ~100 KB thành 4 file ~75 KB, cả 4 đều preload.
+const bodyFont = localFont({
+  src: [
+    { path: "../styles/fonts/BeVietnamPro-Regular.woff2", weight: "400", style: "normal" },
+    { path: "../styles/fonts/BeVietnamPro-Medium.woff2", weight: "500", style: "normal" },
+    { path: "../styles/fonts/BeVietnamPro-Bold.woff2", weight: "700", style: "normal" },
+    { path: "../styles/fonts/BeVietnamPro-Black.woff2", weight: "900", style: "normal" }
+  ],
   variable: "--font-bf",
   display: "swap"
 });

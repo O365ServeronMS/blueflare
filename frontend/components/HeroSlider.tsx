@@ -7,6 +7,7 @@ import { useFavoriteToggle } from "@/components/LocalMovieActions";
 import type { MovieCard } from "@/lib/types";
 import { hrefWithReturnTo } from "@/lib/navigation";
 import { getDisplayRating } from "@/lib/utils";
+import { heroImage, preloadHeroImage, type HeroImage } from "@/lib/hero-image";
 import { ScoreBadges } from "@/components/ScoreBadges";
 
 const SLIDE_INTERVAL_MS = 7000;
@@ -29,14 +30,6 @@ const EMPTY_MOVIE: MovieCard = { name: "", slug: "", poster: "", thumb: "" };
 
 function prefersReducedMotion() {
   return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
-
-function preloadImage(src: string): Promise<void> {
-  const image = new Image();
-  image.decoding = "async";
-  image.src = src;
-  // A broken image still advances; the global fallback handler swaps its src.
-  return image.decode().catch(() => undefined);
 }
 
 /**
@@ -109,11 +102,11 @@ export function HeroSlider({ items }: { items: MovieCard[] }) {
   // Khởi tạo lười từ slides[0]: đó luôn là slide hiển thị ở lần render đầu
   // (activeSlug bắt đầu là null nên visibleIndex rơi về 0). Nếu để mảng rỗng
   // và chỉ nạp qua effect, SSR sẽ không in ảnh nào — mất hẳn ảnh eager cho LCP.
-  const [imageStack, setImageStack] = useState<string[]>(() => {
+  const [imageStack, setImageStack] = useState<HeroImage[]>(() => {
     const first = slides[0];
     if (!first) return [];
-    const src = first.poster || first.thumb;
-    return src ? [src] : [];
+    const image = heroImage(first);
+    return image.src ? [image] : [];
   });
   const touchStart = useRef<{ x: number; y: number } | null>(null);
   const shellRef = useRef<HTMLElement>(null);
@@ -148,7 +141,7 @@ export function HeroSlider({ items }: { items: MovieCard[] }) {
     let giveUpTimer: number | undefined;
     const preloadTimer = window.setTimeout(() => {
       giveUpTimer = window.setTimeout(ready, PRELOAD_LEAD_MS + PRELOAD_MAX_WAIT_MS);
-      void preloadImage(next.poster || next.thumb).then(ready);
+      void preloadHeroImage(heroImage(next)).then(ready);
     }, SLIDE_INTERVAL_MS - PRELOAD_LEAD_MS);
     const advanceTimer = window.setTimeout(() => {
       due = true;
@@ -165,18 +158,18 @@ export function HeroSlider({ items }: { items: MovieCard[] }) {
   const active = slides[visibleIndex];
   // `active` là undefined khi slides rỗng, nên phải guard: dòng này chạy trước
   // early return để effect crossfade bên dưới đọc được.
-  const heroImage = active ? active.poster || active.thumb : "";
+  const activeImage = useMemo(() => (active ? heroImage(active) : null), [active]);
 
   // Giữ ảnh đang đi ra thêm một nhịp để lần đổi slide đọc ra là hoà hình chứ
   // không phải nháy đen. Tối đa 2 lớp cùng lúc.
   useEffect(() => {
-    if (!heroImage) return;
+    if (!activeImage?.src) return;
     setImageStack((current) => {
       const top = current[current.length - 1];
-      if (top === heroImage) return current;
-      return top ? [top, heroImage] : [heroImage];
+      if (top?.src === activeImage.src) return current;
+      return top ? [top, activeImage] : [activeImage];
     });
-  }, [heroImage]);
+  }, [activeImage]);
 
   const { isFavorite, toggle: toggleFavorite } = useFavoriteToggle(active || EMPTY_MOVIE);
 
@@ -228,10 +221,12 @@ export function HeroSlider({ items }: { items: MovieCard[] }) {
       aria-roledescription="carousel"
       aria-label="Nội dung nổi bật"
     >
-      {imageStack.map((src, index) => (
+      {imageStack.map((image, index) => (
         <img
-          key={src}
-          src={src}
+          key={image.src}
+          src={image.src}
+          srcSet={image.srcSet}
+          sizes={image.sizes}
           alt=""
           width={1280}
           height={720}
@@ -241,7 +236,7 @@ export function HeroSlider({ items }: { items: MovieCard[] }) {
           className={index === imageStack.length - 1 ? "bf-hero-layer is-active" : "bf-hero-layer"}
           data-movie-poster
           data-fallback-src={active.thumb || undefined}
-          data-original-src={src}
+          data-original-src={image.src}
           data-placeholder-src="/image-placeholder.svg"
         />
       ))}

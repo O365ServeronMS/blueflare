@@ -36,6 +36,27 @@ describe("ImageFallbackHandler", () => {
     expect(img.hasAttribute("srcset")).toBe(false);
   });
 
+  test("a hero whose srcset picked the portrait candidate still tries the landscape src", () => {
+    render(<ImageFallbackHandler />);
+    const img = poster({
+      "data-movie-poster": "",
+      src: LANDSCAPE,
+      srcset: `${PORTRAIT} 480w, ${LANDSCAPE} 1280w`,
+      sizes: "(max-width: 767px) 100px, 100vw",
+      "data-fallback-src": PORTRAIT,
+      "data-original-src": LANDSCAPE,
+      "data-placeholder-src": "/image-placeholder.svg",
+    });
+    // jsdom does no srcset selection; a phone would have fetched the portrait.
+    Object.defineProperty(img, "currentSrc", { configurable: true, get: () => PORTRAIT });
+    fail(img);
+    expect(img.src).toBe(LANDSCAPE);
+    expect(img.hasAttribute("srcset")).toBe(false);
+    Object.defineProperty(img, "currentSrc", { configurable: true, get: () => img.src });
+    fail(img);
+    expect(img.src).toBe(PLACEHOLDER);
+  });
+
   test("ignores images that are not movie posters", () => {
     render(<ImageFallbackHandler />);
     const img = poster({ src: PORTRAIT, "data-fallback-src": LANDSCAPE });

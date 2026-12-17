@@ -5,7 +5,7 @@ RUN npm ci
 
 FROM deps AS builder
 COPY . .
-RUN npm run build
+RUN npm run build && node scripts/precompress-static.mjs .next/static
 
 FROM node:26.13.1-bookworm-slim AS runner
 # Dockhand on the host keeps images with this label when it prunes unused images, so the

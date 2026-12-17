@@ -1,5 +1,7 @@
 import http from "node:http";
 import zlib from "node:zlib";
+import fs from "node:fs";
+import nodePath from "node:path";
 import { fork } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
@@ -8,6 +10,8 @@ const MAX_REVALIDATE_BODY = 64 * 1024;
 const HOP_BY_HOP = ["connection", "keep-alive", "proxy-connection", "upgrade"];
 const COMPRESSIBLE_TYPE = /^(text\/|application\/(json|javascript|manifest\+json|xml)|image\/svg\+xml)/i;
 const MIN_COMPRESS_BYTES = 1024;
+const STATIC_PREFIX = "/_next/static/";
+const STATIC_TYPES = { ".js": "application/javascript; charset=UTF-8", ".css": "text/css; charset=UTF-8" };
 
 // Pages carry `Cache-Control: no-transform` (next.config.ts) so Cloudflare
 // never rewrites them, and that same directive makes Next's gzip, Caddy's
@@ -77,6 +81,65 @@ function pipeCompressed(proxyRes, res, encoding) {
   });
   proxyRes.on("end", () => encoder.end());
   return encoder;
+}
+
+// `/_next/static` is immutable per build, and the Docker build writes a
+// quality-11 `<file>.br` beside each JS/CSS file (scripts/precompress-static.mjs).
+// Next only gzips them, and Cloudflare re-encodes that at roughly gzip size;
+// q11 is ~14% smaller. This index lists the files that have one; the balancer
+// serves them itself to br clients and leaves everything else to Next.
+export function indexPrecompressed(staticDir) {
+  const index = new Map();
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = nodePath.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".br")) {
+        const original = full.slice(0, -3);
+        const type = STATIC_TYPES[nodePath.extname(original)];
+        if (!type) continue;
+        const stat = fs.statSync(full);
+        const url = STATIC_PREFIX + nodePath.relative(staticDir, original).split(nodePath.sep).join("/");
+        index.set(url, { file: full, type, size: stat.size, etag: `W/"br-${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"` });
+      }
+    }
+  };
+  walk(staticDir);
+  return index;
+}
+
+function servePrecompressed(index, req, res, path) {
+  if (!index.size || (req.method !== "GET" && req.method !== "HEAD") || !path.startsWith(STATIC_PREFIX)) return false;
+  const entry = index.get(path);
+  if (!entry || pickEncoding(req.headers["accept-encoding"]) !== "br") return false;
+  const headers = {
+    "content-type": entry.type,
+    "content-encoding": "br",
+    "cache-control": "public, max-age=31536000, immutable",
+    vary: "Accept-Encoding",
+    etag: entry.etag
+  };
+  if (String(req.headers["if-none-match"] || "").split(",").some((tag) => tag.trim() === entry.etag || tag.trim() === "*")) {
+    res.writeHead(304, { "cache-control": headers["cache-control"], vary: headers.vary, etag: entry.etag });
+    res.end();
+    return true;
+  }
+  res.writeHead(200, { ...headers, "content-length": entry.size });
+  if (req.method === "HEAD") {
+    res.end();
+    return true;
+  }
+  const stream = fs.createReadStream(entry.file);
+  stream.on("error", () => res.destroy());
+  res.on("close", () => stream.destroy());
+  stream.pipe(res);
+  return true;
 }
 
 function stripHopByHop(headers) {
@@ -195,10 +258,11 @@ export function pickUpstream(upstreams, start = 0) {
   return best;
 }
 
-export function createBalancer(upstreams) {
+export function createBalancer(upstreams, { precompressed = new Map() } = {}) {
   let cursor = 0;
   return http.createServer((req, res) => {
     const path = (req.url || "").split("?")[0];
+    if (servePrecompressed(precompressed, req, res, path)) return;
     if (req.method === "POST" && path === REVALIDATE_PATH) {
       if (upstreams.some((upstream) => !upstream.up)) {
         res.writeHead(503, { "content-type": "application/json", "cache-control": "no-store", "retry-after": "2" });
@@ -314,10 +378,12 @@ function main() {
 
   upstreams.forEach((_, index) => start(index, 0));
 
-  const server = createBalancer(upstreams);
+  const staticDir = nodePath.resolve(process.env.FRONTEND_STATIC_DIR || ".next/static");
+  const precompressed = indexPrecompressed(staticDir);
+  const server = createBalancer(upstreams, { precompressed });
   server.keepAliveTimeout = 65_000;
   server.listen(publicPort, process.env.HOSTNAME || "0.0.0.0", () => {
-    console.log(`frontend balancer on :${publicPort} -> ${count} workers (${basePort}..${basePort + count - 1})`);
+    console.log(`frontend balancer on :${publicPort} -> ${count} workers (${basePort}..${basePort + count - 1}); ${precompressed.size} precompressed static files`);
   });
 
   const shutdown = () => {

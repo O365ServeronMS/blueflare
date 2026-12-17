@@ -9,6 +9,9 @@ import { createReturnToPath, listPageHref, listSortFromQuery, normalizePage } fr
 type Params = Promise<{ type: string }>;
 type SearchParams = Promise<Record<string, string | string[] | undefined>>;
 
+// Posters that load eagerly at high priority: the top row on a phone.
+const LIST_PRIORITY_CARDS = 2;
+
 const typeTitles: Record<string, string> = {
   "phim-moi-cap-nhat": "Mới cập nhật",
   "phim-le": "Phim lẻ",
@@ -69,7 +72,9 @@ export default async function ListPage({ params, searchParams }: { params: Param
       </header>
 
       <section className="bf-page-gutter mt-7 grid grid-cols-2 gap-x-3 gap-y-7 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7" aria-label={gridLabel}>
-        {data.items.map((movie) => <MovieCard key={movie.slug} movie={movie} headingLevel={2} navSourceKey={type} returnTo={returnTo} />)}
+        {/* The first two posters fill the top row on a phone and are the page's
+            LCP; lazy they start only after layout, behind every other request. */}
+        {data.items.map((movie, index) => <MovieCard key={movie.slug} movie={movie} headingLevel={2} navSourceKey={type} returnTo={returnTo} priority={index < LIST_PRIORITY_CARDS} />)}
       </section>
 
       {!data.items.length ? <p className="bf-page-gutter mt-12 text-body text-silver">Chưa có dữ liệu cho danh mục này.</p> : null}

@@ -11,7 +11,8 @@ Dense, compact and confident rather than decorative.
 
 - Canvas `#000000`; text `#ffffff` / secondary `#b3b3b3` / quiet `#808080`; surfaces `#2d2d2d` and
   `#414141`, only where controls need separation; accent `#e4312a`.
-- Be Vietnam Pro only, weights 400/500/700/900 loaded explicitly (not a variable font).
+- Be Vietnam Pro only, weights 400/500/700/900 loaded explicitly (not a variable font), self-subset to
+  one file per weight with Latin Extended-A and all Vietnamese (`frontend/scripts/subset-fonts.sh`).
 - 4px spacing scale; radius 4px controls, 8px compact media, 16px only large feature surfaces.
 - Elevation through image overlap, scale, opacity and surface contrast; no card shadows.
 
@@ -61,9 +62,12 @@ Page gutters run from 16px on mobile to 4vw on desktop; the canvas is full-width
 
 ## Images and performance
 
-- At most one eager image per screen. Hero #1 is server-rendered in the initial HTML with `loading="eager"` and `fetchpriority="high"`
-  (`components/HeroSlider.tsx`); other hero candidates mount only when active; cards and
-  recommendations use `loading="lazy"`, `decoding="async"`.
+- Only the LCP candidates load eagerly: hero #1 is server-rendered in the initial HTML with
+  `loading="eager"` and `fetchpriority="high"` (`components/HeroSlider.tsx`), as are the movie backdrop
+  and the first two `/list` posters (a phone's top row); other hero candidates mount only when active;
+  all other cards and recommendations use `loading="lazy"`, `decoding="async"`.
+- Below `md` the hero and movie backdrop show the portrait poster (`/i/m/`), above it the landscape
+  frame: a phone's box is portrait and height-bound, so the pixel density is the same at half the bytes.
 - No broad preload, route prefetch, video preload (direct video preloads `metadata` only), new UI
   framework or carousel package; icons only from the existing package, tree-shaken.
 - The home page is a Server Component over the cached home ViewModel (`getHomeServer`): no static build,

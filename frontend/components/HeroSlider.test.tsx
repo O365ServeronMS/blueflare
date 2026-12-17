@@ -66,6 +66,9 @@ describe("HeroSlider autoplay", () => {
     expect(images[0].getAttribute("src")).toBe(movies[0].poster);
     expect(images[0].getAttribute("loading")).toBe("eager");
     expect(images[0].getAttribute("fetchpriority")).toBe("high");
+    // Phones take the portrait variant (same pixel density, under half the bytes).
+    expect(images[0].getAttribute("srcset")).toBe(`${movies[0].thumb} 480w, ${movies[0].poster} 1280w`);
+    expect(images[0].getAttribute("sizes")).toBe("(max-width: 767px) 100px, 100vw");
   });
 
   test("stays still and loads nothing more until the idle delay passes", async () => {
@@ -87,7 +90,9 @@ describe("HeroSlider autoplay", () => {
     expect(decode).not.toHaveBeenCalled();
     await elapse(1);
     expect(decode).toHaveBeenCalledTimes(1);
-    expect((decode.mock.contexts[0] as HTMLImageElement).src).toBe(movies[1].poster);
+    const preloaded = decode.mock.contexts[0] as HTMLImageElement;
+    expect(preloaded.src).toBe(movies[1].poster);
+    expect(preloaded.srcset).toBe(`${movies[1].thumb} 480w, ${movies[1].poster} 1280w`);
     expect(title()).toBe("Một");
     await elapse(2000);
     expect(title()).toBe("Hai");

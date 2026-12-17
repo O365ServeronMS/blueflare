@@ -3,7 +3,11 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import net from "node:net";
 import zlib from "node:zlib";
-import { createBalancer, makeUpstream, pickEncoding, pickUpstream, waitUntilListening } from "./cluster.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
+import { execFileSync } from "node:child_process";
+import { createBalancer, indexPrecompressed, makeUpstream, pickEncoding, pickUpstream, waitUntilListening } from "./cluster.mjs";
 
 const servers: http.Server[] = [];
 
@@ -467,5 +471,92 @@ describe("waitUntilListening", () => {
     const after = activeCounts();
     expect(after.timers).toBeLessThanOrEqual(before.timers);
     expect(after.sockets).toBeLessThanOrEqual(before.sockets);
+  });
+});
+
+describe("precompressed static files", () => {
+  const JS = `self.__chunk=${JSON.stringify("x".repeat(4000))};${"function f(a){return a+1}".repeat(100)}`;
+
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function staticTree() {
+    const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "bf-static-"));
+    dirs.push(dir);
+    fs.mkdirSync(nodePath.join(dir, "chunks"));
+    fs.writeFileSync(nodePath.join(dir, "chunks", "app.js"), JS);
+    fs.writeFileSync(nodePath.join(dir, "chunks", "tiny.js"), "1");
+    fs.writeFileSync(nodePath.join(dir, "chunks", "font.woff2"), Buffer.alloc(4000));
+    execFileSync(process.execPath, [nodePath.resolve(__dirname, "../../scripts/precompress-static.mjs"), dir]);
+    return dir;
+  }
+
+  async function balancer(dir: string) {
+    const worker = await fakeWorker("next");
+    const port = await listen(createBalancer([worker.upstream], { precompressed: indexPrecompressed(dir) }));
+    return { port, seen: worker.seen };
+  }
+
+  function get(port: number, path: string, headers: Record<string, string>, method = "GET") {
+    return new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, path, method, headers, agent: false }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+  }
+
+  it("the build script writes q11 .br files only for JS/CSS of at least 1 KB", () => {
+    const dir = staticTree();
+    expect(fs.existsSync(nodePath.join(dir, "chunks", "app.js.br"))).toBe(true);
+    expect(fs.existsSync(nodePath.join(dir, "chunks", "tiny.js.br"))).toBe(false);
+    expect(fs.existsSync(nodePath.join(dir, "chunks", "font.woff2.br"))).toBe(false);
+    expect([...indexPrecompressed(dir).keys()]).toEqual(["/_next/static/chunks/app.js"]);
+  });
+
+  it("serves the .br file to a br client without touching a worker, with Next's caching headers", async () => {
+    const { port, seen } = await balancer(staticTree());
+    const res = await get(port, "/_next/static/chunks/app.js?dpl=1", { "accept-encoding": "gzip, deflate, br, zstd" });
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBe("br");
+    expect(res.headers["content-type"]).toBe("application/javascript; charset=UTF-8");
+    expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+    expect(res.headers.vary).toBe("Accept-Encoding");
+    expect(Number(res.headers["content-length"])).toBe(res.body.length);
+    expect(zlib.brotliDecompressSync(res.body).toString()).toBe(JS);
+    expect(seen).toHaveLength(0);
+
+    const again = await get(port, "/_next/static/chunks/app.js", { "accept-encoding": "br", "if-none-match": String(res.headers.etag) });
+    expect(again.status).toBe(304);
+    expect(again.body.length).toBe(0);
+    const listed = await get(port, "/_next/static/chunks/app.js", { "accept-encoding": "br", "if-none-match": `W/"other", ${String(res.headers.etag)}` });
+    expect(listed.status).toBe(304);
+
+    const head = await get(port, "/_next/static/chunks/app.js", { "accept-encoding": "br" }, "HEAD");
+    expect(head.headers["content-encoding"]).toBe("br");
+    expect(head.body.length).toBe(0);
+  });
+
+  it("leaves gzip-only clients, unknown files and other paths to Next", async () => {
+    const { port, seen } = await balancer(staticTree());
+    await get(port, "/_next/static/chunks/app.js", { "accept-encoding": "gzip" });
+    await get(port, "/_next/static/chunks/tiny.js", { "accept-encoding": "br" });
+    await get(port, "/_next/static/chunks/../../app.js", { "accept-encoding": "br" });
+    await get(port, "/_next/static/chunks/app.js", { "accept-encoding": "br" }, "POST");
+    expect(seen.map((entry) => entry.url)).toEqual([
+      "/_next/static/chunks/app.js",
+      "/_next/static/chunks/tiny.js",
+      "/_next/static/chunks/../../app.js",
+      "/_next/static/chunks/app.js"
+    ]);
+  });
+
+  it("an empty or missing static directory changes nothing", () => {
+    expect(indexPrecompressed(nodePath.join(os.tmpdir(), "bf-no-such-dir")).size).toBe(0);
   });
 });

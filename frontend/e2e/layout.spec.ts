@@ -134,7 +134,8 @@ test("images keep their aspect box and the list does not shift while they load",
       }
     }).observe({ type: "layout-shift", buffered: true });
   });
-  await page.goto("/list/phim-le");
+  // The two eager posters hold the load event while the gate is shut.
+  await page.goto("/list/phim-le", { waitUntil: "domcontentloaded" });
   await streamed(page);
   const frames = page.locator(".bf-poster-frame");
   const before = await frames.evaluateAll((nodes) => nodes.slice(0, 12).map((node) => {
@@ -154,6 +155,9 @@ test("images keep their aspect box and the list does not shift while they load",
   }));
   expect(after).toEqual(before);
   expect(await page.evaluate(() => (window as unknown as { __cls: number }).__cls)).toBeLessThan(0.02);
-  // Lazy everywhere except the first hero: a list page has no eager poster.
-  expect(await page.locator('.bf-poster-frame img[loading="eager"]').count()).toBe(0);
+  // Only the top row on a phone (the LCP) is eager and high priority; the rest stay lazy.
+  const eager = page.locator('.bf-poster-frame img[loading="eager"]');
+  expect(await eager.count()).toBe(2);
+  expect(await eager.evaluateAll((images) => images.map((img) => img.getAttribute("fetchpriority")))).toEqual(["high", "high"]);
+  expect(await page.locator(".bf-poster-frame img").nth(2).getAttribute("loading")).toBe("lazy");
 });

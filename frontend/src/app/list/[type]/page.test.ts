@@ -47,4 +47,20 @@ describe("list page", () => {
     await expect(Page(props("phim-le"))).resolves.toBeTruthy();
     expect(notFound).not.toHaveBeenCalled();
   });
+
+  it("loads only the first two posters eagerly at high priority (the phone's top row, the LCP)", async () => {
+    const items = ["a", "b", "c", "d"].map((slug) => ({ slug, name: slug }));
+    getListServer.mockResolvedValue({ title: "Phim lẻ", items, page: 1, totalPages: 1 });
+    const { MovieCard } = await import("@/components/MovieCard");
+    const cards: { movie: { slug: string }; priority?: boolean }[] = [];
+    const walk = (node: unknown): void => {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (!node || typeof node !== "object" || !("props" in node)) return;
+      const element = node as { type: unknown; props: { children?: unknown } & Record<string, unknown> };
+      if (element.type === MovieCard) cards.push(element.props as never);
+      walk(element.props.children);
+    };
+    walk(await Page(props("phim-le")));
+    expect(cards.map((card) => [card.movie.slug, card.priority])).toEqual([["a", true], ["b", true], ["c", false], ["d", false]]);
+  });
 });

@@ -2,7 +2,8 @@
 // entry, so main(): forking, readiness, restart and revalidation fan-out are
 // exercised as they run in the container.
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
+import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -20,6 +21,8 @@ let output = "";
 let publicPort = 0;
 let basePort = 0;
 let logDir = "";
+let staticDir = "";
+const STATIC_JS = "console.log(1);".repeat(200);
 
 function portFree(port: number): Promise<boolean> {
   return new Promise((done) => {
@@ -51,12 +54,12 @@ async function freeRun(count: number): Promise<number> {
   throw new Error("no free port run");
 }
 
-function request(method: string, path: string, body?: string): Promise<Reply> {
+function request(method: string, path: string, body?: string, extraHeaders: Record<string, string> = {}): Promise<Reply & { raw: Buffer }> {
   return new Promise((done, fail) => {
-    const req = http.request({ host: "127.0.0.1", port: publicPort, method, path, agent: false, headers: body ? { "content-type": "application/json" } : {} }, (res) => {
+    const req = http.request({ host: "127.0.0.1", port: publicPort, method, path, agent: false, headers: { ...(body ? { "content-type": "application/json" } : {}), ...extraHeaders } }, (res) => {
       const chunks: Buffer[] = [];
       res.on("data", (chunk) => chunks.push(chunk));
-      res.on("end", () => done({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks).toString() }));
+      res.on("end", () => done({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks).toString(), raw: Buffer.concat(chunks) }));
     });
     req.on("error", fail);
     req.end(body);
@@ -104,6 +107,10 @@ async function waitForAllWorkers() {
 
 beforeAll(async () => {
   logDir = mkdtempSync(join(tmpdir(), "bf-cluster-test-"));
+  staticDir = mkdtempSync(join(tmpdir(), "bf-cluster-static-"));
+  mkdirSync(join(staticDir, "chunks"));
+  writeFileSync(join(staticDir, "chunks", "app.js"), STATIC_JS);
+  writeFileSync(join(staticDir, "chunks", "app.js.br"), brotliCompressSync(STATIC_JS));
   publicPort = await freeRun(1);
   basePort = await freeRun(WORKERS);
   child = spawn(process.execPath, [CLUSTER], {
@@ -115,6 +122,7 @@ beforeAll(async () => {
       FRONTEND_WORKER_BASE_PORT: String(basePort),
       FRONTEND_SERVER_ENTRY: FAKE_WORKER,
       FAKE_WORKER_LOG_DIR: logDir,
+      FRONTEND_STATIC_DIR: staticDir,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -128,6 +136,7 @@ afterAll(async () => {
     child.kill("SIGKILL");
   }
   if (logDir) rmSync(logDir, { recursive: true, force: true });
+  if (staticDir) rmSync(staticDir, { recursive: true, force: true });
 });
 
 beforeEach(() => {
@@ -136,6 +145,15 @@ beforeEach(() => {
 });
 
 describe("cluster.mjs as a process", () => {
+  test("indexes FRONTEND_STATIC_DIR at start and serves its .br files itself", async () => {
+    expect(output).toContain("1 precompressed static files");
+    const reply = await request("GET", "/_next/static/chunks/app.js", undefined, { "accept-encoding": "br" });
+    expect(reply.status).toBe(200);
+    expect(reply.headers["content-encoding"]).toBe("br");
+    expect(brotliDecompressSync(reply.raw).toString()).toBe(STATIC_JS);
+    expect([...workerLog(0), ...workerLog(1)]).toHaveLength(0);
+  });
+
   test("spreads sequential requests across equally idle workers, query intact", async () => {
     for (let i = 0; i < 10; i += 1) {
       const reply = await request("GET", `/list/phim-le?page=${i}`);

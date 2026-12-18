@@ -179,18 +179,22 @@ if (( ${#services[@]} )); then
 fi
 
 # 9. Recreate. A compose.yml change may touch any service, so reconcile all.
+#    A failure here (e.g. a new api image that never turns healthy fails frontend's
+#    depends_on) must reach the rollback below, not end the script under `set -e`.
 check=(${services[@]+"${services[@]}"})
+ok=1
 if (( compose_changed )); then
   log "compose.yml changed: reconciling every service"
-  compose up -d --no-build
+  compose up -d --no-build || { log "compose up failed"; ok=0; }
   check=(postgres valkey api worker frontend backup)
 fi
-if (( ${#services[@]} )); then recreate "${services[@]}"; fi
+if (( ${#services[@]} )); then recreate "${services[@]}" || { log "recreate failed"; ok=0; }; fi
 
-# 10. Health gate.
-log "waiting for health"
-ok=1
-for s in "${check[@]}"; do wait_healthy "$s" || ok=0; done
+# 10. Health gate (skipped when step 9 already failed: roll back at once).
+if (( ok )); then
+  log "waiting for health"
+  for s in "${check[@]}"; do wait_healthy "$s" || ok=0; done
+fi
 if (( ok )); then log "smoke"; smoke || ok=0; fi
 
 if (( ! ok )); then

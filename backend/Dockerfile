@@ -1,12 +1,12 @@
 # The official node image is the build stage only: npm, npx, corepack and the C headers stay
 # behind. The runtime is debian slim plus the node binary, laid out like frontend/Dockerfile's
 # runner so the two images share their base layers.
-FROM node:26.13.1-bookworm-slim AS deps
+FROM node:26.13.1-trixie-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # Dockhand on the host keeps images with this label when it prunes unused images, so the
 # :prev rollback image survives (backend/OPERATIONS.md#deploy-and-rollback).
 LABEL dockhand.prune=false
@@ -23,10 +23,12 @@ ENV NODE_ENV=production
 WORKDIR /app
 
 # /app stays root-owned and read-only to `node`: the service writes only to /data/images.
-COPY --from=deps /app/node_modules ./node_modules
-COPY package.json package-lock.json ./
-COPY migrations ./migrations
-COPY src ./src
+# --chmod makes every file world-readable whatever mode the working tree has (a 0600 source
+# file once kept api from booting, 2026-12-18); the build context is the host checkout.
+COPY --from=deps --chmod=u=rwX,go=rX /app/node_modules ./node_modules
+COPY --chmod=u=rwX,go=rX package.json package-lock.json ./
+COPY --chmod=u=rwX,go=rX migrations ./migrations
+COPY --chmod=u=rwX,go=rX src ./src
 
 RUN mkdir -p /data/images && chown node:node /data/images
 USER node

@@ -1,4 +1,4 @@
-FROM node:26.13.1-bookworm-slim AS deps
+FROM node:26.13.1-trixie-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
@@ -9,7 +9,7 @@ RUN npm run build && node scripts/precompress-static.mjs .next/static
 
 # Runtime: debian slim plus the node binary (no npm/npx/corepack), laid out like
 # backend/Dockerfile's runtime so the two images share their base layers.
-FROM debian:bookworm-slim AS runner
+FROM debian:trixie-slim AS runner
 # Dockhand on the host keeps images with this label when it prunes unused images, so the
 # :prev rollback image survives (backend/OPERATIONS.md#deploy-and-rollback).
 LABEL dockhand.prune=false
@@ -25,10 +25,11 @@ COPY --from=deps /usr/local/bin/node /usr/local/bin/node
 ENV NODE_ENV=production
 ENV HOSTNAME=0.0.0.0
 WORKDIR /app
-COPY --from=builder /app/.next/standalone ./
-COPY --from=builder /app/.next/static ./.next/static
-COPY --from=builder /app/public ./public
-COPY --from=builder /app/src/server/cluster.mjs ./cluster.mjs
+# --chmod: world-readable whatever mode the working tree has (see backend/Dockerfile).
+COPY --from=builder --chmod=u=rwX,go=rX /app/.next/standalone ./
+COPY --from=builder --chmod=u=rwX,go=rX /app/.next/static ./.next/static
+COPY --from=builder --chmod=u=rwX,go=rX /app/public ./public
+COPY --from=builder --chmod=u=rwX,go=rX /app/src/server/cluster.mjs ./cluster.mjs
 # Next mkdirs .next/cache at runtime (e.g. the /_next/image handler, even with images unoptimized);
 # /app is root-owned, so without this every such request logs an EACCES unhandledRejection.
 RUN mkdir -p .next/cache && chown node:node .next/cache

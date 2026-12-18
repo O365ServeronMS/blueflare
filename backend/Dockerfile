@@ -1,7 +1,7 @@
 # The official node image is the build stage only: npm, npx, corepack and the C headers stay
 # behind. The runtime is debian slim plus the node binary, laid out like frontend/Dockerfile's
 # runner so the two images share their base layers.
-FROM node:26.13.1-trixie-slim AS deps
+FROM node:26.15.1-trixie-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev

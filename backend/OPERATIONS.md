@@ -50,7 +50,7 @@ unless asked.
   images" would otherwise delete every `:prev` (no container uses it) and leave nothing to roll back
   to. `scripts/rollback.sh --dry-run` shows whether `:prev` exists.
 - The api/worker and frontend images run on `debian:trixie-slim` plus the `node` binary copied
-  from `node:26.13.1-trixie-slim`, their build stage (npm never reaches the runtime). Bump that tag
+  from `node:26.15.1-trixie-slim`, their build stage (npm never reaches the runtime). Bump that tag
   in both Dockerfiles together, and keep their runtime steps identical so the images share layers.
 - Migrations run when `api` or `worker` boots (one advisory lock serializes them), forward-only; the
   previous image must work on the new schema.

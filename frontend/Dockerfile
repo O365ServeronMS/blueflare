@@ -1,4 +1,4 @@
-FROM node:26.13.1-trixie-slim AS deps
+FROM node:26.15.1-trixie-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci

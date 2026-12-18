@@ -6,6 +6,13 @@ const nextConfig: NextConfig = {
   output: "standalone",
   cacheComponents: true,
   images: { unoptimized: true },
+  // sharp only serves the image optimizer, which `unoptimized` turns off; Next still traces it
+  // (an optional dependency of next) into .next/standalone, ~20 MB of libvips in the image.
+  // The "next-server" key reaches the server trace (route-path keys such as "/*" do not) and
+  // Next adds it to the ignores shared with every route trace (build/collect-build-traces.js).
+  outputFileTracingExcludes: {
+    "next-server": ["**/node_modules/sharp/**/*", "**/node_modules/@img/**/*"]
+  },
   poweredByHeader: false,
   reactStrictMode: true,
   async headers() {

@@ -1,16 +1,27 @@
 FROM node:26.13.1-bookworm-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci
 
 FROM deps AS builder
 COPY . .
 RUN npm run build && node scripts/precompress-static.mjs .next/static
 
-FROM node:26.13.1-bookworm-slim AS runner
+# Runtime: debian slim plus the node binary (no npm/npx/corepack), laid out like
+# backend/Dockerfile's runtime so the two images share their base layers.
+FROM debian:bookworm-slim AS runner
 # Dockhand on the host keeps images with this label when it prunes unused images, so the
 # :prev rollback image survives (backend/OPERATIONS.md#deploy-and-rollback).
 LABEL dockhand.prune=false
+# libatomic1 is the one package node:*-slim adds to debian:*-slim (node links it); uid/gid 1000
+# is the `node` user of the official image.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends libatomic1 \
+  && rm -rf /var/lib/apt/lists/* \
+  && groupadd --gid 1000 node \
+  && useradd --uid 1000 --gid node --shell /bin/bash --create-home node
+COPY --from=deps /usr/local/bin/node /usr/local/bin/node
+
 ENV NODE_ENV=production
 ENV HOSTNAME=0.0.0.0
 WORKDIR /app

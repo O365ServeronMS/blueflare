@@ -175,7 +175,8 @@ if (( ${#services[@]} )); then
     fi
   done
   log "building ${services[*]}"
-  compose build "${services[@]}" || die "build failed; nothing was recreated"
+  # BLUEFLARE_REV becomes each image's org.opencontainers.image.revision label (rollback.sh reads it).
+  compose build --build-arg BLUEFLARE_REV="$rev" "${services[@]}" || die "build failed; nothing was recreated"
 fi
 
 # 9. Recreate. A compose.yml change may touch any service, so reconcile all.

@@ -36,3 +36,8 @@ RUN mkdir -p .next/cache && chown node:node .next/cache
 USER node
 EXPOSE 3000
 CMD ["node", "cluster.mjs"]
+
+# Last, after every RUN, so a new rev changes no layer. scripts/deploy.sh passes the git rev;
+# scripts/rollback.sh reads it to record which code runs after a rollback.
+ARG BLUEFLARE_REV=unknown
+LABEL org.opencontainers.image.revision=$BLUEFLARE_REV

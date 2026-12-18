@@ -26,10 +26,15 @@ rev=$(state_get rev) prev=$(state_get prev_rev)
 if [[ -n $rev ]]; then log "running rev ${rev:0:7}, previous ${prev:0:7}"; else log "no $STATE_FILE: running rev unknown"; fi
 for s in "${services[@]}"; do
   p=$(img_id "blueflare-$s:prev")
+  if [[ -n $p ]]; then
+    r=$(img_rev "blueflare-$s:prev")
+    p="$p (built $(docker image inspect --format '{{.Created}}' "blueflare-$s:prev" | cut -c1-16)${r:+ from ${r:0:7}})"
+  else
+    p="missing — nothing to roll back to"
+  fi
   printf '  %-9s container %-12s :latest %-12s :prev %s\n' "$s" \
     "$(docker inspect --format '{{.Image}}' "blueflare-$s" 2>/dev/null | cut -c8-19)" \
-    "$(img_id "blueflare-$s:latest")" \
-    "${p:+$p (built $(docker image inspect --format '{{.Created}}' "blueflare-$s:prev" | cut -c1-16))}${p:-missing — nothing to roll back to}"
+    "$(img_id "blueflare-$s:latest")" "$p"
 done
 has_frontend=0
 for s in "${services[@]}"; do [[ $s == frontend ]] && has_frontend=1; done
@@ -48,5 +53,22 @@ if (( ok )); then log "smoke"; smoke || ok=0; fi
 (( ok )) || die "rollback failed its health gate; the fault is probably not the deploy (run the prod-health skill). Run this script again to roll forward."
 
 if (( has_frontend )); then cf_purge_reminder; fi
-if [[ -r $STATE_FILE ]]; then state_write "$prev" "$rev" "${services[@]}"; fi
-log "rolled back ${services[*]}; running rev is now ${prev:0:7}"
+# The rev that now runs is read off the images. $STATE_FILE's prev_rev is right only after a
+# deploy that passed: after one that failed its gate, the state still names the code that ran
+# before it, and :prev holds exactly that code (2026-12-18).
+now=() away=()
+for s in "${services[@]}"; do
+  now+=("$(img_rev "blueflare-$s:latest")")
+  away+=("$(img_rev "blueflare-$s:prev")")
+done
+now_rev=$(oldest_rev "${now[@]}")
+if [[ -n $now_rev ]]; then
+  away_rev=$(oldest_rev "${away[@]}")
+  state_write "$now_rev" "${away_rev:-$rev}" "${services[@]}"
+  log "rolled back ${services[*]}; running rev is now ${now_rev:0:7} (image labels)"
+elif [[ -r $STATE_FILE ]]; then
+  state_write "$prev" "$rev" "${services[@]}"
+  log "rolled back ${services[*]}; running rev is now ${prev:0:7} (from $STATE_FILE: an image has no rev label)"
+else
+  log "rolled back ${services[*]}; running rev unknown (no rev labels, no $STATE_FILE)"
+fi

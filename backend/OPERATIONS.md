@@ -43,6 +43,9 @@ unless asked.
 - `scripts/rollback.sh [--dry-run] [svc...]` swaps services back to `:prev` and runs deploy's health
   gate (containers + smoke); it never waits for CI. It moves images only: migrations and synced stack
   files stay. A deploy that changed `infra/compose.yml` is undone by reverting the commit and deploying.
+  It records in `.last-deploy` the rev read off the images' `org.opencontainers.image.revision` label
+  (deploy.sh builds with `BLUEFLARE_REV=<rev>`; the oldest when services differ), so it stays right
+  after a deploy that failed its gate; images built before the label fall back to `prev_rev`.
 - Both print an `ACTION (by hand)` line when `frontend` is involved: purge `phim.bluesia.net`
   ([CLOUDFLARE.md](../infra/CLOUDFLARE.md#cache-boundaries)). Never replace them with a hand-run
   `docker compose up --build`; that skips every gate.

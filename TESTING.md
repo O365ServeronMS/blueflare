@@ -22,7 +22,7 @@ agent runs it and reports only failures.
 | `coverage` | `scripts/coverage-ratchet.mjs check` against `coverage-baseline.json` | always (skips a side with no fresh summary) |
 | `compose` | `docker compose … -f infra/compose.yml config --quiet` with `backend/.env.example` | `infra/` or `.env.example` changed |
 | `shell` | `bash -n` on `scripts/`, `scripts/lib/`, `infra/scripts/`, `infra/backup/` | a shell script changed |
-| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, verify summary, coverage ratchet | `scripts/` changed |
+| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, rollback rev helpers, verify summary, coverage ratchet | `scripts/` changed |
 | `env-keys` / `env-stray` | live `.env.example` keys exist in the stack `.env` / warning for undocumented stack keys | `.env.example` changed / always; not `--ci` |
 | `docs` | warning: broken links/anchors, CLAUDE.md over budget, doc missing from the map | a `.md` changed |
 | `worker-cycle` / `e2e` | real `worker.js` against fake providers / `scripts/e2e.sh` | `--full`/`--full-only`, CI |

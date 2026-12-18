@@ -18,6 +18,32 @@ http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$@" || true;
 # Empty output, not a failure, for a missing image: callers run under pipefail.
 img_id() { docker image inspect --format '{{.Id}}' "$1" 2>/dev/null | cut -c8-19 || true; }
 
+# img_rev <image> — the git rev the image was built from: its OCI revision label, which
+# deploy.sh sets through the BLUEFLARE_REV build arg. Empty for a missing image or one built
+# before the label existed (it read "unknown").
+img_rev() {
+  local r
+  r=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$1" 2>/dev/null || true)
+  if [[ $r =~ ^[0-9a-f]{40}$ ]]; then printf '%s\n' "$r"; fi
+  return 0
+}
+
+# oldest_rev <rev...> — the rev all the others descend from, so a diff from it covers every one.
+# Empty when a rev is empty or unknown to the repo at $ROOT, or two of them are on diverged lines.
+oldest_rev() {
+  local r oldest=
+  (( $# )) || return 0
+  for r in "$@"; do
+    if [[ -z $r ]] || ! git -C "$ROOT" cat-file -e "$r^{commit}" 2>/dev/null; then return 0; fi
+    if [[ -z $oldest ]] || git -C "$ROOT" merge-base --is-ancestor "$r" "$oldest"; then
+      oldest=$r
+    elif ! git -C "$ROOT" merge-base --is-ancestor "$oldest" "$r"; then
+      return 0
+    fi
+  done
+  printf '%s\n' "$oldest"
+}
+
 is_built_service() {
   local s
   for s in "${BUILT_SERVICES[@]}"; do [[ $s == "$1" ]] && return 0; done

@@ -71,8 +71,9 @@ echo "== validation passed =="
 echo "== docker compose config --quiet =="
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" config --quiet
 
-echo "== recreating api, worker, frontend from existing images (no rebuild) =="
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --no-build api worker frontend
+# n8n too: it shares WORKER_CONTROL_TOKEN with the worker.
+echo "== recreating api, worker, frontend, n8n from existing images (no rebuild) =="
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --no-build api worker frontend n8n
 
 api_port=$(env_value PORT "$ENV_FILE")
 api_port=${api_port:-3200}

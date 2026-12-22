@@ -22,7 +22,7 @@ agent runs it and reports only failures.
 | `coverage` | `scripts/coverage-ratchet.mjs check` against `coverage-baseline.json` | always (skips a side with no fresh summary) |
 | `compose` | `docker compose … -f infra/compose.yml config --quiet` with `backend/.env.example` | `infra/` or `.env.example` changed |
 | `shell` | `bash -n` on `scripts/`, `scripts/lib/`, `infra/scripts/`, `infra/backup/` | a shell script changed |
-| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, rollback rev helpers, verify summary, coverage ratchet | `scripts/` changed |
+| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, rollback rev helpers, n8n import on deploy/rollback (fake docker), n8n workflow = phase list, verify summary, coverage ratchet | `scripts/`, the n8n workflows, `compose.yml`, `.env.example` or `workerPhases.js` changed |
 | `env-keys` / `env-stray` | live `.env.example` keys exist in the stack `.env` / warning for undocumented stack keys | `.env.example` changed / always; not `--ci` |
 | `docs` | warning: broken links/anchors, CLAUDE.md over budget, doc missing from the map | a `.md` changed |
 | `worker-cycle` / `e2e` | real `worker.js` against fake providers / `scripts/e2e.sh` | `--full`/`--full-only`, CI |
@@ -37,6 +37,8 @@ Other commands:
 | `cd frontend && npx vitest run <file>` | one frontend file |
 | `cd backend && node --test --test-concurrency=1 test/http-catalog.test.js` | one backend DB file; the kit starts its own `bf-test-*` containers when `TEST_DATABASE_URL`/`TEST_REDIS_URL` are unset (if MemAvailable allows); worker-cycle files also need `TEST_WORKER_CYCLE=1` |
 | `node scripts/latency-bench.mjs [--compare old.json] [--skip-next]` | API latency (cold = `x-blueflare-cache: POSTGRES`, warm = `VALKEY-HIT`) and Next pages against production: read-only sequential GETs, ≤ 1000 requests, ≤ 3 min; report in `~/.claude/reports/blueflare/`. Not part of `verify.sh` |
+| `scripts/n8n-smoke.sh` | the committed workflow on the pinned n8n image against a stand-in worker (real control server, empty passes): import, publish, a 409 tick, a full cycle, a wrong token, memory. ~6 min, ≥ 2 GiB available; run it after a workflow or n8n version change. Not in CI |
+| `node scripts/worker-cycle-stats.mjs [--hours 48] [--compare old.json]` | sync cycles in production from the worker log: count, gaps, p50/p95 per pass, warnings, n8n executions. Read-only; take the "before" just before the deploy, which discards the log. Not in CI |
 
 ## Layers
 
@@ -45,7 +47,7 @@ Other commands:
 | Backend unit | `backend/test/*.test.js` without a DB gate | fast tier, CI | pure logic: identity rules, ratings, review order, AI gate, config |
 | Backend DB/Valkey | files gated on `TEST_DATABASE_URL` (+ `TEST_REDIS_URL`) | fast tier, CI | SQL that only fails when run (42P18-class), upsert/merge/identity writes, cache semantics, accounts |
 | API HTTP contract | `backend/test/http-*.test.js` | fast tier, CI | the real `node src/server.js`: status, headers, cache headers on 404s, accounts, images, Valkey outage |
-| Worker cycle | `backend/test/worker-cycle-*.test.js` | `--full`, CI | the real `node src/worker.js` against fake NguonC/KKPhim: import, skip-unchanged, invalidation, provider failures, stale sources, SIGTERM, prewarm, identity collisions |
+| Worker cycle | `backend/test/worker-cycle-*.test.js` | `--full`, CI | the real `node src/worker.js` against fake NguonC/KKPhim: import, skip-unchanged, invalidation, provider failures, stale sources, SIGTERM, prewarm, identity collisions, a cycle driven over the control server (n8n mode) |
 | Frontend unit/component | `frontend/{lib,src,components}/**/*.test.{ts,tsx}` | fast tier, CI | store/sync, balancer (`cluster.mjs` run for real), route handlers, error retry, image fallback, interactive components (jsdom) |
 | Browser E2E + UI | `frontend/e2e/*.spec.ts`, `scripts/e2e.sh` | `--full`, CI | full journeys in Chrome against a local stack, layout geometry, screenshots, critical a11y |
 | Production | `prod-tester` agent, `verify.sh` smoke; `prod-stress-tester` (`scripts/stress/stress-run.sh`) only on request | after deploy / always | the live stack, read-only |

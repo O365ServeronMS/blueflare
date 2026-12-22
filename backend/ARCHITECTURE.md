@@ -115,4 +115,5 @@ marked irreplaceable here.
 | image cache `/data/images` | disposable | rebuilds from `image_assets`, prewarm refills it |
 | Valkey, incl. `catalog:snapshot:*` | disposable | rebuilt from PostgreSQL; the worker rebuilds the snapshot at start, on every invalidation and at the end of every cycle, reads fall back to SQL meanwhile |
 | frontend | stateless | |
+| n8n `n8n-data` volume (SQLite) | disposable | execution history and the owner account; workflows are in git ([OPERATIONS.md](OPERATIONS.md#n8n)) |
 | 9router `9router-data` volume | outside this dump | own backup ([OPERATIONS.md](OPERATIONS.md#9router-stack)) |

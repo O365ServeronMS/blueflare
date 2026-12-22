@@ -32,7 +32,10 @@ violation in an upsert repeating every cycle.
   version, worker heartbeat. 503 when PostgreSQL or Valkey fails or the heartbeat is missing, stale,
   unreadable or `failed`; a fresh `degraded` heartbeat stays 200 but needs a look.
 - The worker writes `catalog:worker:heartbeat` to Valkey at start and every cycle, TTL two sync
-  intervals + 5 minutes (35 min by default). Read it through `/api/health`, not the key.
+  intervals + 5 minutes (35 min by default). Read it through `/api/health`, not the key. With
+  `WORKER_ORCHESTRATOR=n8n` it also carries `driver` (`n8n`, or `internal` during the fallback; shown by
+  `/api/health`) and `last_n8n_cycle_at`, the end of the last n8n cycle that completed (absent until one
+  has); no `driver` = internal mode.
 - `GET /api/metrics`: in-memory request, error, latency and cache-status counters, reset on api restart;
   header `x-blueflare-metrics: $METRICS_TOKEN`, 404 while the token is empty. `IMAGE-BUILD` outnumbering
   `IMAGE-DISK-HIT` is normal (Cloudflare holds images a year); judge the image cache by the prewarm line.
@@ -80,6 +83,11 @@ violation in an upsert repeating every cycle.
 | `[worker] tmdb lookup corrected=N` | lookup ids fixed from cast matches | |
 | `[worker] image prewarm selected=… cached=… warmed=… failed=… bytes=… durationMs=…` | steady: `warmed=0`, all `cached`; `declined=`: cache unreadable or disk under `IMAGE_PREWARM_MIN_FREE_BYTES` | `failed` (`errors=`) or `declined` |
 | `[worker] hero trending refreshed candidates=… matched=…` | hourly hero list | `hero trending refresh failed` |
+| `[worker] n8n mode: control server on <host>:<port>` | n8n mode started ([SYNC.md](SYNC.md#who-drives-the-cycle)) | |
+| `[worker] n8n cycle aborted kind=… phase=… flushed=N <error>` (warn) | the n8n cycle ended early before/in `phase`; N slugs invalidated on the way out. `transient`, `n8n-idle` (n8n stopped calling), `stopping` (SIGTERM), `fatal` (the worker exits) | `n8n-idle` or `transient` repeated: the n8n execution, then the dependency |
+| `[worker] invalidation after an aborted cycle failed` (warn) | those slugs expire on TTL | repeated |
+| `[worker] WARN no completed n8n cycle for <m> min; running internal cycles` (warn), `[worker] n8n resumed` | fallback on / off (off = n8n began a cycle) | on: n8n is down or its workflow is unpublished; on and off at every tick, with `n8n cycle aborted` between: the workflow does not match the worker's phases |
+| `[worker] control request failed` (error) | a bug in the control server | any |
 | `[worker] … failed` (any other warn ending in `failed`) | that step failed this cycle | repeated |
 
 ### Repository
@@ -168,7 +176,8 @@ sar -u ALL -d -q -f /var/log/sysstat/saDD
 ```
 
 - `ECONNRESET`, connection timeout/refused and PostgreSQL startup/recovery codes are
-  dependency-transient: the worker retries with capped backoff and writes `degraded`. Anything else is
+  dependency-transient: the worker retries with capped backoff (n8n mode: at the next tick) and writes
+  `degraded`. Anything else is
   fail-fast: it writes `failed`, exits non-zero, and Compose shows the bad release. Do not add a blanket
   catch or an infinite crash loop.
 - A cycle that never settles is treated the same way: each cycle's deadline equals the heartbeat TTL and

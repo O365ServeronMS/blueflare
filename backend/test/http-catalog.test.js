@@ -75,6 +75,13 @@ dbTest('/healthz and /api/health: 503 without a heartbeat, 200 with a fresh one,
   await ctx.kit.writeHeartbeat(ctx.stack.redisUrl, { status: 'ok' });
 });
 
+dbTest('/api/health names the driver of the cycle in n8n mode, and only then', async () => {
+  await ctx.kit.writeHeartbeat(ctx.stack.redisUrl, { status: 'ok', driver: 'n8n', last_n8n_cycle_at: '2026-01-01T00:00:00.000Z' });
+  assert.equal((await get('/api/health')).body.worker.heartbeat.driver, 'n8n');
+  await ctx.kit.writeHeartbeat(ctx.stack.redisUrl, { status: 'ok' });
+  assert.ok(!('driver' in (await get('/api/health')).body.worker.heartbeat));
+});
+
 dbTest('/api/metrics: 401 without or with a wrong token, 200 with the right one, always no-store', async () => {
   const none = await get('/api/metrics');
   assert.equal(none.status, 401);

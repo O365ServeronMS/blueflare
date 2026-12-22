@@ -1,6 +1,6 @@
 /**
  * Worker pass that adopts the TMDB / IMDb ids NguonC and KKPhim publish (rules in
- * providerIdentity.js). Two steps, both worker only, never a request path, run inside syncCycle
+ * providerIdentity.js). Two steps, both worker only, never a request path, run inside the sync cycle
  * (which holds catalogLock) before cache invalidation:
  *
  *  1. List walk (crawl_checkpoints lane 'provider-ids'): pages through each provider's

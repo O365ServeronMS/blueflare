@@ -32,6 +32,11 @@ done
 for f in "$SRC_DIR"/infra/cloudflare/*.json; do
   copy "$f" "$STACK_DIR/deploy/$(basename "$f")" 644
 done
+# Mounted read-only into n8n at /workflows. Copying changes nothing in n8n: scripts/deploy.sh imports them.
+[[ "$DRY" == "--dry-run" ]] || install -d -m 755 "$STACK_DIR/deploy/n8n" "$STACK_DIR/deploy/n8n/workflows"
+for f in "$SRC_DIR"/infra/n8n/workflows/*.json; do
+  copy "$f" "$STACK_DIR/deploy/n8n/workflows/$(basename "$f")" 644
+done
 echo
 echo "Chưa áp dụng gì vào container. Tiếp theo, tại $STACK_DIR:"
 echo "  docker compose config          # kiểm tra khô"

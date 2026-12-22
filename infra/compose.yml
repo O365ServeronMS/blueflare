@@ -202,6 +202,11 @@ services:
       NODE_OPTIONS: --max-old-space-size=384
       FRONTEND_REVALIDATE_SECRET: ${FRONTEND_REVALIDATE_SECRET:-}
       FRONTEND_REVALIDATE_URL: http://frontend:3000/api/internal/revalidate
+      # The control server (only with WORKER_ORCHESTRATOR=n8n) binds the static address below, so only
+      # `orchestrator` reaches it: not the frontend on `backend`. The n8n workflow calls worker:3300.
+      WORKER_CONTROL_HOST: 172.30.53.10
+      WORKER_CONTROL_PORT: "3300"
+      WORKER_CONTROL_TOKEN: ${WORKER_CONTROL_TOKEN:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -224,10 +229,59 @@ services:
       retries: 3
       start_period: 2m
     networks:
-      - backend
+      backend:
       # Shared only with the 9router stack (/opt/stacks/9router); NINEROUTER_BASE_URL=http://9router:20128/v1.
       # Created once by hand: docker network create blueflare-ai (compose refuses to start without it).
-      - ai
+      ai:
+      orchestrator:
+        ipv4_address: 172.30.53.10
+
+  # Calls the worker's sync cycle phase by phase (backend/OPERATIONS.md "n8n"). No secret but the control
+  # token, no way to PostgreSQL, Valkey or 9router. UI on loopback only: reach it through an SSH tunnel.
+  n8n:
+    container_name: blueflare-n8n
+    image: ${N8N_IMAGE:-n8nio/n8n:3.6.8}
+    restart: unless-stopped
+    mem_limit: 768m
+    mem_reservation: 256m
+    memswap_limit: 768m
+    cpus: 1.0
+    environment:
+      WORKER_CONTROL_TOKEN: ${WORKER_CONTROL_TOKEN:-}
+      # n8n's default (true) hides $env from the workflow, which reads the token from it.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      # The tunnel is plain http://localhost:5678; a Secure cookie would not be sent back.
+      N8N_SECURE_COOKIE: "false"
+      GENERIC_TIMEZONE: Asia/Ho_Chi_Minh
+      # 7 days of executions (672 cycles at one per 15 minutes).
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "168"
+      EXECUTIONS_DATA_PRUNE_MAX_COUNT: "5000"
+      N8N_PUBLIC_API_DISABLED: "true"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_WHATS_NEW_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      N8N_HIRING_BANNER_ENABLED: "false"
+    ports:
+      - "127.0.0.1:5678:5678"
+    volumes:
+      - n8n-data:/home/node/.n8n
+      # Copied from infra/n8n/workflows by sync-stack.sh; scripts/deploy.sh imports them.
+      - ./deploy/n8n/workflows:/workflows:ro
+    healthcheck:
+      # The image has wget, no curl. Readiness also covers its database.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5678/healthz/readiness"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    networks:
+      # n8n-ui only carries the loopback publish: an internal network cannot publish a port.
+      n8n-ui:
+      orchestrator:
+        ipv4_address: 172.30.53.20
 
   backup:
     container_name: blueflare-backup
@@ -275,6 +329,16 @@ networks:
   ai:
     name: blueflare-ai
     external: true
+  # Only worker and n8n. The subnet is fixed for their static addresses; it must not overlap another
+  # Docker network of this host.
+  orchestrator:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.53.0/24
+  n8n-ui:
+    driver: bridge
 
 volumes:
   postgres-data:
@@ -284,3 +348,5 @@ volumes:
     # database (and the backup would then upload empty dumps), so compose refuses.
     name: ${POSTGRES_VOLUME:?POSTGRES_VOLUME must name the existing PostgreSQL volume (docker volume ls)}
   valkey-data:
+  # SQLite, execution history and the owner account; rebuildable, not in the backup.
+  n8n-data:

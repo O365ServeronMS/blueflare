@@ -259,8 +259,8 @@ check_shell() {
   return "$bad"
 }
 
-# Unit tests of the repo scripts themselves: the deploy CI gate (scripts/lib/ci-gate.sh with a fake
-# gh) and the coverage ratchet.
+# Unit tests of the repo scripts themselves (the deploy CI gate with a fake gh, deploy and rollback of
+# n8n with a fake docker, the coverage ratchet) and the n8n workflow contract.
 check_scripts() {
   node --test scripts/*.test.mjs
 }
@@ -401,10 +401,11 @@ else
     skip shell "no shell script changes"
   fi
 
-  if touches '^scripts/'; then
+  # Also what the n8n workflow contract compares: the workflow, compose and the phase list.
+  if touches '^scripts/|^infra/(n8n/|compose\.yml$)|^backend/(src/workerPhases\.js|\.env\.example)$'; then
     run scripts check_scripts
   else
-    skip scripts "no scripts/ changes"
+    skip scripts "no scripts/ or n8n workflow changes"
   fi
 
   if ((ci)); then

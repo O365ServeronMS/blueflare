@@ -1,7 +1,7 @@
 # Operations
 
 Owns: where the stack lives, how it is deployed, configured, backed up, restored and upgraded,
-and the host-level pieces (Caddy, sysctl, the 9router stack).
+and the host-level pieces (Caddy, sysctl, the 9router stack), n8n.
 Not here: health checks and the incident runbook ([OBSERVABILITY.md](OBSERVABILITY.md)), Cloudflare
 rules and the purge ([../infra/CLOUDFLARE.md](../infra/CLOUDFLARE.md)), env keys (`.env.example`, root
 `CLAUDE.md`). Agents do not run a production restart, a sync, a Caddy reload or a Cloudflare change
@@ -18,9 +18,11 @@ unless asked.
   `api` and `worker`, `/frontend`, `/infra/backup`, each with its own `Dockerfile`). No registry:
   images are built on this host (a registry only pays with a second host); GitHub CI only tests and
   gates the deploy ([TESTING.md](../TESTING.md#ci)).
-- `infra/compose.yml`, `infra/scripts/*` and `infra/cloudflare/*.json` are the source of truth;
+- `infra/compose.yml`, `infra/scripts/*`, `infra/cloudflare/*.json` and `infra/n8n/workflows/*.json` are the
+  source of truth;
   `infra/scripts/sync-stack.sh [--dry-run]` copies `compose.yml` and `backend/.env.example` to the stack
-  root and the other scripts and the JSON files into `deploy/`. It never touches `.env` or `data/`.
+  root and the other scripts and the JSON files into `deploy/` (n8n workflows: `deploy/n8n/workflows/`).
+  It never touches `.env` or `data/`.
 - Keep `name: blueflare` in compose: renaming the project makes Compose create new volumes and the
   Postgres data would appear lost.
 - Never run `docker compose down -v`: `-v` deletes the named volumes, i.e. all of Postgres.
@@ -32,7 +34,8 @@ unless asked.
   `git diff <.last-deploy>..HEAD`, waits for the CI gate, checks env keys, host pressure and
   pre-health, syncs the stack, tags each replaced image `:prev`, builds, recreates only what changed,
   health-gates (containers + smoke x3) and rolls back by itself on failure. On success it writes
-  `.last-deploy`.
+  `.last-deploy`, then starts n8n if needed and imports and publishes its workflows ([n8n](#n8n)); n8n is
+  outside the health gate.
 - CI gate (`scripts/lib/ci-gate.sh`): the `ci.yml` run on GitHub for exactly HEAD must have concluded
   `success`. A run still going is polled every 20 s for up to 15 min; a failed or cancelled one aborts
   with its URL and failed jobs (`gh run rerun <id> --failed` for a flaky test). A commit pushed
@@ -42,7 +45,8 @@ unless asked.
   gate, the local tests run instead).
 - `scripts/rollback.sh [--dry-run] [svc...]` swaps services back to `:prev` and runs deploy's health
   gate (containers + smoke); it never waits for CI. It moves images only: migrations and synced stack
-  files stay. A deploy that changed `infra/compose.yml` is undone by reverting the commit and deploying.
+  files stay. One exception: it unpublishes n8n workflows that do not match the worker's rev, even when the
+  gate fails ([n8n](#n8n)). A deploy that changed `infra/compose.yml` is undone by reverting the commit and deploying.
   It records in `.last-deploy` the rev read off the images' `org.opencontainers.image.revision` label
   (deploy.sh builds with `BLUEFLARE_REV=<rev>`; the oldest when services differ), so it stays right
   after a deploy that failed its gate; images built before the label fall back to `prev_rev`.
@@ -76,6 +80,37 @@ loopback-only dashboard, provider logins and API keys in volume `9router-data`, 
 `/opt/stacks/9router/backups`). `worker` reaches it as `http://9router:20128/v1` over the external
 network `blueflare-ai`, which only they share. On a new host create it once before the first `up`
 (`docker network create blueflare-ai`); without it compose refuses to start.
+
+## n8n
+
+`blueflare-n8n` calls the worker's sync cycle phase by phase ([SYNC.md](SYNC.md#who-drives-the-cycle)). It
+reaches only the worker's control server, over the `orchestrator` network: not PostgreSQL, Valkey or
+9router. Its one secret is `WORKER_CONTROL_TOKEN`, which the workflow reads from the environment. Model
+calls stay in `src/ai`: no n8n AI nodes.
+
+- **UI**: `ssh -L 5678:127.0.0.1:5678 <host>`, then `http://localhost:5678`. The first visit creates the
+  owner account. Do that right after the first deploy: until then anyone on the tunnel or the host can.
+- **Workflows** (`infra/n8n/workflows/`, file name = workflow id): git is the source. After a UI edit,
+  download the workflow and commit it over the file, or the next import discards the edit.
+- **On deploy**: `deploy.sh` pulls a changed image before it syncs the stack (a failed pull changes nothing).
+  As its last step, once the new worker is healthy, it runs `compose up n8n` when `compose.yml` changed
+  (`.n8n-reconcile` in the stack = still to do), then imports and publishes when a file differs from the
+  last import (`.n8n-workflows`) or the container is new. A workflow with another phase list aborts every
+  cycle, so nothing is imported while the worker's image is not built from HEAD's `backend/src`. A failure
+  fails the script but rolls nothing back: it prints the commands to run, and `deploy.sh` retries, also on
+  the same HEAD. An import always unpublishes, so a publish must follow; `DEPLOY_N8N_PUBLISH=0` skips it,
+  for a worker still in internal mode.
+- **By hand**: `scripts/n8n-cli.sh publish:workflow|unpublish:workflow --id=blueflare-sync-cycle`,
+  `list:workflow`. Never `docker exec … n8n <command>`: right after a start the second process exceeds the
+  memory limit and kills n8n.
+- **Turning it on**: set `WORKER_ORCHESTRATOR=n8n` and `WORKER_CONTROL_TOKEN` in the stack `.env`, run
+  `deploy/apply-env.sh`, publish. **Off**: unpublish, set `internal`, `apply-env.sh`. Without n8n nothing
+  is lost: the worker runs its own cycles after two intervals.
+- **Rollback**: `rollback.sh` unpublishes the workflow when the worker goes back to a rev with another
+  version of it, also when its health gate fails. After rolling forward again, `import:workflow --input=/workflows/<file>` and publish.
+- **Upgrade**: read the release's breaking changes, change the tag in `infra/compose.yml` and
+  `.env.example`, run `scripts/n8n-smoke.sh`, deploy. n8n migrates its database at start, so going back to
+  an older tag can need a fresh `n8n-data` volume: the next deploy imports, the owner is created again.
 
 ## Backup and restore
 

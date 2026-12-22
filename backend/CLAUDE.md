@@ -12,7 +12,8 @@ what must not break.
 | --- | --- |
 | `config.js` | every non-AI env key and its code default |
 | `server.js`, `keepAlive.js` | API, hourly sweep; `keepAliveTimeout` 65 s (> Caddy upstream idle) |
-| `worker.js`, `workerLoop.js`, `workerHealth.js` | sync cycle (`syncCycle`), loops, heartbeat, transient-vs-fatal error rule |
+| `worker.js`, `workerLoop.js`, `workerHealth.js` | the cycle's passes and the process, loops, heartbeat, transient-vs-fatal error rule |
+| `workerPhases.js`, `workerCycle.js`, `workerControl.js` | ordered phase list of the sync cycle; cycle session (lock, deadline, lease, abort); n8n mode: control server, fallback ([SYNC.md](SYNC.md#who-drives-the-cycle)) |
 | `repository.js`, `viewmodels.js`, `cache.js`, `db.js` | data access and `upsertCanonical`, API view models, Valkey `getOrBuild`, pool + `migrate()` |
 | `listSnapshot.js`, `invalidation.js` | list order snapshot in Valkey + the api's search index, SQL fallback; `invalidateForSlugs` order (movie keys, snapshot, page keys, rebuild, revalidate) |
 | `providers/`, `http.js`, `normalize.js`, `syncSkip.js`, `seasonSplit.js`, `staleSources.js` | NguonC/KKPhim clients, provider HTTP with retries, normalising, summary-fallback rule, season split, stale-source pass |
@@ -81,7 +82,7 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
   gate (`decideAiMatch`) decides; at most 3 real attempts per title/original title/year.
 - Catalog audit: the model only names actions on ids of its own group; the pure gate checks each and a
   refused action refuses the rest of the group; `report` is never applied; apply holds `catalogLock`
-  (shared with `syncCycle`) and writes at most `CATALOG_AUDIT_MAX_ACTIONS` a run.
+  (shared with the sync cycle) and writes at most `CATALOG_AUDIT_MAX_ACTIONS` a run.
 - Season inference never assigns a `multi-season-span`; declines are not retried for
   `BLOCK_RETRY_DAYS` (constant, 7 days).
 - Undo scripts write the DB only; invalidate the affected slugs afterwards.
@@ -123,7 +124,8 @@ Contracts: [API.md](API.md#accounts); limits and internals: [ARCHITECTURE.md](AR
   safe default; the user adds live keys to the stack `.env`. A frontend key also needs an entry
   under `frontend.environment` in `infra/compose.yml`.
 - **New worker pass:** worker only; a `*_MODE=off|dry-run|apply` for anything that writes identity
-  or deletes; identity writes through `tmdbIdentity.js`; invalidate what it changed; place it in the
+  or deletes; identity writes through `tmdbIdentity.js`; add it to `workerPhases.js` (the bucket decides
+  which invalidation gets its slugs) and to the n8n workflow JSON, in the same place; place it in the
   cycle order in [SYNC.md](SYNC.md#cycle-order); log lines in [OBSERVABILITY.md](OBSERVABILITY.md#log-lines).
 - **New API route:** cache keys free of `returnTo`/cookies/user agent; a 404 for unknown slugs; add
   it to [API.md](API.md) and its edge behaviour to [CLOUDFLARE.md](../infra/CLOUDFLARE.md#api-routes-at-the-edge).

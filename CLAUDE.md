@@ -10,14 +10,15 @@ FilmBluesia (`phim.bluesia.net`): Next.js 16 + React 19 App Router in a Node 26 
 on the VPS, behind Caddy (`127.0.0.1:3100`); Cloudflare is only DNS/TLS/proxy/CDN (no Astro, Worker,
 Pages Function, edge runtime or static-host rewrite). `backend/` holds the API, the provider sync
 worker, PostgreSQL, Valkey and the image cache behind `img.bluesia.net`. Server Components call the API
-over the Docker network (`INTERNAL_CATALOG_URL`); client components own playback. Favorites/history
+over the Docker network (`INTERNAL_CATALOG_URL`); client components own playback. n8n (internal, UI on
+loopback only) can drive the worker's sync cycle; the logic stays in `backend/src`. Favorites/history
 live in `localStorage` for guests and sync to the account when signed in (the history row carries the
 last watched episode). NguonC is primary metadata, KKPhim fills gaps and alternate streams. Video
 bytes are never proxied.
 
 ## The running stack
 
-Seven compose services, two `Exited (0)` or idle by design:
+Eight compose services, two `Exited (0)` or idle by design:
 
 | Service | Role |
 | --- | --- |
@@ -28,6 +29,7 @@ Seven compose services, two `Exited (0)` or idle by design:
 | `valkey` | JSON response cache and the list-order snapshot (`catalog:snapshot:*`); `allkeys-lru`, capped |
 | `image-cache-init` | one-shot `mkdir`+`chown` of the image cache dir, then `Exited (0)` |
 | `backup` | offsite dump when the `BACKUP_S3_*` endpoint and keys are set (`BACKUP_ENABLED=false` pauses it); idles otherwise |
+| `n8n` | pinned image, `127.0.0.1:5678` (SSH tunnel); calls the worker's phases when `WORKER_ORCHESTRATOR=n8n` ([OPERATIONS.md](backend/OPERATIONS.md#n8n)) |
 
 Containers are `blueflare-<service>`; services reach each other by service name, never container name. `api` (uid 1000) waits for `image-cache-init` to own the bind mount.
 
@@ -36,7 +38,8 @@ Containers are `blueflare-<service>`; services reach each other by service name,
 None may move into a request path, and no request path may call a provider, TMDB, MDBList or a model.
 
 - Sync cycle (crawl, stale sources, images, identity, merge, enrichment, invalidation, prewarm):
-  `worker`, every `SYNC_INTERVAL_MS` ([SYNC.md](backend/SYNC.md#cycle-order)).
+  `worker`, every `SYNC_INTERVAL_MS`, or phase by phase on n8n's schedule with the worker's own loop as
+  fallback ([SYNC.md](backend/SYNC.md#who-drives-the-cycle)).
 - TMDB AI match: `worker`, own loop every `TMDB_MATCH_AI_LOOP_MS` ([IDENTITY.md](backend/IDENTITY.md#ai-match)).
 - Catalog audit: `worker`, weekly at `CATALOG_AUDIT_DAY`/`CATALOG_AUDIT_HOUR` Vietnam time
   ([IDENTITY.md](backend/IDENTITY.md#catalog-audit-weekly)).
@@ -63,11 +66,12 @@ Frontend commands run from `frontend/` (or `npm --prefix frontend <cmd>`).
 | `npm test` / `cd backend && node --test` | vitest (frontend) / backend suite |
 | `scripts/verify.sh [--changed] [--full\|--full-only] [--ci]` | the verification checklist ([TESTING.md](TESTING.md#verification)) |
 | `scripts/e2e.sh [--update-snapshots]` | browser E2E in the pinned Playwright container |
-| `scripts/deploy.sh [--dry-run] [--skip-ci] [svc...\|all]` | wait for HEAD's green CI run, build changed services, recreate, health gate, auto-rollback ([OPERATIONS.md](backend/OPERATIONS.md#deploy-and-rollback)) |
+| `scripts/deploy.sh [--dry-run] [--skip-ci] [svc...\|all]` | wait for HEAD's green CI run, build changed services, recreate, health gate, auto-rollback; then import and publish the n8n workflows ([OPERATIONS.md](backend/OPERATIONS.md#deploy-and-rollback)) |
 | `scripts/rollback.sh [--dry-run] [svc...]` | swap services back to their `:prev` images |
 
 Both print an `ACTION (by hand)` Cloudflare purge reminder when `frontend` is involved. A rollback
-moves images only: it does not undo migrations or synced stack files.
+moves images only (it does not undo migrations or synced stack files) and unpublishes an n8n workflow that
+does not match the worker. Workflows live in `infra/n8n/workflows/`; an import overwrites any UI edit.
 
 Repo `/home/ubuntu/blueflare`; stack `/opt/stacks/blueflare` (`compose.yml`, `.env`, `deploy/`,
 `data/images/`, `backups/`), built from the repo through `BLUEFLARE_SRC`. `infra/` is the source of
@@ -129,9 +133,10 @@ runbook: [OPERATIONS.md](backend/OPERATIONS.md#backup-and-restore). Third-party 
 `backend/.env.example` is the only env catalogue. A live `KEY=value` line must exist in the stack
 `.env` (secrets, hosts, `POSTGRES_VOLUME`, `ADMIN_EMAILS`, the MATCH models, four identity `*_MODE`;
 `infra/scripts/apply-env.sh` fails the deploy otherwise); a `# KEY=value` line is a knob at its code
-default, kept out of `.env` unless changed. A new key is live only when the code has no safe default.
-`api`/`worker` load the whole `.env`; `frontend`/`backup` only the keys under their `environment:` in
-`infra/compose.yml`. Never print the stack `.env`.
+default, kept out of `.env` unless changed. A new key is live only when the code has no safe default; a secret
+only a non-default mode needs (`WORKER_CONTROL_TOKEN`, for `WORKER_ORCHESTRATOR=n8n`) stays commented.
+`api`/`worker` load the whole `.env`; `frontend`/`backup`/`n8n` only the keys under their `environment:`
+in `infra/compose.yml`. Never print the stack `.env`.
 
 ## Verification
 

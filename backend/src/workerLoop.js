@@ -78,7 +78,7 @@ function timestamp(now) {
   return new Date(now()).toISOString();
 }
 
-function errorDetails(error, stage, failureStreak) {
+export function errorDetails(error, stage, failureStreak) {
   return {
     stage,
     failure_streak: failureStreak,
@@ -87,36 +87,9 @@ function errorDetails(error, stage, failureStreak) {
   };
 }
 
-/**
- * Keep transient PostgreSQL and Valkey failures from taking down the process.
- * Programming/configuration failures still surface as a non-zero exit so
- * Compose can make them visible instead of masking a broken release.
- *
- * A promise that never settles — seen after a host freeze on 2026-09-10 — used
- * to wedge the loop forever with the container still "running". `cycleTimeoutMs`
- * turns that into a fatal exit, and `heartbeatTimeoutMs` keeps a hung Valkey
- * write from doing the same outside the cycle.
- */
-export async function runWorkerLoop(options) {
-  const {
-    initialize,
-    runCycle,
-    writeHeartbeat = async () => {},
-    isTransient = isTransientDependencyError,
-    intervalMs,
-    cycleTimeoutMs = 0,
-    heartbeatTimeoutMs = 10000,
-    retryBaseMs = 1000,
-    retryMaxMs = 60000,
-    now = () => Date.now(),
-    sleep = waitFor,
-    signal,
-    logger = console
-  } = options;
-  let initialized = false;
-  let failureStreak = 0;
-
-  async function heartbeat(status, details = {}) {
+/** Heartbeat writer that never throws: a failed or hung write (bounded) is only logged. */
+export function createHeartbeat({ writeHeartbeat = async () => {}, heartbeatTimeoutMs = 10000, logger = console }) {
+  return async function heartbeat(status, details = {}) {
     try {
       await withDeadline(
         writeHeartbeat(status, details),
@@ -126,10 +99,11 @@ export async function runWorkerLoop(options) {
     } catch (error) {
       logger.warn('[worker] heartbeat write failed', error.message);
     }
-  }
+  };
+}
 
-  async function retry(error, stage) {
-    failureStreak += 1;
+function createRetry({ retryBaseMs = 1000, retryMaxMs = 60000, sleep = waitFor, signal, logger = console }, heartbeat) {
+  return async function retry(error, stage, failureStreak) {
     const delay = retryDelayMs(failureStreak, retryBaseMs, retryMaxMs);
     const details = errorDetails(error, stage, failureStreak);
     await heartbeat('degraded', details);
@@ -138,25 +112,69 @@ export async function runWorkerLoop(options) {
       details.error
     );
     await sleep(delay, signal);
-  }
+  };
+}
 
+/**
+ * Run `initialize` until it succeeds: a transient failure is retried with backoff, anything else is
+ * reported as `failed` and thrown. Returns false when `signal` aborted before it succeeded. Takes
+ * runWorkerLoop's options.
+ */
+export async function initializeWorker(options) {
+  const { initialize, isTransient = isTransientDependencyError, signal } = options;
+  const heartbeat = createHeartbeat(options);
+  const retry = createRetry(options, heartbeat);
+  let failureStreak = 0;
   while (!signal?.aborted) {
-    if (!initialized) {
-      await heartbeat('starting', { failure_streak: failureStreak });
-      try {
-        await initialize();
-        initialized = true;
-        failureStreak = 0;
-      } catch (error) {
-        if (!isTransient(error)) {
-          await heartbeat('failed', errorDetails(error, 'startup', failureStreak + 1));
-          throw error;
-        }
-        await retry(error, 'startup');
-        continue;
+    await heartbeat('starting', { failure_streak: failureStreak });
+    try {
+      await initialize();
+      return true;
+    } catch (error) {
+      failureStreak += 1;
+      if (!isTransient(error)) {
+        await heartbeat('failed', errorDetails(error, 'startup', failureStreak));
+        throw error;
       }
+      await retry(error, 'startup', failureStreak);
     }
+  }
+  return false;
+}
 
+/**
+ * Keep transient PostgreSQL and Valkey failures from taking down the process.
+ * Programming/configuration failures still surface as a non-zero exit so
+ * Compose can make them visible instead of masking a broken release.
+ *
+ * A promise that never settles — seen after a host freeze on 2026-09-10 — used
+ * to wedge the loop forever with the container still "running". A cycle deadline
+ * (`cycleTimeoutMs` here, or the cycle session's own, workerCycle.js) turns that
+ * into a fatal exit, and `heartbeatTimeoutMs` keeps a hung Valkey write from
+ * doing the same outside the cycle.
+ *
+ * Without `initialize` (the n8n fallback, workerControl.js) it starts with the first cycle.
+ */
+export async function runWorkerLoop(options) {
+  const {
+    initialize,
+    runCycle,
+    isTransient = isTransientDependencyError,
+    intervalMs,
+    cycleTimeoutMs = 0,
+    now = () => Date.now(),
+    sleep = waitFor,
+    signal
+  } = options;
+  const heartbeat = createHeartbeat(options);
+  const retry = createRetry(options, heartbeat);
+  let failureStreak = 0;
+
+  if (signal?.aborted) return;
+  if (initialize && !(await initializeWorker(options))) return;
+
+  // A stop during `initialize` still enters one cycle, which skips its own work.
+  do {
     const startedAt = now();
     const startedAtIso = timestamp(() => startedAt);
     await heartbeat('running', {
@@ -179,11 +197,12 @@ export async function runWorkerLoop(options) {
       });
       await sleep(Math.max(1000, intervalMs - elapsed), signal);
     } catch (error) {
+      failureStreak += 1;
       if (error instanceof WorkerCycleTimeoutError || !isTransient(error)) {
-        await heartbeat('failed', errorDetails(error, 'cycle', failureStreak + 1));
+        await heartbeat('failed', errorDetails(error, 'cycle', failureStreak));
         throw error;
       }
-      await retry(error, 'cycle');
+      await retry(error, 'cycle', failureStreak);
     }
-  }
+  } while (!signal?.aborted);
 }

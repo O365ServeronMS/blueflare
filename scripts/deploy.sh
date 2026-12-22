@@ -14,9 +14,16 @@
 #   --skip-ci      do not wait for the GitHub CI result of HEAD; run node --test / vitest here instead
 #   --skip-tests   skip node --test / vitest (the image build still runs next build)
 #   --no-rollback  leave the new containers running when the health gate fails
+#
+# n8n (scripts/lib/n8n.sh) comes last, once the worker it drives is healthy: its container, then the
+# import and publish of its workflows. It is no part of the health gate: a failure there fails the script
+# but rolls nothing back, and running the script again on the same HEAD retries just that.
+# DEPLOY_N8N_PUBLISH=0 imports without publishing: only for the first deploy, while the worker is still
+# in internal mode; later it would stop the live schedule.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/stack.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/ci-gate.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/n8n.sh"
 
 dry=0 force=0 ci=1 tests=1 rollback=1 services=()
 for a in "$@"; do
@@ -49,6 +56,7 @@ git fetch -q origin main || gate "git fetch origin main failed"
 git merge-base --is-ancestor HEAD origin/main || gate "HEAD $(git rev-parse --short HEAD) is not on origin/main; push first"
 rev=$(git rev-parse HEAD)
 prev_rev=$(state_get rev)
+n8n_before=$(n8n_container_id)
 
 # 2. What changed since the running rev.
 changed=
@@ -58,7 +66,10 @@ fi
 if (( ${#services[@]} == 0 )); then
   [[ -n $prev_rev ]] || die "no $STATE_FILE yet: name the services, e.g. scripts/deploy.sh all"
   [[ -n $changed || $prev_rev == "$rev" ]] || die "recorded rev $prev_rev is unknown to this repo; name the services"
-  if [[ $prev_rev == "$rev" ]]; then log "HEAD ${rev:0:7} is already deployed"; exit 0; fi
+  if [[ $prev_rev == "$rev" ]]; then
+    if ! n8n_up_needed && ! n8n_pending "$n8n_before"; then log "HEAD ${rev:0:7} is already deployed"; exit 0; fi
+    log "HEAD ${rev:0:7} is already deployed, its n8n part is not: finishing that"
+  fi
   if grep -Eq '^frontend/' <<<"$changed"; then
     services+=(frontend)
   fi
@@ -69,6 +80,8 @@ if (( ${#services[@]} == 0 )); then
 fi
 compose_changed=0
 diff -q infra/compose.yml "$STACK_DIR/compose.yml" >/dev/null 2>&1 || compose_changed=1
+n8n_up=$compose_changed
+if n8n_up_needed; then n8n_up=1; fi
 # `compose up --no-build` below cannot start a service whose image was never built
 # (a service new in this compose.yml), so build those too.
 if (( compose_changed )); then
@@ -88,7 +101,7 @@ fi
 # 2b. CI gate: the ci.yml run for exactly this commit must have passed on GitHub. It then stands in
 #     for the local tests of step 6 (it ran a superset of them on the same SHA). It also runs for a
 #     docs-only change or named services on the running rev: the stack sync below can still change
-#     production. (HEAD already deployed and no service named has exited in step 2, changing nothing.)
+#     production. (HEAD already deployed, n8n included, and no service named has exited in step 2.)
 ci_passed=0
 if (( ci )); then
   tip=0
@@ -109,10 +122,11 @@ missing=$(comm -23 <(grep -oE '^[A-Z][A-Z_0-9]*=' backend/.env.example | sort -u
                    <(grep -oE '^[A-Z][A-Z_0-9]*=' "$STACK_DIR/.env" | sort -u) | tr -d '=' | tr '\n' ' ')
 [[ -z $missing ]] || gate "$STACK_DIR/.env lacks keys documented in backend/.env.example: $missing"
 
-if (( ${#services[@]} || compose_changed )); then
+if (( ${#services[@]} || compose_changed || n8n_up )); then
   # 4. A build on a starved host is how 09-06 (RAM) and 09-10 (CPU steal) began.
   mem_avail=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
   need=700; if has frontend; then need=1500; fi
+  if [[ -z $n8n_before ]]; then need=$((need + 700)); fi  # its first start adds ~550 MiB
   read -r _ u1 n1 s1 i1 w1 q1 sq1 st1 _ </proc/stat; sleep 3
   read -r _ u2 n2 s2 i2 w2 q2 sq2 st2 _ </proc/stat
   total=$(( (u2 + n2 + s2 + i2 + w2 + q2 + sq2 + st2) - (u1 + n1 + s1 + i1 + w1 + q1 + sq1 + st1) ))
@@ -129,9 +143,22 @@ if (( ${#services[@]} || compose_changed )); then
   fi
 fi
 
+# A workflow lists the phases of HEAD's worker, so it is only for that worker.
+n8n_fits_worker() { has worker || n8n_worker_is_head; }
+N8N_MISFIT="WARNING the worker does not run HEAD's code: n8n workflows not imported. Deploy it: scripts/deploy.sh worker"
+
 if (( dry )); then
   log "sync preview:"
   infra/scripts/sync-stack.sh --dry-run | grep '^WOULD' || echo "    stack files already current"
+  if (( n8n_up )); then log "WOULD PULL the n8n image if missing (before the sync) and run compose up n8n (after the health gate)"; fi
+  if (( n8n_up )) || n8n_pending "$n8n_before"; then
+    if n8n_fits_worker; then
+      log "n8n workflows, last (skipped when n8n is neither changed nor recreated):"
+      n8n_plan | sed 's/^/WOULD RUN n8n /'
+    else
+      log "$N8N_MISFIT"
+    fi
+  fi
   if has frontend; then cf_purge_reminder dry; fi
   exit 0
 fi
@@ -157,13 +184,51 @@ if (( compose_changed )); then
     || die "infra/compose.yml does not validate"
 fi
 
-# 7. Stack files first, so the build and the recreate read the new compose.yml.
+# 7. Stack files first, so the build and the recreate read the new compose.yml. The n8n image even
+#    before that, by the repo's compose.yml and the stack's .env: when the registry fails, the stack is
+#    as it was and the next deploy still sees the change.
+if (( n8n_up )); then
+  compose --project-directory "$STACK_DIR" -f "$ROOT/infra/compose.yml" pull --quiet --policy missing n8n \
+    || die "pulling the n8n image failed; nothing was changed"
+  touch "$N8N_RECONCILE_FILE"
+fi
 sync_out=$(infra/scripts/sync-stack.sh)
 log "synced $(grep -c '^synced:' <<<"$sync_out") stack files"
 
+# The last step of every successful deploy, after .last-deploy names the new rev: the services are fine
+# whatever n8n does, so a failure here fails the script but rolls nothing back.
+sync_n8n() {
+  local up_failed=0
+  if (( n8n_up )); then
+    log "n8n: compose up"
+    if compose up -d --no-build n8n; then rm -f "$N8N_RECONCILE_FILE"; else up_failed=1; fi
+  fi
+  if (( ! up_failed )); then
+    n8n_pending "$n8n_before" || return 0
+    if ! n8n_fits_worker; then log "$N8N_MISFIT"; return 0; fi
+    log "importing the n8n workflows"
+    n8n_import && return 0
+  fi
+  {
+    printf 'the services of %s are deployed, but its n8n workflows are not. Fix n8n, then run scripts/deploy.sh again, or by hand:\n' "${rev:0:7}"
+    if (( up_failed )); then printf '    (cd %s && docker compose up -d --no-build n8n)\n' "$STACK_DIR"; fi
+    n8n_by_hand
+    printf 'until then, to keep an old workflow from driving this worker (it then runs its own cycles):\n'
+    n8n_unpublish_by_hand
+  } >&2
+  die "n8n $( (( up_failed )) && echo 'did not start' || echo 'import failed') (the next scripts/deploy.sh tries again, also on this HEAD)"
+}
+
+# Finishing the n8n part of a rev that is already recorded must not replace what rollback.sh reads there.
+record_deploy() {
+  if (( ${#services[@]} == 0 )) && [[ $prev_rev == "$rev" ]]; then return 0; fi
+  state_write "$rev" "$prev_rev" ${services[@]+"${services[@]}"}
+}
+
 if (( ${#services[@]} == 0 && ! compose_changed )); then
-  state_write "$rev" "$prev_rev"
-  log "no image changes; recorded ${rev:0:7} as deployed"
+  record_deploy
+  log "no image changes; ${rev:0:7} is recorded as deployed"
+  sync_n8n
   exit 0
 fi
 
@@ -179,15 +244,16 @@ if (( ${#services[@]} )); then
   compose build --build-arg BLUEFLARE_REV="$rev" "${services[@]}" || die "build failed; nothing was recreated"
 fi
 
-# 9. Recreate. A compose.yml change may touch any service, so reconcile all.
+# 9. Recreate. A compose.yml change may touch any service, so reconcile all (image-cache-init comes with
+#    the api) but n8n, which must not decide about the others: sync_n8n starts it after the gate.
 #    A failure here (e.g. a new api image that never turns healthy fails frontend's
 #    depends_on) must reach the rollback below, not end the script under `set -e`.
 check=(${services[@]+"${services[@]}"})
 ok=1
 if (( compose_changed )); then
   log "compose.yml changed: reconciling every service"
-  compose up -d --no-build || { log "compose up failed"; ok=0; }
   check=(postgres valkey api worker frontend backup)
+  compose up -d --no-build "${check[@]}" || { log "compose up failed"; ok=0; }
 fi
 if (( ${#services[@]} )); then recreate "${services[@]}" || { log "recreate failed"; ok=0; }; fi
 
@@ -211,7 +277,8 @@ if (( ! ok )); then
   die "deploy of ${rev:0:7} failed its health gate; $STATE_FILE still names ${prev_rev:0:7}"
 fi
 
-state_write "$rev" "$prev_rev" "${services[@]}"
+record_deploy
 if has frontend; then cf_purge_reminder; fi
 docker image prune -f --filter label=com.docker.compose.project=blueflare >/dev/null || true
+sync_n8n
 log "deployed ${rev:0:7}: ${services[*]:-no image changes}"

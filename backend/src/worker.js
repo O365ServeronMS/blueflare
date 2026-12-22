@@ -106,7 +106,10 @@ import {
 import { buildHome, buildList, CATALOG_PAGE_TTL_SECONDS } from './viewmodels.js';
 import { createInvalidator, runWithSnapshotAfter, warmCatalogPayloads } from './invalidation.js';
 import { discardSnapshotMeta, requestSnapshotBuild } from './listSnapshot.js';
+import { assertOrchestratorConfig, runN8nOrchestrator } from './workerControl.js';
+import { createWorkerCycles } from './workerCycle.js';
 import { runWorkerLoop } from './workerLoop.js';
+import { createWorkerPhases } from './workerPhases.js';
 
 const providers = [new NguoncProvider(), new KkphimProvider()];
 let stopping = false;
@@ -135,8 +138,6 @@ const invalidateForSlugs = createInvalidator({
   revalidateFrontend,
   settings: { listTypes: config.invalidateListTypes, depth: config.invalidatePageDepth }
 });
-let lastBackfillRunAt = 0;
-let lastMdblistBackfillRunAt = 0;
 let mdblistBackfillResetDone = false;
 
 function providersFor(names) {
@@ -345,7 +346,6 @@ async function runBackfillPass() {
 }
 
 async function refreshStaleSourcesPass() {
-  if (config.staleSourceMode === 'off' || stopping) return [];
   const stats = await refreshStaleSources({
     mode: config.staleSourceMode,
     providers: providersFor(config.syncProviders),
@@ -371,14 +371,13 @@ async function refreshStaleSourcesPass() {
   const line = '[worker] stale source refresh ' + formatStaleStats(stats);
   if (stats.transient || stats.marked) console.warn(line);
   else console.log(line);
-  return stats.changedSlugs;
+  return { slugs: stats.changedSlugs, stats };
 }
 
 async function refreshHeroTrendingIfDue() {
-  if (!config.tmdbEnabled || !config.tmdbApiKey) return;
   const state = await getHeroTrendingRefreshState();
   const lastSuccessAt = Date.parse(state?.last_success_at || '');
-  if (Number.isFinite(lastSuccessAt) && Date.now() - lastSuccessAt < config.heroTrendingRefreshMs) return;
+  if (Number.isFinite(lastSuccessAt) && Date.now() - lastSuccessAt < config.heroTrendingRefreshMs) return { stats: { due: false } };
 
   try {
     const refreshed = await withHeroTrendingRefreshLock(async () => {
@@ -424,7 +423,6 @@ async function refreshHeroTrendingIfDue() {
  * Purging waits for image-heal to finish so heal can still swap in fresh URLs first.
  */
 async function checkImageHosts() {
-  if (!config.imageHostCheckEnabled || stopping) return [];
   const heal = await getCrawlCheckpoint('nguonc', 'image-heal', 1);
   const store = createLocalImageStore(config.imageCacheDir);
   const result = await runImageHostCheck({
@@ -448,7 +446,10 @@ async function checkImageHosts() {
   if (!result) return [];
   console.log('[worker] image host check probed=' + result.probed + ' dead=' + (result.dead.join(',') || '-') +
     ' verdicts=' + JSON.stringify(result.verdicts) + ' purged=' + result.changedSlugs.length + ' assetsDeleted=' + result.assetsDeleted);
-  return result.changedSlugs;
+  return {
+    slugs: result.changedSlugs,
+    stats: { probed: result.probed, dead: result.dead.length, assetsDeleted: result.assetsDeleted }
+  };
 }
 
 /**
@@ -459,7 +460,6 @@ async function checkImageHosts() {
  * rows still broken borrow the image another provider source stored.
  */
 async function healImageSources() {
-  if (!config.imageHealEnabled || stopping) return [];
   const provider = providers.find((candidate) => candidate.name === 'nguonc');
   if (!provider) return [];
 
@@ -502,16 +502,15 @@ async function healImageSources() {
   if (pages || alternate) {
     console.log('[worker] image heal pages=' + pages + ' changed=' + changed.length + ' fromAlternate=' + alternate);
   }
-  return [...new Set(changed)];
+  return { slugs: [...new Set(changed)], stats: { pages, fromAlternate: alternate } };
 }
 
 /**
  * Provider TMDB/IMDb ids (providerIdentitySync.js): refresh the ids stored on provider records from
  * the list pages, then decide and (in apply, per enabled tier) write each row's identity. Runs inside
- * syncCycle, so under catalogLock, and before invalidation.
+ * the sync cycle, so under catalogLock, and before invalidation.
  */
 async function providerIdentityPass() {
-  if (config.providerTmdbMode === 'off' || stopping) return [];
   const walk = await refreshProviderIdClaims({
     providers,
     normalize: summaryFallback,
@@ -524,11 +523,10 @@ async function providerIdentityPass() {
   });
   const resolved = stopping ? { mode: config.providerTmdbMode, checked: 0, skipped: 0, slugs: [] } : await resolveProviderIdentities();
   if (walk.pages || resolved.checked) console.log(formatProviderIdentityStats(walk, { assigned: 0, merged: 0, planned: 0, queued: 0, blocked: 0, conflict: 0, imdbFilled: 0, lookups: 0, capped: 0, errors: 0, reasons: {}, ...resolved }));
-  return resolved.slugs;
+  return { slugs: resolved.slugs, stats: { ...resolved, pages: walk.pages } };
 }
 
 async function refreshTmdbImages() {
-  if (!config.tmdbEnabled || !config.tmdbImageSyncEnabled || !config.tmdbApiKey) return [];
   const candidates = await listTmdbImageCandidates();
   const results = await mapLimit(candidates, config.tmdbImageSyncConcurrency, async (movie) => {
     try {
@@ -544,7 +542,7 @@ async function refreshTmdbImages() {
       return null;
     }
   });
-  return results.filter(Boolean).map((movie) => movie.canonical_slug);
+  return { slugs: results.filter(Boolean).map((movie) => movie.canonical_slug), stats: { checked: candidates.length } };
 }
 
 /**
@@ -555,7 +553,6 @@ async function refreshTmdbImages() {
  * exact match is accepted, so most candidates are expected to be declined.
  */
 async function refreshTmdbImageFallbacks() {
-  if (!config.tmdbEnabled || !config.tmdbImageFallbackEnabled || !config.tmdbApiKey) return [];
   const candidates = await listTmdbImageFallbackCandidates();
   if (!candidates.length) return [];
 
@@ -579,7 +576,7 @@ async function refreshTmdbImageFallbacks() {
     }
   });
   console.log('[worker] tmdb image fallback checked=' + candidates.length + ' matched=' + matched);
-  return results.filter(Boolean).map((movie) => movie.canonical_slug);
+  return { slugs: results.filter(Boolean).map((movie) => movie.canonical_slug), stats: { checked: candidates.length, matched } };
 }
 
 /**
@@ -593,7 +590,6 @@ async function refreshTmdbImageFallbacks() {
  * the score arrives later, on the MDBList pass, which does its own invalidation.
  */
 async function refreshTmdbLookups() {
-  if (!config.tmdbEnabled || !config.tmdbLookupEnabled || !config.tmdbApiKey) return;
   const candidates = await listTmdbLookupCandidates();
   if (!candidates.length) return;
 
@@ -617,6 +613,7 @@ async function refreshTmdbLookups() {
   console.log('[worker] tmdb lookup checked=' + candidates.length +
     ' matched=' + counts.matched + ' unmatched=' + counts.unmatched +
     ' ambiguous=' + counts.ambiguous + ' error=' + counts.error);
+  return { stats: { checked: candidates.length, ...counts } };
 }
 
 /**
@@ -627,7 +624,6 @@ async function refreshTmdbLookups() {
  * time and its response carries its own TTL, so nothing here needs purging.
  */
 async function refreshTmdbRecommendations() {
-  if (!config.tmdbEnabled || !config.tmdbRecommendationsEnabled || !config.tmdbApiKey) return;
   const candidates = await listTmdbRecommendationCandidates();
   if (!candidates.length) return;
 
@@ -650,6 +646,7 @@ async function refreshTmdbRecommendations() {
   console.log('[worker] tmdb recommendations checked=' + candidates.length +
     ' ok=' + counts.ok + ' empty=' + counts.empty +
     ' not_found=' + counts.not_found + ' error=' + counts.error);
+  return { stats: { checked: candidates.length, ...counts } };
 }
 
 /**
@@ -662,7 +659,6 @@ async function refreshTmdbRecommendations() {
  * detail payload just gained a cast strip.
  */
 async function refreshTmdbMatches() {
-  if (!config.tmdbEnabled || !config.tmdbMatchEnabled || !config.tmdbApiKey) return [];
   const candidates = await listTmdbMatchCandidates();
   if (!candidates.length) return [];
 
@@ -698,7 +694,7 @@ async function refreshTmdbMatches() {
   console.log('[worker] tmdb match checked=' + candidates.length +
     ' verified=' + counts.verified + ' none=' + counts.none +
     ' unverifiable=' + counts.unverifiable + ' error=' + counts.error);
-  return changed;
+  return { slugs: changed, stats: { checked: candidates.length, ...counts } };
 }
 
 /**
@@ -710,7 +706,6 @@ async function refreshTmdbMatches() {
  * through `getOrBuild` also leaves the list responses warm in Valkey.
  */
 async function prewarmHotImages() {
-  if (!config.imagePrewarmEnabled) return;
   let payloads;
   try {
     payloads = await warmCatalog(config.imagePrewarmPageDepth);
@@ -723,6 +718,7 @@ async function prewarmHotImages() {
   const line = '[worker] image prewarm ' + formatPrewarmStats(stats);
   if (stats.declined || stats.failed) console.warn(line);
   else console.log(line);
+  return { stats };
 }
 
 /**
@@ -734,7 +730,6 @@ let mergeStalledCycles = 0;
 
 async function reconcileDuplicates() {
   const mode = config.mergeDuplicatesMode;
-  if (mode === 'off' || stopping) return [];
   const startedAt = Date.now();
   const { pairs, ambiguous } = await planCatalogMerges();
   const evidence = {};
@@ -744,7 +739,7 @@ async function reconcileDuplicates() {
   if (mode === 'dry-run') {
     const sample = pairs.slice(0, 5).map((pair) => pair.drop.canonical_slug + '->' + pair.keep.canonical_slug).join(' ');
     console.log('[worker] duplicate merge dry-run pairs=' + pairs.length + ' ambiguous=' + ambiguous.length + ' evidence=' + evidenceText + ' planMs=' + planMs + ' sample=' + sample);
-    return [];
+    return { stats: { mode, pairs: pairs.length, ambiguous: ambiguous.length } };
   }
   const slugs = [];
   let merged = 0;
@@ -776,150 +771,7 @@ async function reconcileDuplicates() {
     remaining, skipped, ambiguous: ambiguous.length, stalledCycles: mergeStalledCycles, pendingThreshold: config.mergeAlertPending
   });
   for (const alert of alerts) console.warn('[worker] ALERT duplicate merge ' + alert);
-  return slugs;
-}
-
-// The list snapshot is built at the end of every cycle, also when a pass threw: several passes
-// have no catch, and a cycle cut short would otherwise leave the snapshot behind its changes.
-async function syncCycle() {
-  await runWithSnapshotAfter(syncCycleBody, requestSnapshotBuild);
-  if (!stopping) await prewarmHotImages();
-}
-
-async function syncCycleBody() {
-  upsertIdentityGuard.resetBudget();
-  const headResults = [];
-  if (config.syncEnabled) {
-    for (const provider of providersFor(config.syncProviders)) {
-      if (stopping) break;
-      headResults.push(await syncProvider(provider));
-    }
-  }
-
-  let backfillResults = [];
-  if (config.backfillEnabled && !stopping && Date.now() - lastBackfillRunAt >= config.backfillIntervalMs) {
-    lastBackfillRunAt = Date.now();
-    backfillResults = await runBackfillPass();
-  }
-
-  const staleSlugs = await refreshStaleSourcesPass().catch((error) => {
-    console.warn('[worker] stale source pass failed', error.message);
-    return [];
-  });
-
-  const healedImageSlugs = await healImageSources().catch((error) => {
-    console.warn('[worker] image heal pass failed', error.message);
-    return [];
-  });
-  const purgedImageSlugs = await checkImageHosts().catch((error) => {
-    console.warn('[worker] image host check failed', error.message);
-    return [];
-  });
-  const tmdbImageSlugs = await refreshTmdbImages().catch((error) => {
-    console.warn('[worker] tmdb image pass failed', error.message);
-    return [];
-  });
-  const tmdbFallbackSlugs = await refreshTmdbImageFallbacks().catch((error) => {
-    console.warn('[worker] tmdb image fallback pass failed', error.message);
-    return [];
-  });
-  const providerIdSlugs = await providerIdentityPass().catch((error) => {
-    console.warn('[worker] provider identity pass failed', error.message);
-    return [];
-  });
-  const mergedSlugs = await reconcileDuplicates().catch((error) => {
-    console.warn('[worker] duplicate merge pass failed', error.message);
-    return [];
-  });
-  const changedSlugs = [...new Set([
-    ...mergedSlugs,
-    ...providerIdSlugs,
-    ...staleSlugs,
-    ...headResults.flatMap((result) => result.changedSlugs),
-    ...backfillResults.flatMap((result) => result.changedSlugs),
-    ...healedImageSlugs,
-    ...purgedImageSlugs,
-    ...tmdbImageSlugs,
-    ...tmdbFallbackSlugs
-  ])];
-  if (changedSlugs.length > 0) {
-    await invalidateForSlugs(changedSlugs);
-    console.log('[worker] resource invalidation changed=' + changedSlugs.length + ' home precomputed');
-  } else {
-    console.warn('[worker] no canonical changes; existing cache remains active');
-  }
-
-  const ratingChangedSlugs = [];
-  if (!stopping) ratingChangedSlugs.push(...await refreshMdblistRatings());
-  if (!stopping) await refreshTmdbLookups();
-  if (!stopping) {
-    await refreshTmdbRecommendations().catch((error) => {
-      console.warn('[worker] tmdb recommendations pass failed', error.message);
-    });
-  }
-  if (!stopping) {
-    ratingChangedSlugs.push(...await refreshTmdbCredits().catch((error) => {
-      console.warn('[worker] tmdb credits pass failed', error.message);
-      return [];
-    }));
-  }
-  if (!stopping) {
-    ratingChangedSlugs.push(...await syncTmdbReviews().catch((error) => {
-      console.warn('[worker] tmdb reviews pass failed', error.message);
-      return [];
-    }));
-  }
-  if (!stopping) {
-    ratingChangedSlugs.push(...await refreshTmdbMatches().catch((error) => {
-      console.warn('[worker] tmdb match pass failed', error.message);
-      return [];
-    }));
-  }
-  // With the loop on, its own wake-ups spend the OpenRouter budget; the two never run the same pass.
-  if (!stopping && !aiLoopEnabled(config)) {
-    ratingChangedSlugs.push(...await refreshTmdbAiMatches().catch((error) => {
-      console.warn('[worker] tmdb ai match pass failed', error.message);
-      return [];
-    }));
-  }
-  // Dry-run is the report script's job: it cannot page, so every cycle would replay the same batch.
-  if (!stopping && config.tmdbIdentityMode === 'apply') {
-    const promoted = await promoteVerifiedMatches().catch((error) => {
-      console.warn('[worker] tmdb identity promotion failed', error.message);
-      return null;
-    });
-    if (promoted?.checked) {
-      console.log('[worker] tmdb identity promote checked=' + promoted.checked + ' assigned=' + promoted.assigned +
-        ' merged=' + promoted.merged + ' blocked=' + promoted.blocked + ' conflict=' + promoted.conflict);
-      ratingChangedSlugs.push(...promoted.slugs);
-    }
-  }
-  if (!stopping && config.tmdbSeasonInferMode !== 'off') {
-    const inferred = await refreshSeasonInference().catch((error) => {
-      console.warn('[worker] tmdb season infer failed', error.message);
-      return null;
-    });
-    if (inferred?.checked) {
-      console.log('[worker] tmdb season infer mode=' + inferred.mode + ' checked=' + inferred.checked + ' assigned=' + inferred.assigned +
-        ' merged=' + inferred.merged + ' blocked=' + inferred.blocked + ' reasons=' + JSON.stringify(inferred.reasons) +
-        ' planned=' + inferred.planned);
-      ratingChangedSlugs.push(...inferred.slugs);
-    }
-  }
-  if (!stopping && config.tmdbMatchEnabled) {
-    const corrected = await correctGuessedLookupIds().catch((error) => {
-      console.warn('[worker] tmdb lookup correction failed', error.message);
-      return [];
-    });
-    if (corrected.length) console.log('[worker] tmdb lookup corrected=' + corrected.length);
-    ratingChangedSlugs.push(...corrected);
-  }
-  if (!stopping) ratingChangedSlugs.push(...await refreshMdblistBackfill());
-  if (ratingChangedSlugs.length) {
-    await invalidateForSlugs([...new Set(ratingChangedSlugs)]).catch((error) => {
-      console.warn('[worker] rating invalidation failed', error.message);
-    });
-  }
+  return { slugs, stats: { mode, merged, skipped, remaining, ambiguous: ambiguous.length } };
 }
 
 /**
@@ -931,8 +783,6 @@ async function syncCycleBody() {
  * prewarmer then re-reads, which leaves the prewarmer warming the newest data.
  */
 async function refreshMdblistRatings() {
-  if (!config.mdblistEnabled || !config.mdblistApiKeys.length) return [];
-
   const sources = [];
   try {
     for (const bucket of config.mdblistRatingTypes) {
@@ -965,7 +815,7 @@ async function refreshMdblistRatings() {
   const line = '[worker] mdblist ratings ' + formatMdblistStats(stats);
   if (stats.declined || Object.keys(stats.errors).length) console.warn(line);
   else console.log(line);
-  return stats.changedSlugs;
+  return { slugs: stats.changedSlugs, stats };
 }
 
 /**
@@ -976,10 +826,6 @@ async function refreshMdblistRatings() {
  * MDBLIST_BACKFILL_RESET=true forces it back to the start once per process.
  */
 async function refreshMdblistBackfill() {
-  if (!config.mdblistBackfillEnabled || !config.mdblistApiKeys.length) return [];
-  if (Date.now() - lastMdblistBackfillRunAt < config.mdblistBackfillIntervalMs) return [];
-  lastMdblistBackfillRunAt = Date.now();
-
   if (config.mdblistBackfillReset && !mdblistBackfillResetDone) {
     await saveMdblistBackfillCursor({ reset: true }).catch(() => {});
     mdblistBackfillResetDone = true;
@@ -1014,8 +860,83 @@ async function refreshMdblistBackfill() {
   if (stats.declined === 'headroom' && !realErrors.length) console.info(line);
   else if (stats.declined || realErrors.length) console.warn(line);
   else console.log(line);
-  return stats.changedSlugs;
+  return { slugs: stats.changedSlugs, stats };
 }
+
+async function promoteIdentities() {
+  const promoted = await promoteVerifiedMatches();
+  if (!promoted?.checked) return [];
+  console.log('[worker] tmdb identity promote checked=' + promoted.checked + ' assigned=' + promoted.assigned +
+    ' merged=' + promoted.merged + ' blocked=' + promoted.blocked + ' conflict=' + promoted.conflict);
+  return { slugs: promoted.slugs, stats: promoted };
+}
+
+async function inferSeasons() {
+  const inferred = await refreshSeasonInference();
+  if (!inferred?.checked) return [];
+  console.log('[worker] tmdb season infer mode=' + inferred.mode + ' checked=' + inferred.checked + ' assigned=' + inferred.assigned +
+    ' merged=' + inferred.merged + ' blocked=' + inferred.blocked + ' reasons=' + JSON.stringify(inferred.reasons) +
+    ' planned=' + inferred.planned);
+  return { slugs: inferred.slugs, stats: inferred };
+}
+
+async function correctLookupIds() {
+  const corrected = await correctGuessedLookupIds();
+  if (corrected.length) console.log('[worker] tmdb lookup corrected=' + corrected.length);
+  return corrected;
+}
+
+// Also built when the cycle ends early: several passes have no catch, and a cycle cut short would
+// otherwise leave the snapshot behind its changes.
+const buildCycleSnapshot = () => runWithSnapshotAfter(async () => {}, requestSnapshotBuild);
+
+// The sync cycle, in order (workerPhases.js holds the order, the guards and the catches).
+const phases = createWorkerPhases({
+  config,
+  headProviders: providers,
+  isStopping: () => stopping,
+  aiLoopEnabled: () => aiLoopEnabled(config),
+  invalidateForSlugs,
+  buildSnapshot: buildCycleSnapshot,
+  passes: {
+    head: syncProvider,
+    backfill: runBackfillPass,
+    'hero-trending': refreshHeroTrendingIfDue,
+    'stale-sources': refreshStaleSourcesPass,
+    'image-heal': healImageSources,
+    'image-host-check': checkImageHosts,
+    'tmdb-images': refreshTmdbImages,
+    'tmdb-image-fallback': refreshTmdbImageFallbacks,
+    'provider-ids': providerIdentityPass,
+    'duplicate-merge': reconcileDuplicates,
+    'mdblist-ratings': refreshMdblistRatings,
+    'tmdb-lookups': refreshTmdbLookups,
+    'tmdb-recommendations': refreshTmdbRecommendations,
+    'tmdb-credits': refreshTmdbCredits,
+    'tmdb-reviews': syncTmdbReviews,
+    'tmdb-match': refreshTmdbMatches,
+    'tmdb-ai-match': refreshTmdbAiMatches,
+    'tmdb-identity-promote': promoteIdentities,
+    'tmdb-season-infer': inferSeasons,
+    'tmdb-lookup-correct': correctLookupIds,
+    'mdblist-backfill': refreshMdblistBackfill,
+    'image-prewarm': prewarmHotImages
+  }
+});
+
+const cycles = createWorkerCycles({
+  phases,
+  lock: catalogLock,
+  invalidate: invalidateForSlugs,
+  buildSnapshot: buildCycleSnapshot,
+  // Not at begin: the audit shares this guard while it holds the lock.
+  onLocked: () => upsertIdentityGuard.resetBudget(),
+  isStopping: () => stopping,
+  // A cycle that outlives the heartbeat TTL is already reported as a dead
+  // worker by /api/health, so treat it as one: exit and let Compose restart.
+  deadlineMs: config.workerHeartbeatTtlSeconds * 1000,
+  idleMs: config.workerN8nPhaseIdleMs
+});
 
 const stopController = new AbortController();
 function stop(signal) {
@@ -1030,6 +951,7 @@ process.on('SIGINT', () => stop('SIGINT'));
 // Read the AI env once at startup: a broken setting (NINEROUTER_API_KEY without NINEROUTER_BASE_URL) fails here, loudly,
 // and deprecated names print their warning once instead of on the first AI call.
 getAi();
+assertOrchestratorConfig(config);
 
 let aiLoop = null;
 function startTmdbMatchAiLoop() {
@@ -1040,7 +962,7 @@ function startTmdbMatchAiLoop() {
   }).catch((error) => console.error('[worker] tmdb ai match loop stopped unexpectedly', error));
 }
 
-// Weekly catalog audit (fifth loop). Its writes share catalogLock with syncCycle, so they never overlap a sync.
+// Weekly catalog audit (fifth loop). Its writes share catalogLock with the sync cycle, so they never overlap a sync.
 let auditLoop = null;
 function startCatalogAuditLoop() {
   if (auditLoop || config.catalogAuditMode === 'off') return;
@@ -1055,28 +977,36 @@ function startCatalogAuditLoop() {
 // Before migrate(): its connection is the pool's first and must carry the worker profile.
 configurePool('worker');
 
+// The loops need the migrated schema (ai_quota_ledger); they start once, after the first successful migrate.
+// The list snapshot is built before the loops start; requestSnapshotBuild never rejects.
+async function initialize() {
+  await migrate();
+  await logPostgresJit('worker');
+  await requestSnapshotBuild({ minGapMs: 0 });
+  startTmdbMatchAiLoop();
+  startCatalogAuditLoop();
+}
+
+const driver = {
+  initialize,
+  writeHeartbeat: writeWorkerHeartbeat,
+  intervalMs: config.syncIntervalMs,
+  signal: stopController.signal
+};
+
 try {
-  await runWorkerLoop({
-    // The loop needs the migrated schema (ai_quota_ledger); it is started once, after the first successful migrate.
-    // The list snapshot is built before the loops start; requestSnapshotBuild never rejects.
-    initialize: async () => {
-      await migrate();
-      await logPostgresJit('worker');
-      await requestSnapshotBuild({ minGapMs: 0 });
-      startTmdbMatchAiLoop();
-      startCatalogAuditLoop();
-    },
-    runCycle: async () => {
-      await refreshHeroTrendingIfDue();
-      if (!stopping) await catalogLock.run(syncCycle);
-    },
-    writeHeartbeat: writeWorkerHeartbeat,
-    intervalMs: config.syncIntervalMs,
-    // A cycle that outlives the heartbeat TTL is already reported as a dead
-    // worker by /api/health, so treat it as one: exit and let Compose restart.
-    cycleTimeoutMs: config.workerHeartbeatTtlSeconds * 1000,
-    signal: stopController.signal
-  });
+  if (config.workerOrchestrator === 'n8n') {
+    await runN8nOrchestrator({
+      ...driver,
+      cycles,
+      phases,
+      token: config.workerControlToken,
+      host: config.workerControlHost,
+      port: config.workerControlPort
+    });
+  } else {
+    await runWorkerLoop({ ...driver, runCycle: cycles.runAll });
+  }
 } catch (error) {
   console.error('[worker] fatal worker failure', error);
   process.exitCode = 1;

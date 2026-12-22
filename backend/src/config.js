@@ -285,6 +285,14 @@ export const config = Object.freeze({
   // intervals plus a small allowance distinguishes a slow cycle from a dead
   // worker without another hand-tuned deployment knob.
   workerHeartbeatTtlSeconds: Math.max(60, Math.ceil(((syncIntervalMs * 2) + (5 * 60 * 1000)) / 1000)),
+  // Who drives the sync cycle: internal (the worker's own loop) or n8n (phase by phase over the control
+  // server, workerControl.js). Checked by the worker at startup, not here: the api loads this file too.
+  workerOrchestrator: String(process.env.WORKER_ORCHESTRATOR || 'internal'),
+  workerControlToken: String(process.env.WORKER_CONTROL_TOKEN || ''),
+  workerControlHost: String(process.env.WORKER_CONTROL_HOST || '127.0.0.1'),
+  workerControlPort: integer('WORKER_CONTROL_PORT', 3300, 1),
+  // An n8n-driven cycle is aborted when n8n makes no call for this long between two phases.
+  workerN8nPhaseIdleMs: integer('WORKER_N8N_PHASE_IDLE_MS', 5 * 60 * 1000, 1000),
   // Backfill: walks older pages behind a persisted checkpoint. Runs on its own
   // cadence (backfillIntervalMs) independent of the head-sync interval above.
   backfillEnabled: boolean('BACKFILL_ENABLED', true),

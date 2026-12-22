@@ -7,9 +7,11 @@
 #
 # With no service names, rolls back what $STACK_DIR/.last-deploy says the last
 # deploy rebuilt. Only images move: stack files synced from infra/ and any
-# migration the API already ran stay as they are.
+# migration the API already ran stay as they are. When the worker goes back to a rev
+# with other n8n workflows, those imported are unpublished (scripts/lib/n8n.sh).
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/stack.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/n8n.sh"
 
 dry=0 services=()
 for a in "$@"; do
@@ -43,13 +45,21 @@ if (( dry )); then
   exit 0
 fi
 
+worker_swaps=0
+for s in "${services[@]}"; do
+  if [[ $s == worker && -n $(img_id blueflare-worker:prev) ]]; then worker_swaps=1; fi
+done
 log "rolling back ${services[*]}"
 swap_images "${services[@]}"
-recreate "${services[@]}"
-
 ok=1
-for s in "${services[@]}"; do wait_healthy "$s" || ok=0; done
+recreate "${services[@]}" || { log "recreate failed"; ok=0; }
+
+if (( ok )); then
+  for s in "${services[@]}"; do wait_healthy "$s" || ok=0; done
+fi
 if (( ok )); then log "smoke"; smoke || ok=0; fi
+# Also after a failed gate: the worker is on the other image either way.
+if (( worker_swaps )); then n8n_after_worker_rollback "$(img_rev blueflare-worker:latest)"; fi
 (( ok )) || die "rollback failed its health gate; the fault is probably not the deploy (run the prod-health skill). Run this script again to roll forward."
 
 if (( has_frontend )); then cf_purge_reminder; fi

@@ -1,0 +1,1499 @@
+{
+  "id": "blueflare-sync-cycle",
+  "name": "blueflare-sync-cycle",
+  "active": false,
+  "nodes": [
+    {
+      "id": "every-15-minutes",
+      "name": "every 15 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "begin",
+      "name": "begin",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://worker:3300/internal/worker/cycle",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ executionId: $execution.id }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "neverError": true,
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "onError": "stopWorkflow",
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "started",
+      "name": "started?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "or",
+          "conditions": [
+            {
+              "id": "started-200",
+              "leftValue": "={{ $json.statusCode }}",
+              "rightValue": 200,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "started-201",
+              "leftValue": "={{ $json.statusCode }}",
+              "rightValue": 201,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "busy",
+      "name": "busy?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        160
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "or",
+          "conditions": [
+            {
+              "id": "busy-409",
+              "leftValue": "={{ $json.statusCode }}",
+              "rightValue": 409,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "skipped",
+      "name": "skipped",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "refused",
+      "name": "refused",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        880,
+        280
+      ],
+      "parameters": {
+        "errorMessage": "=begin answered HTTP {{ $json.statusCode }}: {{ $json.body.error }}"
+      }
+    },
+    {
+      "id": "hero-trending",
+      "name": "01 hero-trending",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/hero-trending",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "nguonc-head",
+      "name": "02 nguonc-head",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/nguonc-head",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "kkphim-head",
+      "name": "03 kkphim-head",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/kkphim-head",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "backfill",
+      "name": "04 backfill",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        780,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/backfill",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "stale-sources",
+      "name": "05 stale-sources",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/stale-sources",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "image-heal",
+      "name": "06 image-heal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1340,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/image-heal",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "image-host-check",
+      "name": "07 image-host-check",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1560,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/image-host-check",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-images",
+      "name": "08 tmdb-images",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1840,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-images",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-image-fallback",
+      "name": "09 tmdb-image-fallback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2060,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-image-fallback",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "provider-ids",
+      "name": "10 provider-ids",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2340,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/provider-ids",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "duplicate-merge",
+      "name": "11 duplicate-merge",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2620,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/duplicate-merge",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "invalidate-catalog",
+      "name": "12 invalidate-catalog",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2900,
+        580
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/invalidate-catalog",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "mdblist-ratings",
+      "name": "13 mdblist-ratings",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/mdblist-ratings",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-lookups",
+      "name": "14 tmdb-lookups",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-lookups",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-recommendations",
+      "name": "15 tmdb-recommendations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-recommendations",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-credits",
+      "name": "16 tmdb-credits",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-credits",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-reviews",
+      "name": "17 tmdb-reviews",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-reviews",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-match",
+      "name": "18 tmdb-match",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-match",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-ai-match",
+      "name": "19 tmdb-ai-match",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-ai-match",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-identity-promote",
+      "name": "20 tmdb-identity-promote",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-identity-promote",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-season-infer",
+      "name": "21 tmdb-season-infer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-season-infer",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "tmdb-lookup-correct",
+      "name": "22 tmdb-lookup-correct",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-lookup-correct",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "mdblist-backfill",
+      "name": "23 mdblist-backfill",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/mdblist-backfill",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "invalidate-enrichment",
+      "name": "24 invalidate-enrichment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2480,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/invalidate-enrichment",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "list-snapshot",
+      "name": "25 list-snapshot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        1260
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/list-snapshot",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "image-prewarm",
+      "name": "26 image-prewarm",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        1260
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/image-prewarm",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "end",
+      "name": "end",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        560,
+        1260
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/end",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "note-begin",
+      "name": "note begin",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -240
+      ],
+      "parameters": {
+        "width": 1080,
+        "height": 640,
+        "color": 7,
+        "content": "## Sync cycle\nThe worker owns the order, the lock, the deadline and every error; this workflow only calls the next phase (backend/SYNC.md, \"Who drives the cycle\"). A tick that meets an open cycle ends in **skipped**.\n\nGit is the source: infra/n8n/workflows/blueflare-sync-cycle.json. Export UI edits back to it, or the next import overwrites them."
+      }
+    },
+    {
+      "id": "note-0",
+      "name": "note step 0",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        480
+      ],
+      "parameters": {
+        "width": 220,
+        "height": 280,
+        "color": 7,
+        "content": "### Hero trending (outside the catalog lock)"
+      }
+    },
+    {
+      "id": "note-1",
+      "name": "note step 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        240,
+        480
+      ],
+      "parameters": {
+        "width": 440,
+        "height": 280,
+        "color": 7,
+        "content": "### 1. Head sync"
+      }
+    },
+    {
+      "id": "note-2",
+      "name": "note step 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        740,
+        480
+      ],
+      "parameters": {
+        "width": 220,
+        "height": 280,
+        "color": 7,
+        "content": "### 2. Backfill"
+      }
+    },
+    {
+      "id": "note-3",
+      "name": "note step 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1020,
+        480
+      ],
+      "parameters": {
+        "width": 220,
+        "height": 280,
+        "color": 7,
+        "content": "### 3. Stale sources"
+      }
+    },
+    {
+      "id": "note-4",
+      "name": "note step 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1300,
+        480
+      ],
+      "parameters": {
+        "width": 440,
+        "height": 280,
+        "color": 7,
+        "content": "### 4. Image repair"
+      }
+    },
+    {
+      "id": "note-5",
+      "name": "note step 5",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1800,
+        480
+      ],
+      "parameters": {
+        "width": 440,
+        "height": 280,
+        "color": 7,
+        "content": "### 5. TMDB images"
+      }
+    },
+    {
+      "id": "note-6",
+      "name": "note step 6",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2300,
+        480
+      ],
+      "parameters": {
+        "width": 220,
+        "height": 280,
+        "color": 7,
+        "content": "### 6. Provider ids"
+      }
+    },
+    {
+      "id": "note-7",
+      "name": "note step 7",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2580,
+        480
+      ],
+      "parameters": {
+        "width": 220,
+        "height": 280,
+        "color": 7,
+        "content": "### 7. Duplicate merge"
+      }
+    },
+    {
+      "id": "note-8",
+      "name": "note step 8",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2860,
+        480
+      ],
+      "parameters": {
+        "width": 220,
+        "height": 280,
+        "color": 4,
+        "content": "### 8. Invalidation #1"
+      }
+    },
+    {
+      "id": "note-9",
+      "name": "note step 9",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        820
+      ],
+      "parameters": {
+        "width": 2420,
+        "height": 280,
+        "color": 7,
+        "content": "### 9. Enrichment"
+      }
+    },
+    {
+      "id": "note-10",
+      "name": "note step 10",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2440,
+        820
+      ],
+      "parameters": {
+        "width": 220,
+        "height": 280,
+        "color": 4,
+        "content": "### 10. Invalidation #2"
+      }
+    },
+    {
+      "id": "note-11",
+      "name": "note step 11",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        1160
+      ],
+      "parameters": {
+        "width": 220,
+        "height": 280,
+        "color": 7,
+        "content": "### 11. List snapshot"
+      }
+    },
+    {
+      "id": "note-12",
+      "name": "note step 12",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        240,
+        1160
+      ],
+      "parameters": {
+        "width": 220,
+        "height": 280,
+        "color": 7,
+        "content": "### 12. Image prewarm"
+      }
+    }
+  ],
+  "connections": {
+    "every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "begin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "begin": {
+      "main": [
+        [
+          {
+            "node": "started?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "started?": {
+      "main": [
+        [
+          {
+            "node": "01 hero-trending",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "busy?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "busy?": {
+      "main": [
+        [
+          {
+            "node": "skipped",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "refused",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "01 hero-trending": {
+      "main": [
+        [
+          {
+            "node": "02 nguonc-head",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "02 nguonc-head": {
+      "main": [
+        [
+          {
+            "node": "03 kkphim-head",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "03 kkphim-head": {
+      "main": [
+        [
+          {
+            "node": "04 backfill",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "04 backfill": {
+      "main": [
+        [
+          {
+            "node": "05 stale-sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "05 stale-sources": {
+      "main": [
+        [
+          {
+            "node": "06 image-heal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "06 image-heal": {
+      "main": [
+        [
+          {
+            "node": "07 image-host-check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "07 image-host-check": {
+      "main": [
+        [
+          {
+            "node": "08 tmdb-images",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "08 tmdb-images": {
+      "main": [
+        [
+          {
+            "node": "09 tmdb-image-fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "09 tmdb-image-fallback": {
+      "main": [
+        [
+          {
+            "node": "10 provider-ids",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "10 provider-ids": {
+      "main": [
+        [
+          {
+            "node": "11 duplicate-merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "11 duplicate-merge": {
+      "main": [
+        [
+          {
+            "node": "12 invalidate-catalog",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "12 invalidate-catalog": {
+      "main": [
+        [
+          {
+            "node": "13 mdblist-ratings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "13 mdblist-ratings": {
+      "main": [
+        [
+          {
+            "node": "14 tmdb-lookups",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "14 tmdb-lookups": {
+      "main": [
+        [
+          {
+            "node": "15 tmdb-recommendations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "15 tmdb-recommendations": {
+      "main": [
+        [
+          {
+            "node": "16 tmdb-credits",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "16 tmdb-credits": {
+      "main": [
+        [
+          {
+            "node": "17 tmdb-reviews",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "17 tmdb-reviews": {
+      "main": [
+        [
+          {
+            "node": "18 tmdb-match",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "18 tmdb-match": {
+      "main": [
+        [
+          {
+            "node": "19 tmdb-ai-match",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "19 tmdb-ai-match": {
+      "main": [
+        [
+          {
+            "node": "20 tmdb-identity-promote",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "20 tmdb-identity-promote": {
+      "main": [
+        [
+          {
+            "node": "21 tmdb-season-infer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "21 tmdb-season-infer": {
+      "main": [
+        [
+          {
+            "node": "22 tmdb-lookup-correct",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "22 tmdb-lookup-correct": {
+      "main": [
+        [
+          {
+            "node": "23 mdblist-backfill",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "23 mdblist-backfill": {
+      "main": [
+        [
+          {
+            "node": "24 invalidate-enrichment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "24 invalidate-enrichment": {
+      "main": [
+        [
+          {
+            "node": "25 list-snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "25 list-snapshot": {
+      "main": [
+        [
+          {
+            "node": "26 image-prewarm",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "26 image-prewarm": {
+      "main": [
+        [
+          {
+            "node": "end",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true
+  },
+  "pinData": {}
+}

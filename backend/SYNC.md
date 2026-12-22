@@ -12,13 +12,15 @@ request path.
 
 ## Cycle order
 
-`syncCycle()` in `src/worker.js`, every `SYNC_INTERVAL_MS`. Each step catches its own failures (per
-item, or a `.catch` around the pass), logs a warning and the cycle goes on. An error that escapes ends
+The phase list in `src/workerPhases.js` (names, guards, catches; the passes are in `src/worker.js`), every
+`SYNC_INTERVAL_MS`. Each step catches its own failures (per item, or a catch around the pass), logs a
+warning and the cycle goes on. An error that escapes ends
 the cycle: a transient dependency error (connection reset/refused, PostgreSQL restarting) is retried
 with backoff and a `degraded` heartbeat; anything else writes `failed` and exits the worker
 ([OBSERVABILITY.md](OBSERVABILITY.md#worker-exit-and-host-stall-response)).
 
-1. **Head sync** per provider in `SYNC_PROVIDERS` (newest `SYNC_PAGES_PER_RUN` pages).
+1. **Head sync** per provider (newest `SYNC_PAGES_PER_RUN` pages); one that `SYNC_PROVIDERS` leaves out is
+   skipped, not removed from the list.
 2. **Backfill**, once per `BACKFILL_INTERVAL_MS`: older pages behind a per-provider checkpoint.
 3. **Stale sources** (`staleSources.js`).
 4. **Image heal**, then **image host check**.
@@ -31,14 +33,50 @@ with backoff and a `degraded` heartbeat; anything else writes `failed` and exits
    match, AI match (only when `TMDB_MATCH_AI_LOOP=false`), identity promotion
    (`TMDB_IDENTITY_MODE=apply`), season inference, lookup-id correction, MDBList backfill.
 10. **Invalidation #2** for the slugs step 9 changed.
-11. **List snapshot**, always, in a `finally` around steps 1-10: it also runs when a pass without its
-    own catch ended the cycle early, and never replaces that pass's error.
+11. **List snapshot**, always: it is also built when a pass without its own catch ended the cycle early,
+    and never replaces that pass's error.
 12. **Image prewarm**.
 
-Before each cycle, outside `catalogLock`, `refreshHeroTrendingIfDue` rebuilds the hero list when the
+Before step 1, outside `catalogLock`, `hero-trending` rebuilds the hero list when the
 last refresh is older than `HERO_TRENDING_REFRESH_MS` (1 h). The AI match loop and the weekly catalog
 audit are separate loops in the same process; the audit's writes and the cycle take turns on the
 in-process `catalogLock`.
+
+## Who drives the cycle
+
+`WORKER_ORCHESTRATOR=internal` (default): the worker's own loop runs the phases back to back.
+`WORKER_ORCHESTRATOR=n8n`: n8n starts a cycle and calls each phase in order over the worker's control
+server (`src/workerControl.js`). The passes, their order, the lock, the invalidations and the log lines are
+the same: a cycle session (`src/workerCycle.js`) owns them in both modes, and the caller can neither skip
+nor reorder a phase. The phase list does not depend on settings: a switched-off pass answers `skipped`.
+n8n's workflow lists the same phases (`scripts/n8n-workflow.test.mjs` compares them); how it gets to n8n:
+[OPERATIONS.md](OPERATIONS.md#n8n).
+
+- **Control server**: `WORKER_CONTROL_HOST:WORKER_CONTROL_PORT`, prefix `/internal/worker`, header
+  `Authorization: Bearer $WORKER_CONTROL_TOKEN`, JSON. `GET /phases`, `GET /status`; `POST /cycle`
+  `{executionId}` (201 with `cycleId` and the phase names; 200 for a retry with the same id; 409 `busy`);
+  `POST /cycle/<id>/phase/<name>` (answers when the pass is done: counts and up to 20 slugs, or `skipped`);
+  `POST /cycle/<id>/end`. 409 = refused, the cycle is untouched (`out-of-order`, `unknown-cycle`,
+  `stopping`); 503 = the cycle was aborted (`kind` `transient` or `n8n-idle`); 500 `fatal` = the worker exits.
+- **Deadline**: two sync intervals + 5 minutes from the start, hero and the lock wait included; exceeding
+  it is fatal in both modes.
+- **Fallback**: 2 x `SYNC_INTERVAL_MS` after the last n8n cycle that completed (or the worker's start), and
+  never while a cycle is open, the worker runs internal cycles at its normal interval until n8n begins one
+  again. A begin alone does not count as a cycle: when every n8n cycle aborts (a workflow with another phase
+  list), each partial one is followed by a full internal one. A begin that meets an internal cycle gets 409,
+  and the next internal cycle then waits until n8n's next tick has had its turn.
+
+Differences in n8n mode only:
+
+1. Cycles start on n8n's schedule (every 15 minutes, in the workflow), not `SYNC_INTERVAL_MS` after the
+   previous start; a tick that meets an open cycle gets 409 and is lost. After a deploy the first cycle
+   waits for the next tick.
+2. A transient error aborts the cycle instead of retrying it after a backoff; the next tick starts a new one.
+3. No call for `WORKER_N8N_PHASE_IDLE_MS` between two phases aborts the cycle (after the last phase it just
+   ends it).
+4. SIGTERM lets the running phase finish, then aborts; the passes not run wait for the next cycle.
+5. An aborted cycle (2-4) first invalidates the slugs it changed but had not invalidated yet, then builds the
+   list snapshot. A fatal one does not invalidate.
 
 ## Crawl and storage
 
@@ -121,7 +159,7 @@ Each needs `TMDB_API_KEY` (and `TMDB_ENABLED`) or MDBList keys and is skipped wh
    order, so they go before step 1's wait, which a shutdown could cut short.
 1. **List snapshot** (`requestSnapshotBuild`, [ARCHITECTURE.md](ARCHITECTURE.md#cache)): a build that
    *starts after* the call, so it sees the change; one build per process at a time, later requests share
-   the next. `syncCycle` uses a gap of 0; the AI match loop and the audit (outside `catalogLock`) ask for
+   the next. The sync cycle uses a gap of 0; the AI match loop and the audit (outside `catalogLock`) ask for
    at most one build per 30 s. If that build fails or is refused, `catalog:snapshot:meta` is deleted, so
    lists and search run SQL until the next good build instead of caching the old order.
 2. **Drop** the page keys: `home` and list pages 1..`INVALIDATE_PAGE_DEPTH` of every type, plus

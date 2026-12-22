@@ -149,7 +149,8 @@ function publicWorkerHeartbeat(heartbeat) {
     last_success_at: heartbeat.last_success_at,
     last_cycle_duration_ms: heartbeat.last_cycle_duration_ms,
     failure_streak: heartbeat.failure_streak,
-    stage: heartbeat.stage
+    stage: heartbeat.stage,
+    driver: heartbeat.driver
   };
 }
 

@@ -235,9 +235,8 @@ fi
 # 8. Build while the old containers keep serving. :prev is the rollback target.
 if (( ${#services[@]} )); then
   for s in "${services[@]}"; do
-    if docker image inspect "blueflare-$s:latest" >/dev/null 2>&1; then
-      docker tag "blueflare-$s:latest" "blueflare-$s:prev"
-    fi
+    back=$(rollback_image "$s")
+    if [[ -n $back ]]; then docker tag "$back" "blueflare-$s:prev"; fi
   done
   log "building ${services[*]}"
   # BLUEFLARE_REV becomes each image's org.opencontainers.image.revision label (rollback.sh reads it).
@@ -268,7 +267,7 @@ if (( ! ok )); then
   if (( rollback && ${#services[@]} )); then
     log "health gate failed — putting ${services[*]} back on their previous images"
     swap_images "${services[@]}"
-    recreate "${services[@]}"
+    recreate "${services[@]}" || log "recreate failed during the rollback: not every service is back on its previous image"
     for s in "${services[@]}"; do wait_healthy "$s" || true; done
     smoke || log "still failing after the rollback: the fault is not only this change (run the prod-health skill)"
     (( compose_changed )) && log "compose.yml stays at the new version; revert that commit and deploy to undo it"

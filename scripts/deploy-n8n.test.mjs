@@ -14,9 +14,9 @@ const WORKFLOW = 'infra/n8n/workflows/blueflare-sync-cycle.json';
 const IMPORT = 'import:workflow --input=/workflows/blueflare-sync-cycle.json';
 const PUBLISH = 'publish:workflow --id=blueflare-sync-cycle';
 
-// State files in $FAKE: n8n-id (the container exists), worker-mode, rev-latest / rev-prev (labels of the
-// worker images; build and tag move them), and the faults worker-sick, n8n-sick, recreate-fails,
-// pull-fails, n8n-up-fails, import-fails.
+// State files in $FAKE: n8n-id (the container exists), worker-mode, rev-latest / rev-prev /
+// rev-running-worker (labels of the worker images; build, tag and recreate move them), and the faults
+// worker-sick, n8n-sick, recreate-fails, pull-fails, n8n-up-fails, import-fails.
 const FAKE_DOCKER = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"$FAKE/calls"
 last=\${!#}
@@ -29,19 +29,20 @@ case "$1 $2" in
     fi
     case $3 in
       '{{.State.Status}}'*) if [[ $last == blueflare-worker && -f $FAKE/worker-sick ]]; then echo running/unhealthy/0; else echo running/healthy/0; fi ;;
-      '{{.Image}}') echo sha256:000000000000running ;;
+      '{{.Image}}') echo "sha256:running-\${last#blueflare-}" ;;
     esac ;;
   "image inspect")
     case "$*" in
-      *revision*blueflare-worker:*) cat "$FAKE/rev-\${last#*:}" 2>/dev/null ;;
+      *revision*blueflare-worker:*|*revision*:running-worker) cat "$FAKE/rev-\${last#*:}" 2>/dev/null ;;
       *revision*) ;;
       *) echo sha256:111111111111built ;;
     esac ;;
-  "tag blueflare-worker:"*) cp "$FAKE/rev-\${2#*:}" "$FAKE/rev-\${3#*:}" 2>/dev/null ;;
+  "tag blueflare-worker:"*|"tag sha256:running-worker") cp "$FAKE/rev-\${2#*:}" "$FAKE/rev-\${3#*:}" 2>/dev/null ;;
   "compose --project-directory") [[ ! -f $FAKE/pull-fails ]]; exit ;;
   "compose build") [[ " $* " == *" worker "* ]] && grep -oE '[0-9a-f]{40}' <<<"$*" >"$FAKE/rev-latest"; exit 0 ;;
   "compose up")
     [[ $* == *--force-recreate* && -f $FAKE/recreate-fails ]] && exit 1
+    [[ $* == *--force-recreate*worker* ]] && cp "$FAKE/rev-latest" "$FAKE/rev-running-worker"
     if [[ $last == n8n ]]; then
       [[ -f $FAKE/n8n-up-fails ]] && { echo "port is already allocated" >&2; exit 1; }
       echo "id-$RANDOM" >"$FAKE/n8n-id"
@@ -105,7 +106,7 @@ function deployed(rev, { live = true, imported = live } = {}) {
   const keys = readFileSync(inRepo('backend/.env.example'), 'utf8').match(/^[A-Z][A-Z_0-9]*=/gm);
   writeFileSync(path.join(stack, '.env'), keys.map((key) => key + 'x\n').join(''));
   writeFileSync(path.join(stack, '.last-deploy'), `rev=${rev}\nprev_rev=\nservices=worker\nat=\n`);
-  fault('rev-latest', rev);
+  for (const name of ['rev-latest', 'rev-running-worker']) fault(name, rev);
   if (!live) return;
   cpSync(inRepo('infra/compose.yml'), path.join(stack, 'compose.yml'));
   writeFileSync(path.join(fake, 'n8n-id'), 'id-before');
@@ -300,6 +301,43 @@ test('the worker fails its health gate: rolled back, and n8n keeps the workflow 
   fixed('worker-sick');
   const again = deploy();
   assert.deepEqual([again.status, ...again.cli], [0, IMPORT, PUBLISH], again.out);
+});
+
+test('the rollback goes back to healthy code wherever an earlier deploy was cut off', () => {
+  const good = git('rev-parse', 'HEAD');
+  editWorker();
+  const cut = commit('cut off');
+  const cases = {
+    'after the build': { running: good, latest: cut, prev: good },
+    'after the build, with an older :prev': { running: good, latest: cut, prev: git('rev-parse', good + '~1') },
+    'after the recreate': { running: cut, latest: cut, prev: good },
+    'in its own rollback, before the recreate': { running: cut, latest: good, prev: cut },
+  };
+  for (const next of ['the same HEAD', 'a later HEAD']) {
+    if (next === 'a later HEAD') { editWorker(); commit('later'); }
+    for (const [name, { running, latest, prev }] of Object.entries(cases)) {
+      deployed(good);
+      for (const [file, rev] of [['rev-running-worker', running], ['rev-latest', latest], ['rev-prev', prev]]) fault(file, rev);
+      fault('worker-sick');
+      const r = deploy();
+      assert.notEqual(r.status, 0);
+      assert.equal(readFileSync(path.join(fake, 'rev-running-worker'), 'utf8').trim(), good, `${name}, then ${next}\n${r.out}`);
+    }
+  }
+});
+
+test('a recreate that fails during the rollback still reports the failed deploy', () => {
+  deployed(git('rev-parse', 'HEAD'));
+  const before = state();
+  editWorker();
+  commit('worker');
+  fault('recreate-fails');
+  const r = deploy();
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /recreate failed during the rollback/);
+  assert.match(r.out, /:3200\/api\/health -> 200/, 'the smoke after the rollback ran');
+  assert.match(r.out, /failed its health gate/);
+  assert.equal(state(), before);
 });
 
 test('a failed import fails the deploy, keeps the services, says what to run, and is tried again', () => {

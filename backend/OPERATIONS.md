@@ -32,7 +32,7 @@ unless asked.
 - `scripts/deploy.sh [--dry-run] [--force] [--skip-ci] [--skip-tests] [--no-rollback] [svc...|all]`
   (flags in the script header) ships only a clean, pushed `main`. It picks the changed services from
   `git diff <.last-deploy>..HEAD`, waits for the CI gate, checks env keys, host pressure and
-  pre-health, syncs the stack, tags each replaced image `:prev`, builds, recreates only what changed,
+  pre-health, syncs the stack, tags each running image `:prev`, builds, recreates only what changed,
   health-gates (containers + smoke x3) and rolls back by itself on failure. On success it writes
   `.last-deploy`, then starts n8n if needed and imports and publishes its workflows ([n8n](#n8n)); n8n is
   outside the health gate.

@@ -137,6 +137,37 @@ cf_purge_reminder() {
   return 0
 }
 
+# rollback_image <service> — the image a deploy that replaces the service must be able to go back to.
+# The one its container runs, not :latest: a deploy cut off after its build left :latest on code that
+# never passed a gate. An image of a rev that $STATE_FILE does not vouch for (the container of a deploy
+# cut off after its recreate) is passed over for :latest, then for the :prev that deploy kept. Empty
+# when the service has no image yet.
+rollback_image() {
+  local svc=$1 rev prev image label first=
+  rev=$(state_get rev) prev=$(state_get prev_rev)
+  for image in "$(docker inspect --format '{{.Image}}' "blueflare-$svc" 2>/dev/null || true)" \
+               "blueflare-$svc:latest" "blueflare-$svc:prev"; do
+    if [[ -z $image || -z $(img_id "$image") ]]; then continue; fi
+    first=${first:-$image}
+    label=$(img_rev "$image")
+    # No label (an image from before it existed) or no recorded rev: nothing to judge by.
+    if [[ -z $label || -z $rev || -n $(rev_within "$label" "$rev" "$prev") ]]; then
+      printf '%s\n' "$image"
+      return 0
+    fi
+  done
+  printf '%s\n' "$first"
+}
+
+# rev_within <rev> <recorded rev...> — prints yes when <rev> is one of the others or an ancestor of one.
+rev_within() {
+  local r=$1 other
+  shift
+  for other in "$@"; do
+    if [[ -n $other ]] && git -C "$ROOT" merge-base --is-ancestor "$r" "$other" 2>/dev/null; then echo yes; return 0; fi
+  done
+}
+
 # swap_images <service...> — exchange :latest and :prev, so a second call undoes
 # the first. A service with no :prev (its first build, e.g. a service new in
 # compose.yml) has nothing to go back to: it is left on :latest with a warning,

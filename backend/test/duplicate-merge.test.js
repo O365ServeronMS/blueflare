@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeAlerts, episodeTotalsCompatible, nguoncSeason, planDuplicateMerges, slugsAgree } from '../src/duplicateMerge.js';
+import { mergeAlerts, episodeTotalsCompatible, nguoncSeason, planDuplicateMerges, sharedPeople, slugsAgree } from '../src/duplicateMerge.js';
 
 let n = 0;
 const row = (over) => ({ id: 'r' + (n += 1), normalized_original_title: 'archer', year: 2010, media_type: 'series', title: 'Archer', canonical_slug: 'archer', tmdb_season_number: null, tmdb_identity_status: 'ineligible', ...over });
@@ -80,6 +80,73 @@ test('two shared cast names pair differently named rows; one does not', () => {
   const nguonc = (people) => row({ canonical_slug: 'ten-viet', actors: people });
   assert.equal(planDuplicateMerges([nguonc(['A', 'B', 'C'])], [kk(['b', 'c'])]).pairs[0].evidence, 'cast');
   assert.equal(planDuplicateMerges([nguonc(['A', 'B'])], [kk(['B', 'Z'])]).pairs.length, 0);
+});
+
+// NguonC lists the title one year before KKPhim: the common case the same-year rule misses.
+const early = (over) => row({ year: 2009, normalized_title: 'archer', ...over });
+const late = (over) => row({ year: 2010, normalized_title: 'archer', tmdb_season_number: 1, ...over });
+
+test('a NguonC row one year early pairs on the same titles, and says so in its evidence', () => {
+  const nguonc = early({});
+  const kk = late({});
+  const { pairs, ambiguous } = planDuplicateMerges([nguonc], [kk]);
+  assert.deepEqual(pairs.map((p) => [p.keep.id, p.drop.id, p.evidence, p.renameTo]), [[kk.id, nguonc.id, 'near-year-slug', null]]);
+  assert.equal(ambiguous.length, 0);
+  const cast = { actors: ['A', 'B'] };
+  for (const year of [2008, 2012]) {
+    assert.equal(planDuplicateMerges([early({ year, ...cast })], [late(cast)]).pairs.length, 0, 'two years apart never pair, even on shared names');
+  }
+});
+
+test('one year apart, a different Vietnamese title needs two shared names', () => {
+  const kk = (actors) => late({ normalized_title: 'diep vien archer', actors });
+  assert.equal(planDuplicateMerges([early({ actors: ['A', 'B'] })], [kk(['A', 'Z'])]).pairs.length, 0);
+  assert.equal(planDuplicateMerges([early({ actors: ['A', 'B'] })], [kk(['b', 'a'])]).pairs.length, 1);
+  assert.equal(planDuplicateMerges([early({ normalized_title: '' })], [late({ normalized_title: '' })]).pairs.length, 0);
+});
+
+test('one year apart, cast lists that share nobody block the pair; a placeholder is not a cast', () => {
+  const pairs = (a, b) => planDuplicateMerges([early({ actors: a })], [late({ actors: b })]).pairs.length;
+  assert.equal(pairs(['A', 'B'], ['C', 'D']), 0);
+  assert.equal(pairs(['A', 'B'], ['B', 'D']), 1);
+  assert.equal(pairs(['Đang cập nhật'], ['C', 'D']), 1);
+  assert.equal(pairs(['A'], []), 1);
+  assert.equal(sharedPeople({ actors: ['Đang cập nhật...', 'A'] }, { actors: ['đang cập nhật...', 'A'] }), 1);
+});
+
+test('NguonC one year late pairs only on two shared names', () => {
+  const nguonc = (actors) => early({ year: 2011, actors });
+  assert.equal(planDuplicateMerges([nguonc([])], [late({})]).pairs.length, 0);
+  assert.equal(planDuplicateMerges([nguonc(['A'])], [late({ actors: ['A'] })]).pairs.length, 0);
+  assert.equal(planDuplicateMerges([nguonc(['A', 'B'])], [late({ actors: ['A', 'B'] })]).pairs.length, 1);
+});
+
+test('one year apart, conflicting TMDB identities, seasons or episode totals never pair', () => {
+  const cast = { actors: ['A', 'B'] };
+  const count = (a, b) => planDuplicateMerges([early({ ...cast, ...a })], [late({ ...cast, ...b })]).pairs.length;
+  assert.equal(count({ tmdb_id: '10' }, { tmdb_id: '11' }), 0);
+  assert.equal(count({ tmdb_id: '10', tmdb_season_number: 2 }, { tmdb_id: '10' }), 0);
+  assert.equal(count({ tmdb_id: '10' }, { tmdb_id: 10 }), 1);
+  assert.equal(count({ title: 'Archer (Phần 2)' }, {}), 0);
+  assert.equal(count({ episode_total: '10' }, { episode_total: '24' }), 0);
+});
+
+test('a same-year pair wins its KKPhim row over a near-year claim', () => {
+  const same = early({ year: 2010 });
+  const near = early({});
+  const kk = late({});
+  const { pairs, ambiguous } = planDuplicateMerges([near, same], [kk]);
+  assert.deepEqual(pairs.map((p) => [p.drop.id, p.evidence]), [[same.id, 'slug']]);
+  assert.equal(ambiguous.length, 0);
+});
+
+test('near-year matches must be one-to-one too', () => {
+  const both = planDuplicateMerges([early({ actors: ['A', 'B'] })], [late({ actors: ['A', 'B'] }), late({ year: 2008, actors: ['A', 'B'] })]);
+  assert.equal(both.pairs.length, 0);
+  assert.equal(both.ambiguous.length, 1);
+  const claimed = planDuplicateMerges([early({}), early({})], [late({})]);
+  assert.equal(claimed.pairs.length, 0);
+  assert.equal(claimed.ambiguous.length, 2);
 });
 
 test('merge alerts fire on failures, backlog, ambiguity and stalls only', () => {

@@ -121,6 +121,15 @@ async function fillTmdbIdentity(client, movie, incoming) {
 }
 
 
+// NguonC often lists a title one year early: where the providers' years differed that way, the verified
+// TMDB match agreed with KKPhim 1,143 times and with NguonC 105 (2026-12-23). So a NguonC year one
+// before the row's year never replaces it; any other NguonC year still does.
+function mergedYear(current, incoming, preferIncoming) {
+  const early = incoming.provider === 'nguonc' && present(current.year) && present(incoming.year) &&
+    Number(incoming.year) === Number(current.year) - 1;
+  return early ? current.year : choose(current.year, incoming.year, preferIncoming);
+}
+
 export function mergedMovie(current, incoming) {
   const preferIncoming = incoming.provider === 'nguonc' ||
     current.primary_provider !== 'nguonc';
@@ -139,7 +148,7 @@ export function mergedMovie(current, incoming) {
     ),
     mediaType: choose(current.media_type, incoming.mediaType, preferIncoming),
     displayType: choose(current.display_type, incoming.displayType, preferIncoming),
-    year: choose(current.year, incoming.year, preferIncoming),
+    year: mergedYear(current, incoming, preferIncoming),
     // The TMDB tuple is written only by fillTmdbIdentity / tmdbIdentity.js, never column by column.
     tmdbId: current.tmdb_id ?? null,
     imdbId: choose(current.imdb_id, incoming.imdbId, false),

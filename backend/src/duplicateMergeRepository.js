@@ -2,8 +2,8 @@ import { pool } from './db.js';
 import { mergedMovie } from './repository.js';
 import { planDuplicateMerges } from './duplicateMerge.js';
 
-const COLUMNS = 'm.id, m.canonical_slug, m.title, m.normalized_original_title, m.year, m.media_type, ' +
-  'm.tmdb_season_number, m.tmdb_identity_status, m.episode_total, m.episode_current, m.actors, m.directors, ' +
+const COLUMNS = 'm.id, m.canonical_slug, m.title, m.normalized_title, m.normalized_original_title, m.year, m.media_type, ' +
+  'm.tmdb_id, m.tmdb_season_number, m.tmdb_identity_status, m.episode_total, m.episode_current, m.actors, m.directors, ' +
   '(SELECT array_agg(provider_slug) FROM movie_provider_sources WHERE movie_id=m.id) AS source_slugs';
 const candidateSql = (having) =>
   'SELECT ' + COLUMNS + ' FROM movies m JOIN movie_provider_sources s ON s.movie_id=m.id ' +

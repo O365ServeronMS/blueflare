@@ -6,7 +6,8 @@
  * season and episode total, one piece of identity evidence (agreeing slugs, the
  * NguonC slug equal to a KKPhim source slug, or two shared cast/director names),
  * and must be one-to-one in both directions; anything else is reported as
- * ambiguous and left alone.
+ * ambiguous and left alone. A NguonC row with no same-year pair may pair one year
+ * off, under the stricter nearYearEvidence.
  */
 
 const SEASON_IN_TITLE = /\(\s*ph[aầ]n\s+(\d+)\s*\)/iu;
@@ -34,10 +35,10 @@ export function episodeTotalsCompatible(a, b) {
   return Math.max(x, y) / Math.min(x, y) <= EPISODE_RATIO_LIMIT;
 }
 
-function groupKey(row) {
+function groupKey(row, yearShift = 0) {
   const title = String(row.normalized_original_title || '').trim();
   if (!title || !row.year) return null;
-  return title + '|' + row.year + '|' + row.media_type;
+  return title + '|' + (Number(row.year) + yearShift) + '|' + row.media_type;
 }
 
 function slugTokens(slug) {
@@ -78,14 +79,17 @@ function seasonCompatible(nguonc, kk) {
   return tmdbSeasonCompatible(nguonc, kk);
 }
 
+// What a provider writes when it has no cast yet; two rows sharing it share nobody.
+const PLACEHOLDER_NAME = /^(?:đang cập nhật|updating|n\/a)[.…]*$/u;
+
 const stripYear = (slug) => String(slug || '').replace(/-(?:19|20)\d{2}$/u, '');
 
 function personNames(row) {
   const names = new Set();
   for (const list of [row.actors, row.directors]) {
     for (const item of Array.isArray(list) ? list : []) {
-      const name = String(typeof item === 'string' ? item : item?.name || '').trim().toLowerCase();
-      if (name) names.add(name);
+      const name = String(typeof item === 'string' ? item : item?.name || '').normalize('NFC').trim().toLowerCase();
+      if (name && !PLACEHOLDER_NAME.test(name)) names.add(name);
     }
   }
   return names;
@@ -114,6 +118,30 @@ function evidence(nguonc, kk) {
   return null;
 }
 
+function identityConflict(a, b) {
+  if (!a.tmdb_id || !b.tmdb_id) return false;
+  if (String(a.tmdb_id) !== String(b.tmdb_id)) return true;
+  const [x, y] = [a.tmdb_season_number ?? null, b.tmdb_season_number ?? null];
+  return x !== null && y !== null && x !== y;
+}
+
+/**
+ * Evidence for rows one year apart; `yearShift` is the KKPhim year minus the NguonC year. NguonC often
+ * lists a title a year early (3,026 of 20,769 rows with both providers on 2026-12-23, 222 a year late),
+ * so on top of `evidence` a pair needs two shared names, or, only when NguonC is the early one, the same
+ * Vietnamese title and no two cast lists that share nobody.
+ */
+function nearYearEvidence(nguonc, kk, yearShift) {
+  const how = evidence(nguonc, kk);
+  if (how === null || identityConflict(nguonc, kk)) return null;
+  const shared = sharedPeople(nguonc, kk);
+  if (shared >= 2) return how;
+  if (yearShift !== 1) return null;
+  if (shared === 0 && personNames(nguonc).size && personNames(kk).size) return null;
+  const title = String(nguonc.normalized_title || '').trim();
+  return title && title === String(kk.normalized_title || '').trim() ? how : null;
+}
+
 // A canonical slug whose season suffix contradicts the row's own season is stale.
 function renameTarget(nguonc, kk, how) {
   if (how === 'slug') return null;
@@ -133,23 +161,31 @@ export function planDuplicateMerges(nguoncRows, kkRows) {
   }
   const candidates = new Map();
   const claimed = new Map();
-  for (const row of nguoncRows) {
-    const key = groupKey(row);
-    const found = key ? (kkByKey.get(key) || []).filter((kk) => evidence(row, kk) !== null) : [];
-    if (!found.length) continue;
+  const claim = (row, found) => {
+    if (!found.length) return;
     candidates.set(row.id, found);
-    for (const kk of found) claimed.set(kk.id, (claimed.get(kk.id) || 0) + 1);
+    for (const { kk } of found) claimed.set(kk.id, (claimed.get(kk.id) || 0) + 1);
+  };
+  const matches = (row, yearShift, judge) => (kkByKey.get(groupKey(row, yearShift)) || [])
+    .map((kk) => ({ kk, how: judge(row, kk, yearShift), nearYear: yearShift !== 0 }))
+    .filter((match) => match.how !== null);
+  for (const row of nguoncRows) claim(row, matches(row, 0, evidence));
+  // A same-year claim wins: near-year matching only sees the rows it left alone.
+  const sameYear = new Set(claimed.keys());
+  for (const row of nguoncRows) {
+    if (candidates.has(row.id)) continue;
+    claim(row, [1, -1].flatMap((shift) => matches(row, shift, nearYearEvidence)).filter(({ kk }) => !sameYear.has(kk.id)));
   }
   const pairs = [];
   const ambiguous = [];
   for (const row of nguoncRows) {
     const found = candidates.get(row.id);
     if (!found) continue;
-    if (found.length === 1 && claimed.get(found[0].id) === 1) {
-      const how = evidence(row, found[0]);
-      pairs.push({ keep: found[0], drop: row, evidence: how, renameTo: renameTarget(row, found[0], how) });
+    if (found.length === 1 && claimed.get(found[0].kk.id) === 1) {
+      const { kk, how, nearYear } = found[0];
+      pairs.push({ keep: kk, drop: row, evidence: nearYear ? 'near-year-' + how : how, renameTo: renameTarget(row, kk, how) });
     }
-    else ambiguous.push({ drop: row, candidates: found });
+    else ambiguous.push({ drop: row, candidates: found.map(({ kk }) => kk) });
   }
   return { pairs, ambiguous };
 }

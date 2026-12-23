@@ -124,6 +124,11 @@ pairs per cycle.
   original title, year and media type, a compatible season, episode totals within 1.5x, one piece of
   identity evidence (agreeing slugs, the NguonC slug equal to a KKPhim source slug, or two shared
   cast/director names), and must be one-to-one both ways; anything else is reported ambiguous and left.
+- A NguonC row with no same-year match may pair with a KKPhim row one year off (evidence
+  `near-year-…`): all of the above, no conflicting TMDB id or season, and two shared names. When NguonC is
+  the early side, the same Vietnamese title is enough unless both cast lists are filled and share nobody.
+- A NguonC year one before the row's year never replaces it, in the merge or in a later upsert
+  (`mergedMovie`), so such a pair keeps the KKPhim year. Any other NguonC year still wins.
 - `movie_merges` snapshots `dropped_row`, `moved_source_ids`, `favorites`, `history`. Undo is manual
   from that row, plus deleting the matching `movie_slug_aliases` row.
 - `tools/merge-backtest.mjs` is the read-only precision check; `tools/merge-duplicates.mjs --apply` runs

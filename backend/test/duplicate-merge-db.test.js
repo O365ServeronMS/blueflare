@@ -91,6 +91,37 @@ dbTest('duplicate merge: the kept row takes the dropped row\'s imdb id (no 23505
   }
 });
 
+dbTest('duplicate merge: a NguonC row one year early is planned, merged, and never takes the KKPhim year back', async () => {
+  const { pool, mergeDuplicate, cleanup } = await setup();
+  const { upsertCanonical } = await import('../src/repository.js');
+  const { planCatalogMerges } = await import('../src/duplicateMergeRepository.js');
+  const record = (provider, slug, year) => ({
+    ...incoming(provider, slug), year, title: 'Dupmerge Year', normalizedTitle: 'dupmerge year',
+    originalTitle: 'Dupmerge Year Original', normalizedOriginalTitle: 'dupmerge year original'
+  });
+  const yearOf = async (id) => (await pool.query('SELECT year FROM movies WHERE id=$1', [id])).rows[0].year;
+  try {
+    const keep = (await upsertCanonical(record('kkphim', 'dupmerge-year', 2022))).movie;
+    const drop = (await upsertCanonical(record('nguonc', 'dupmerge-year-2021', 2021))).movie;
+    assert.notEqual(keep.id, drop.id, 'the upsert itself never matches across years');
+
+    const pair = (await planCatalogMerges()).pairs.find((p) => p.drop.id === drop.id);
+    assert.equal(pair?.keep.id, keep.id);
+    assert.equal(pair.evidence, 'near-year-slug');
+    assert.equal((await mergeDuplicate(pair.keep.id, pair.drop.id, pair.renameTo)).merged, true);
+    assert.equal(await yearOf(keep.id), 2022);
+
+    // The next NguonC sync still says 2021; the row keeps its year. Any other correction is taken.
+    const again = await upsertCanonical({ ...record('nguonc', 'dupmerge-year-2021', 2021), overview: 'changed' });
+    assert.equal(again.movie.id, keep.id);
+    assert.equal(await yearOf(keep.id), 2022);
+    await upsertCanonical({ ...record('nguonc', 'dupmerge-year-2021', 2018), overview: 'changed again' });
+    assert.equal(await yearOf(keep.id), 2018);
+  } finally {
+    await cleanup();
+  }
+});
+
 dbTest('duplicate merge: refuses rows whose providers changed since planning, writing nothing', async () => {
   const { pool, mergeDuplicate, cleanup, pair } = await setup();
   try {

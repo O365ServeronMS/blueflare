@@ -67,7 +67,9 @@ unless asked.
 - `deploy/apply-env.sh` (from `infra/scripts/apply-env.sh`) validates `.env` against `.env.example`
   and recreates containers from existing images. It fails when a live key is missing, when
   `POSTGRES_PASSWORD`, `IMAGE_SIGNING_SECRET` or `FRONTEND_REVALIDATE_SECRET` is empty or still a
-  `replace-with-*` placeholder, and on the URL-safety rule below.
+  `replace-with-*` placeholder, on the URL-safety rule below, and before touching a container when
+  `WORKER_ORCHESTRATOR` is unknown or `n8n` without a token of 32 characters. After the recreate it waits for
+  a heartbeat of the worker's present process.
 - `POSTGRES_PASSWORD` must be URL-safe (hex) because compose builds `DATABASE_URL` from it, unless
   `.env` sets `DATABASE_URL` itself with the password percent-encoded. `IMAGE_SIGNING_SECRET`
   (>= 32 chars) is still required for the legacy signed-image form.
@@ -95,8 +97,8 @@ calls stay in `src/ai`: no n8n AI nodes.
 - **On deploy**: `deploy.sh` pulls a changed image before it syncs the stack (a failed pull changes nothing).
   As its last step, once the new worker is healthy, it runs `compose up n8n` when `compose.yml` changed
   (`.n8n-reconcile` in the stack = still to do), then imports and publishes when a file differs from the
-  last import (`.n8n-workflows`) or the container is new. A workflow with another phase list aborts every
-  cycle, so nothing is imported while the worker's image is not built from HEAD's `backend/src`. A failure
+  last import (`.n8n-workflows`) or the container or its volume is new. A workflow with another phase list aborts every
+  cycle, so nothing is imported while the worker does not run an image built from HEAD's `backend/src`. A failure
   fails the script but rolls nothing back: it prints the commands to run, and `deploy.sh` retries, also on
   the same HEAD. An import always unpublishes, so a publish must follow; `DEPLOY_N8N_PUBLISH=0` skips it,
   for a worker still in internal mode.

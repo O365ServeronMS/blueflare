@@ -35,7 +35,8 @@ violation in an upsert repeating every cycle.
   intervals + 5 minutes (35 min by default). Read it through `/api/health`, not the key. With
   `WORKER_ORCHESTRATOR=n8n` it also carries `driver` (`n8n`, or `internal` during the fallback; shown by
   `/api/health`) and `last_n8n_cycle_at`, the end of the last n8n cycle that completed (absent until one
-  has); no `driver` = internal mode.
+  has); no `driver` = internal mode. In n8n mode the last heartbeat is written again every minute, with its
+  first `updated_at`, so one that Valkey lost comes back.
 - `GET /api/metrics`: in-memory request, error, latency and cache-status counters, reset on api restart;
   header `x-blueflare-metrics: $METRICS_TOKEN`, 404 while the token is empty. `IMAGE-BUILD` outnumbering
   `IMAGE-DISK-HIT` is normal (Cloudflare holds images a year); judge the image cache by the prewarm line.

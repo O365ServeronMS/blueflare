@@ -402,10 +402,10 @@ else
   fi
 
   # Also what the n8n workflow contract compares: the workflow, compose and the phase list.
-  if touches '^scripts/|^infra/(n8n/|compose\.yml$)|^backend/(src/workerPhases\.js|\.env\.example)$'; then
+  if touches '^scripts/|^infra/(n8n/|scripts/|compose\.yml$)|^backend/(src/workerPhases\.js|\.env\.example)$'; then
     run scripts check_scripts
   else
-    skip scripts "no scripts/ or n8n workflow changes"
+    skip scripts "no scripts/, infra/scripts/ or n8n workflow changes"
   fi
 
   if ((ci)); then

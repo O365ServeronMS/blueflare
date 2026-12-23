@@ -8,8 +8,9 @@
 # `n8n import:workflow` always deactivates, so a publish follows each import.
 
 N8N_WORKFLOW_DIR=infra/n8n/workflows
-# Hash of the workflow files last imported. Written only after a complete import (and publish), so a
-# failed one is repeated by the next deploy even though .last-deploy already names the new rev.
+# `<hash of the workflow files last imported> <n8n volume they went into>`. Written only after a complete
+# import (and publish), so a failed one is repeated by the next deploy even though .last-deploy already
+# names the new rev.
 N8N_STATE_FILE=$STACK_DIR/.n8n-workflows
 # Exists while the n8n container still has to be reconciled with the stack's compose.yml: a deploy
 # synced a new one and has not got as far as a successful `compose up n8n`.
@@ -40,21 +41,34 @@ n8n_hash_at() {
 }
 n8n_worker_mode() { docker exec blueflare-worker printenv WORKER_ORCHESTRATOR 2>/dev/null || echo internal; }
 
-# n8n_pending <container id before the deploy>: do the workflows need an import? Yes when the files
-# differ from the last import or the container is a new one (its volume may be new as well).
+# n8n_volume: name and creation time of the volume with n8n's database. A volume created again by hand
+# has the same name but holds no workflow.
+n8n_volume() {
+  local name
+  name=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/home/node/.n8n"}}{{.Name}}{{end}}{{end}}' "$N8N_CONTAINER" 2>/dev/null || true)
+  if [[ -n $name ]]; then docker volume inspect --format '{{.Name}}@{{.CreatedAt}}' "$name" 2>/dev/null || true; fi
+}
+n8n_state() { printf '%s %s\n' "$(n8n_hash)" "$(n8n_volume)"; }
+
+# n8n_pending <container id before the deploy>: do the workflows need an import? Yes when the files or
+# the volume differ from the last import, or the container is a new one.
 n8n_pending() {
-  [[ $(cat "$N8N_STATE_FILE" 2>/dev/null) != "$(n8n_hash)" || $(n8n_container_id) != "$1" ]]
+  [[ $(cat "$N8N_STATE_FILE" 2>/dev/null) != "$(n8n_state)" || $(n8n_container_id) != "$1" ]]
 }
 
 # n8n_up_needed: does the container have to be created or reconciled, whatever this deploy changes?
 n8n_up_needed() { [[ -e $N8N_RECONCILE_FILE || -z $(n8n_container_id) ]]; }
 
-# n8n_worker_is_head: is the worker's image built from HEAD's backend/src, and so has HEAD's phases?
-# No after a rollback, or when a deploy named other services. An image without a rev label: no.
+# n8n_worker_is_head: is the worker built from HEAD's backend/src, and so has HEAD's phases? Both the
+# image its container runs and :latest, which the next recreate starts, must be: a deploy cut off after
+# its build leaves only :latest there. No after a rollback, or when a deploy named other services. An
+# image without a rev label: no.
 n8n_worker_is_head() {
-  local rev
-  rev=$(img_rev blueflare-worker:latest)
-  [[ -n $rev ]] && git -C "$ROOT" diff --quiet "$rev" HEAD -- backend/src 2>/dev/null
+  local image rev
+  for image in "$(docker inspect --format '{{.Image}}' blueflare-worker 2>/dev/null || true)" blueflare-worker:latest; do
+    rev=$(img_rev "$image")
+    [[ -n $rev ]] && git -C "$ROOT" diff --quiet "$rev" HEAD -- backend/src 2>/dev/null || return 1
+  done
 }
 
 # n8n_plan: what n8n_import will do, one line per command.
@@ -95,7 +109,7 @@ n8n_import() {
       return 1
     fi
   done < <(n8n_plan)
-  n8n_hash >"$N8N_STATE_FILE"
+  n8n_state >"$N8N_STATE_FILE"
 }
 
 # n8n_by_hand: the commands a failed import leaves to the operator.
@@ -111,7 +125,7 @@ n8n_unpublish_by_hand() {
 n8n_after_worker_rollback() {
   local rev=$1 f id
   n8n_running && [[ -e $N8N_STATE_FILE ]] || return 0
-  if [[ -n $rev && $(n8n_hash_at "$rev") == "$(cat "$N8N_STATE_FILE")" ]]; then return 0; fi
+  if [[ -n $rev && $(n8n_hash_at "$rev") == "$(cut -d' ' -f1 "$N8N_STATE_FILE")" ]]; then return 0; fi
   log "the imported n8n workflows are not the ones of the worker's rev ${rev:0:7}: unpublishing them"
   for f in $(n8n_workflow_files); do
     id=$(n8n_workflow_id "$f")

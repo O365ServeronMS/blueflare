@@ -14,7 +14,7 @@ const WORKFLOW = 'infra/n8n/workflows/blueflare-sync-cycle.json';
 const IMPORT = 'import:workflow --input=/workflows/blueflare-sync-cycle.json';
 const PUBLISH = 'publish:workflow --id=blueflare-sync-cycle';
 
-// State files in $FAKE: n8n-id (the container exists), worker-mode, rev-latest / rev-prev /
+// State files in $FAKE: n8n-id (the container exists), n8n-volume (its creation time), worker-mode, rev-latest / rev-prev /
 // rev-running-worker (labels of the worker images; build, tag and recreate move them), and the faults
 // worker-sick, n8n-sick, recreate-fails, pull-fails, n8n-up-fails, import-fails.
 const FAKE_DOCKER = `#!/usr/bin/env bash
@@ -25,12 +25,13 @@ case "$1 $2" in
     if [[ $last == blueflare-n8n ]]; then
       [[ -f $FAKE/n8n-id ]] || exit 1
       [[ $3 == '{{.State.Status}}'* && -f $FAKE/n8n-sick ]] && { echo running/unhealthy/0; exit; }
-      case $3 in '{{.Id}}') cat "$FAKE/n8n-id"; exit ;; '{{.State.Running}}') echo true; exit ;; '{{.Config.Image}}') echo n8nio/n8n:test; exit ;; esac
+      case $3 in '{{.Id}}') cat "$FAKE/n8n-id"; exit ;; '{{.State.Running}}') echo true; exit ;; '{{.Config.Image}}') echo n8nio/n8n:test; exit ;; *Mounts*) echo blueflare_n8n-data; exit ;; esac
     fi
     case $3 in
       '{{.State.Status}}'*) if [[ $last == blueflare-worker && -f $FAKE/worker-sick ]]; then echo running/unhealthy/0; else echo running/healthy/0; fi ;;
       '{{.Image}}') echo "sha256:running-\${last#blueflare-}" ;;
     esac ;;
+  "volume inspect") echo "blueflare_n8n-data@$(cat "$FAKE/n8n-volume" 2>/dev/null)" ;;
   "image inspect")
     case "$*" in
       *revision*blueflare-worker:*|*revision*:running-worker) cat "$FAKE/rev-\${last#*:}" 2>/dev/null ;;
@@ -111,7 +112,7 @@ function deployed(rev, { live = true, imported = live } = {}) {
   cpSync(inRepo('infra/compose.yml'), path.join(stack, 'compose.yml'));
   writeFileSync(path.join(fake, 'n8n-id'), 'id-before');
   writeFileSync(path.join(fake, 'worker-mode'), 'n8n');
-  if (imported) writeFileSync(path.join(stack, '.n8n-workflows'), sh('n8n_hash').stdout);
+  if (imported) writeFileSync(path.join(stack, '.n8n-workflows'), sh('n8n_state').stdout);
 }
 const fault = (name, body = '') => writeFileSync(path.join(fake, name), body);
 const fixed = (name) => rmSync(path.join(fake, name));
@@ -284,6 +285,25 @@ test('the workflows are not imported for a worker that runs other code', () => {
   // Same HEAD: still owed, still not for this worker; naming the worker settles it.
   assert.deepEqual(deploy().cli, []);
   assert.deepEqual(deploy(['worker']).cli, [IMPORT, PUBLISH]);
+});
+
+test('nor for a worker whose new image was built but never started', () => {
+  deployed(git('rev-parse', 'HEAD'));
+  editWorker();
+  fault('rev-latest', editWorkflow());
+  const r = deploy(['frontend']);
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /the worker does not run HEAD's code/);
+  assert.deepEqual(r.cli, []);
+});
+
+test('an n8n volume created again outside a deploy gets the workflows on the next one', () => {
+  deployed(git('rev-parse', 'HEAD'));
+  assert.match(deploy().out, /is already deployed\n$/);
+  fault('n8n-volume', 'later');
+  const r = deploy();
+  assert.deepEqual([r.status, ...r.cli], [0, IMPORT, PUBLISH], r.out);
+  assert.match(deploy().out, /is already deployed\n$/);
 });
 
 test('the worker fails its health gate: rolled back, and n8n keeps the workflow of the old worker', () => {

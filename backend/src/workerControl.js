@@ -197,10 +197,15 @@ export async function runN8nOrchestrator({
     reportFatal();
   };
 
+  let latest = null;
   const write = (driver) => (status, details) => {
     const lastCompleted = fallback.lastCompletedIso();
-    return writeHeartbeat(status, { ...details, driver, ...(lastCompleted ? { last_n8n_cycle_at: lastCompleted } : {}) });
+    latest = [status, { ...details, driver, ...(lastCompleted ? { last_n8n_cycle_at: lastCompleted } : {}) }, now()];
+    return writeHeartbeat(...latest);
   };
+  // Up to a schedule interval passes between two writes, so one that Valkey missed or lost is written
+  // again at every watchdog tick. With its first time: a worker that reports nothing new still goes stale.
+  const rewriteLatest = createHeartbeat({ writeHeartbeat: () => latest && writeHeartbeat(...latest), logger });
   const heartbeat = createHeartbeat({ writeHeartbeat: write('n8n'), logger });
   // In order, and never holding up a response: a hung Valkey write takes up to 10 s.
   let reported = Promise.resolve();
@@ -287,7 +292,10 @@ export async function runN8nOrchestrator({
     throw error;
   }
   logger.log('[worker] n8n mode: control server on ' + host + ':' + server.address().port);
-  const watchdog = setInterval(fallback.tick, fallback.tickMs);
+  const watchdog = setInterval(() => {
+    fallback.tick();
+    void rewriteLatest();
+  }, fallback.tickMs);
   const stopped = new Promise((resolve) => {
     if (signal.aborted) resolve();
     else signal.addEventListener('abort', resolve, { once: true });

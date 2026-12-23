@@ -186,8 +186,9 @@ export async function invalidateResponseKeys(keys = []) {
   } catch (error) { console.error('[valkey] invalidation failed', error.message); return 0; }
 }
 
-export async function writeWorkerHeartbeat(status, details = {}) {
-  const heartbeat = createWorkerHeartbeat(status, details);
+/** `at`: when the reported state was true; a rewrite of a lost heartbeat keeps its first time. */
+export async function writeWorkerHeartbeat(status, details = {}, at = Date.now()) {
+  const heartbeat = createWorkerHeartbeat(status, details, at);
   try {
     await (await redis()).set(workerHeartbeatKey, JSON.stringify(heartbeat), {
       EX: config.workerHeartbeatTtlSeconds

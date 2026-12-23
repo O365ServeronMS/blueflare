@@ -71,6 +71,19 @@ echo "== validation passed =="
 echo "== docker compose config --quiet =="
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" config --quiet
 
+# The worker exits at startup on these (assertOrchestratorConfig in backend/src/workerControl.js). Read as
+# compose resolves them, quotes and comments included; the token itself is never printed.
+read -r orchestrator token_length < <(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" config --format json \
+  | jq -r '.services.worker.environment | "\((.WORKER_ORCHESTRATOR // "") | if . == "" then "internal" else . end) \(.WORKER_CONTROL_TOKEN // "" | length)"')
+if [[ "$orchestrator" != internal && "$orchestrator" != n8n ]]; then
+  echo "FAIL: WORKER_ORCHESTRATOR must be internal or n8n; nothing was changed" >&2
+  exit 1
+fi
+if [[ "$orchestrator" == n8n && "$token_length" -lt 32 ]]; then
+  echo "FAIL: WORKER_ORCHESTRATOR=n8n needs a WORKER_CONTROL_TOKEN of at least 32 characters (openssl rand -hex 32); nothing was changed" >&2
+  exit 1
+fi
+
 # n8n too: it shares WORKER_CONTROL_TOKEN with the worker.
 echo "== recreating api, worker, frontend, n8n from existing images (no rebuild) =="
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --no-build api worker frontend n8n
@@ -80,15 +93,31 @@ api_port=${api_port:-3200}
 frontend_port=$(env_value FRONTEND_PORT "$ENV_FILE")
 frontend_port=${frontend_port:-3100}
 
+worker_state() { docker inspect --format "$1" blueflare-worker; }
+# worker_reported <api/health body>: has the worker's present process written a heartbeat? One that cannot
+# start leaves its predecessor's, which keeps api/health at 200 for up to 35 minutes. It must also have
+# been up for 10 s, so that one that fails a little later is seen restarting instead.
+worker_reported() {
+  local started beat
+  started=$(date -d "$(worker_state '{{.State.StartedAt}}')" +%s)
+  beat=$(jq -r '.worker.heartbeat.updated_at // empty' <<<"$1")
+  [[ -n "$beat" ]] && (( $(date -d "$beat" +%s) >= started && $(date +%s) >= started + 10 ))
+}
+
 echo "== smoke test =="
+restarts=$(worker_state '{{.RestartCount}}')
 for attempt in $(seq 1 20); do
-  if curl -fsS "http://127.0.0.1:${api_port}/api/health" >/dev/null && \
+  if (( $(worker_state '{{.RestartCount}}') > restarts )); then
+    echo "FAIL: the worker keeps restarting: docker logs --tail 20 blueflare-worker" >&2
+    exit 1
+  fi
+  if health=$(curl -fsS "http://127.0.0.1:${api_port}/api/health") && worker_reported "$health" && \
      curl -fsS "http://127.0.0.1:${frontend_port}/healthz" >/dev/null; then
-    echo "healthz + api/health OK"
+    echo "healthz + api/health OK, the worker reports ($orchestrator mode)"
     break
   fi
   if [[ "$attempt" -eq 20 ]]; then
-    echo "FAIL: services did not become healthy in time" >&2
+    echo "FAIL: services did not become healthy in time, or the worker wrote no heartbeat since it started" >&2
     exit 1
   fi
   sleep 3

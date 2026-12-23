@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { createLock } from '../src/catalogAudit.js';
 import { assertOrchestratorConfig, createControlServer, createFallback, runN8nOrchestrator } from '../src/workerControl.js';
 import { createWorkerCycles } from '../src/workerCycle.js';
@@ -12,8 +12,13 @@ const TOKEN = 'test-control-token-0123456789-abcdef';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const silent = { log: () => {}, warn: () => {}, error: () => {} };
 
+// Every main loop a test starts, stopped at the end: one left running by a failed test would hang the file.
+const mains = [];
+after(() => { for (const controller of mains) controller.abort(); });
+
 async function until(probe, what) {
-  for (let i = 0; i < 400; i += 1) {
+  // Far beyond the longest wait (the fallback enters after 2-3 s): only a real failure runs into it.
+  for (const deadline = Date.now() + 10000; Date.now() < deadline;) {
     if (await probe()) return;
     await sleep(5);
   }
@@ -183,6 +188,7 @@ test('fallback: after a refused begin the internal loop lets the next n8n tick g
 async function orchestrate({ work = async () => [], intervalMs = 60000, idleMs = 60000, initialize = async () => {} } = {}) {
   const port = await freePort();
   const controller = new AbortController();
+  mains.push(controller);
   const beats = [];
   const flushed = [];
   const lines = [];
@@ -371,6 +377,24 @@ test('n8n mode: a fatal fallback cycle ends main; so does a port that is taken',
   assert.deepEqual(beats, ['starting', 'failed']);
   holder.controller.abort();
   await holder.main;
+});
+
+test('n8n mode: between cycles the last heartbeat is written again, with its first time', async () => {
+  const controller = new AbortController();
+  mains.push(controller);
+  const port = await freePort();
+  const written = [];
+  const main = runN8nOrchestrator({
+    cycles: { isOpen: () => false, stop: async () => {}, runAll: async () => {} }, phases: [], initialize: async () => {},
+    // Valkey is away at first, as after the host crash of 2026-12-23.
+    writeHeartbeat: async (status, details, at) => { written.push({ status, driver: details.driver, at }); if (written.length === 1) throw new Error('valkey unavailable'); },
+    intervalMs: 200, token: TOKEN, host: '127.0.0.1', port, signal: controller.signal, logger: silent
+  });
+  await until(() => written.length >= 2, 'the rewrite');
+  assert.equal(written[0].status, 'starting');
+  assert.deepEqual(written[1], written[0]);
+  controller.abort();
+  await main;
 });
 
 test('n8n mode: a stop during startup never opens the port', async () => {

@@ -362,7 +362,8 @@ dbTest('account routes leave nothing in the response cache', async () => {
   try {
     const keys = await redis.keys('*');
     assert.deepEqual(keys.filter((key) => key.startsWith('response:')), []);
-    for (const key of keys) assert.match(key, /^auth:rl:/, key);
+    // catalog:run_id is written when the client connects (cache.js), not by a route.
+    for (const key of keys) assert.match(key, /^(auth:rl:|catalog:run_id$)/, key);
   } finally {
     await redis.quit();
   }

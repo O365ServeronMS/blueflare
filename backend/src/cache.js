@@ -1,5 +1,6 @@
 import { createClient } from 'redis';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { config } from './config.js';
 import {
   createWorkerHeartbeat,
@@ -15,8 +16,7 @@ const inFlight = new Map();
 // How long the first caller after boot waits for the initial connection before falling back.
 const FIRST_CONNECT_WAIT_MS = 1000;
 const CLOSE_WAIT_MS = 2000;
-
-const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+const VERSION_RETRY_MS = 250;
 
 class ValkeyUnavailable extends Error {}
 
@@ -26,6 +26,37 @@ function withTimeout(promise, ms, message) {
     timer = setTimeout(() => reject(new ValkeyUnavailable(message)), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Old entries may be stale after a lost connection (invalidations and writes fail fast while Valkey
+ * is away) and after a Valkey restart, which can bring back an older snapshot. Start a new cache
+ * version then; the old entries just expire. `catalog:run_id` names the Valkey process the version
+ * belongs to, so a process that starts after the restart sees it too. A restarted Valkey accepts
+ * connections while it still answers LOADING: retry until it takes the commands. False when the
+ * connection went away first; the next `ready` starts over.
+ */
+async function startVersionIfStale(connection, lostConnection) {
+  for (let failures = 0; connection.isReady; failures += 1) {
+    try {
+      const runId = /^run_id:(\w+)/m.exec(await connection.info('server'))?.[1] || '';
+      const knownRunId = await connection.get('catalog:run_id');
+      const version = await connection.get('catalog:version');
+      const restarted = knownRunId !== runId && (knownRunId !== null || version !== null);
+      if (lostConnection() || restarted) {
+        // An absent key reads as version '1', and INCR of an absent key is also 1: seed it first.
+        await connection.set('catalog:version', '1', { NX: true });
+        await connection.incr('catalog:version');
+      }
+      // Last, so a failure above is retried as a restart.
+      await connection.set('catalog:run_id', runId);
+      return true;
+    } catch (error) {
+      if (failures === 0 && connection.isReady) console.error('[valkey] version check after connect failed, retrying', error.message);
+      await sleep(VERSION_RETRY_MS, undefined, { ref: false });
+    }
+  }
+  return false;
 }
 
 /**
@@ -47,21 +78,13 @@ export async function redis() {
     created.on('error', (error) => {
       console.error('[valkey] connection error', error.message);
     });
-    // Invalidations and writes fail fast while Valkey is away, so entries it kept through a blip
-    // may be stale. After any lost connection, start a new cache version: old entries just expire.
     let lostConnection = false;
     created.on('reconnecting', () => {
       lostConnection = true;
     });
     created.on('ready', () => {
-      if (!lostConnection) return;
-      lostConnection = false;
-      // An absent key reads as version '1', and INCR of an absent key is also 1: seed it first.
-      created.set('catalog:version', '1', { NX: true })
-        .then(() => created.incr('catalog:version'))
-        .catch((error) => {
-          console.error('[valkey] version bump after reconnect failed', error.message);
-        });
+      void startVersionIfStale(created, () => lostConnection)
+        .then((done) => { if (done) lostConnection = false; });
     });
     client = created;
     connecting = created.connect().then(() => created);

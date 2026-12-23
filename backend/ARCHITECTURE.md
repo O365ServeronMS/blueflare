@@ -38,8 +38,9 @@ Valkey stay private to the Compose network.
   and invalidates exactly the changed keys and Next render tags ([SYNC.md](SYNC.md#invalidation)).
 - Valkey is disposable. While it is unreachable the API builds from PostgreSQL without waiting (the
   first connection after boot waits at most 1 s; commands reject instead of queueing) and
-  `/api/health` answers 503. After any lost connection the client starts a new `catalog:version`, since
-  invalidations refused during the outage may have left stale entries.
+  `/api/health` answers 503. After any lost connection, and when `catalog:run_id` shows that Valkey
+  restarted, the client starts a new `catalog:version`: invalidations refused during the outage, or
+  newer than the snapshot Valkey came back on, may have left stale entries.
 - Next server helpers (`lib/catalog-server.ts`) use tagged render-cache entries; the internal
   revalidation route expires only the affected tags. Search never enters the public render cache.
 - **List order snapshot** (`listSnapshot.js`): the worker keeps the ordered ids of every list

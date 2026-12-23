@@ -127,7 +127,7 @@ violation in an upsert repeating every cycle.
 | `[backup] dump … / offsite s3://… / prune local … / prune remote …` | one backup cycle | `upload failed`: the dump is only on the VPS; the daemon logs `backup cycle failed; retrying next interval` and keeps running (only `--once` exits non-zero) |
 | `[valkey] connection error …` | lost/cannot reach Valkey; keeps reconnecting | beyond a restart: Valkey down |
 | `[valkey] read failed` / `write failed` / `lock acquire failed` / `invalidation failed` (error) | one cache operation refused; built from PostgreSQL | repeated outside an outage |
-| `[valkey] version bump after reconnect failed` | new cache version not written; old entries expire on TTL | repeated |
+| `[valkey] version check after connect failed, retrying` | logged once per connection, usually `LOADING`; retried every 250 ms until the new cache version is written | any other message |
 
 ## Postgres diagnostics
 

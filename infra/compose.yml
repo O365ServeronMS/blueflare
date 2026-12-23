@@ -60,15 +60,17 @@ services:
     container_name: blueflare-valkey
     image: ${VALKEY_IMAGE:-valkey/valkey:9.2-trixie}
     restart: unless-stopped
+    # RDB snapshots only (the image's default save points). A host crash can leave zero bytes at the tail of
+    # an AOF, and Valkey then refuses to start (2026-12-23); an RDB file is replaced only once complete.
     command:
       - valkey-server
       - --appendonly
-      - "yes"
+      - "no"
       - --maxmemory
       - ${VALKEY_MAXMEMORY:-512mb}
       - --maxmemory-policy
       - allkeys-lru
-    # mem_limit phải cao hơn VALKEY_MAXMEMORY một quãng: AOF rewrite fork một
+    # mem_limit phải cao hơn VALKEY_MAXMEMORY một quãng: mỗi lần lưu RDB fork một
     # tiến trình con copy-on-write, cộng fragmentation, có thể vọt gấp rưỡi mức
     # dataset. 768m an toàn cho maxmemory 512mb. Cache thì tuyệt đối không swap.
     mem_limit: 768m

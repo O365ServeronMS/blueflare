@@ -190,10 +190,13 @@ api and worker.
 
 ## Valkey
 
-- A rebuildable cache, `allkeys-lru`, capped by `VALKEY_MAXMEMORY` (512mb); AOF is kept for
-  stale-response availability.
-- Upgrade it separately from PostgreSQL: verify AOF load, `PING`, key count and cache hit/miss, watch
-  logs and memory for 15 minutes. If the AOF cannot load, start on an empty volume; the API refills it.
+- A rebuildable cache, `allkeys-lru`, capped by `VALKEY_MAXMEMORY` (512mb). It keeps RDB
+  snapshots, no AOF: a host crash left zero bytes at the AOF's tail and Valkey refused to start (2026-12-23).
+  A clean stop saves first; a crash loses the changes since the last snapshot (5 minutes when busy, up to an
+  hour when idle), all rebuildable. RDB stays on because the worker's heartbeat is in there: without it
+  every restart would make `/api/health` 503 until the next heartbeat.
+- Upgrade it separately from PostgreSQL: verify the RDB load, `PING`, key count and cache hit/miss, watch
+  logs and memory for 15 minutes. If the RDB cannot load, start on an empty volume; the API refills it.
 - Host sysctl (cannot be set from compose), as root:
 
       sysctl -w vm.overcommit_memory=1

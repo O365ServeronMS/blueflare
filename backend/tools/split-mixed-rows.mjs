@@ -70,6 +70,17 @@ export function resolveSplitPlan(plan, state) {
   return { steps, errors };
 }
 
+/** Pure. source key -> slug of its page once every step ran: a later step may rename a page or move a source again. */
+export function plannedPlaces(steps) {
+  const places = new Map();
+  for (const step of steps) {
+    for (const [key, slug] of places) if (slug === step.row) places.set(key, step.slug);
+    for (const key of step.keep) places.set(key, step.slug);
+    for (const group of step.groups) for (const key of group.sources) places.set(key, group.slug);
+  }
+  return places;
+}
+
 export async function loadSplitState(db, plan) {
   const slugs = [...new Set(plan.flatMap((entry) => [entry.row, entry.rename, ...entry.out.flatMap((g) => [g.slug, g.into, ...(g.aliases ?? [])])]).filter(Boolean))];
   const rows = (await db.query(
@@ -308,11 +319,10 @@ async function main(args) {
       }
       console.log('result ' + JSON.stringify(counts));
       // The worker is another process: an upsert of it that read a row before the split would have moved a source back.
-      const wanted = steps.flatMap((step) => [[step.slug, step.keep], ...step.groups.map((group) => [group.slug, group.sources])]);
       const placed = new Map((await pool.query(
         "SELECT s.provider || ':' || s.provider_slug AS key, m.canonical_slug AS slug FROM movie_provider_sources s JOIN movies m ON m.id=s.movie_id " +
         "WHERE s.provider || ':' || s.provider_slug = ANY($1::text[])", [keys])).rows.map((row) => [row.key, row.slug]));
-      const misplaced = wanted.flatMap(([slug, sources]) => sources.filter((key) => placed.get(key) !== slug).map((key) => key + ' on ' + placed.get(key) + ', planned ' + slug));
+      const misplaced = [...plannedPlaces(steps)].filter(([key, slug]) => placed.get(key) !== slug).map(([key, slug]) => key + ' on ' + placed.get(key) + ', planned ' + slug);
       console.log('misplaced sources=' + misplaced.length + (misplaced.length ? ': ' + misplaced.join('; ') : ''));
     }
   }

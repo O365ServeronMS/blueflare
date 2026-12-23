@@ -7,7 +7,7 @@ if (TEST_DB) process.env.DATABASE_URL = TEST_DB;
 const dbTest = TEST_DB && /test/i.test(new URL(TEST_DB).pathname) ? test : test.skip;
 test.after(async () => { if (TEST_DB) await (await import('../src/db.js')).pool.end(); });
 
-const { applySplitStep, loadSplitState, ownContent, resolveSplitPlan, undoSplitEntry } = await import('../tools/split-mixed-rows.mjs');
+const { applySplitStep, loadSplitState, ownContent, plannedPlaces, resolveSplitPlan, undoSplitEntry } = await import('../tools/split-mixed-rows.mjs');
 
 const stateRow = (slug, keys, extra = {}) => ({ id: slug, slug, ready: true, sources: keys.map((key) => ({ key, available: true })), ...extra });
 
@@ -43,6 +43,16 @@ test('resolveSplitPlan: refuses a plan the database does not match', () => {
   assert.match(reason({ row: 'a', keep: ['kkphim:a'], out: [{ sources: ['kkphim:b'], slug: 'a' }] }), /slug taken: a/);
   assert.match(reason({ row: 'a', keep: ['kkphim:a'], out: [{ sources: ['kkphim:b'], into: 'nowhere' }] }), /page to join is missing/);
   assert.match(reason({ row: 'dead', keep: ['kkphim:dead'], out: [{ sources: ['kkphim:x'], slug: 'x' }] }), /nothing available stays/);
+});
+
+test('plannedPlaces: follows a page a later entry renames', () => {
+  const { steps, errors } = resolveSplitPlan([
+    { row: 'sin-2-2026', keep: ['kkphim:sin-2'], out: [{ sources: ['kkphim:sin'], into: 'sin-2' }] },
+    { row: 'sin-2', rename: 'sin', keep: ['kkphim:sin'], out: [] },
+    { row: 'sin-2-2026', rename: 'sin-2', keep: ['kkphim:sin-2'], out: [] }
+  ], { rows: [stateRow('sin-2-2026', ['kkphim:sin-2', 'kkphim:sin']), stateRow('sin-2', [])], aliases: [] });
+  assert.deepEqual(errors, []);
+  assert.deepEqual([...plannedPlaces(steps)], [['kkphim:sin-2', 'sin-2'], ['kkphim:sin', 'sin']]);
 });
 
 test('ownContent: NguonC wins except for a year one early, KKPhim fills its gaps, an empty list is not an answer', () => {

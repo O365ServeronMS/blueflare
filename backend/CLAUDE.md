@@ -23,7 +23,8 @@ what must not break.
 | `heroTrending.js`, `frontendRevalidation.js`, `observability.js` | hero trending refresh, revalidate client, metrics |
 | `mdblist.js`, `mdblistRatingsSync.js`, `ratingSlugs.js` | Rotten Tomatoes scores under a per-key daily budget; slugs on the home/list payloads |
 | `tmdb.js`, `tmdbCreditsSync.js`, `recommendations.js`, `people.js` | TMDB client, credits pass, recommendation rail, cast/director slug |
-| `tmdbReviews.js`, `tmdbReviewsSync.js`, `reviewSpoiler.js`, `reviewOrder.js` | review normalising/score/spoiler; worker pass; display order + cache keys |
+| `tmdbReviews.js`, `tmdbReviewsSync.js`, `reviewSpoiler.js` | review normalising/score/spoiler; worker pass |
+| `reviewSummary.js`, `reviewSummarySync.js` | "Có nên xem?": verdict scale, review choice, prompt, answer check; worker pass |
 | `tmdbDescriptions.js`, `tmdbDescriptionsSync.js` | missing descriptions: pure rules + prompt; worker pass |
 | `ai/` (`index.js`, `config.js`, `client.js`, `util.js`) | the only AI client ([AI.md](AI.md)) |
 | `tmdbIdentity.js` | the identity write path: assign/merge/promote/undo, `tmdb_identity_changes` |
@@ -57,7 +58,8 @@ what must not break.
   `findMovie`/`listReadyBySlugs`) and `movie_merges` snapshots the dropped row for undo.
 - Invalidation covers exactly what changed: Valkey keys plus Next render tags, sent in deduplicated
   sequential batches of at most 32 to the cluster balancer ([SYNC.md](SYNC.md#invalidation)).
-- Reviews are stored as plain text; `hasSpoiler` and `score` are computed on the stored English text.
+- Reviews are stored as plain text; `hasSpoiler` and `score` are computed on the stored English text. They are
+  only the input of the review summary: no endpoint serves them.
 
 ## Identity
 

@@ -17,25 +17,15 @@ import {
   listReadyBySlugs,
   listPersonMovies,
   recommendationsForSlug,
-  reviewsForMovie,
-  findMovieIdBySlug,
+  reviewSummaryFor,
   tmdbDescriptionsFor
 } from './repository.js';
 import { creditIdentity, normalizeCreditRole } from './people.js';
-import { orderReviews, reviewCard } from './reviewOrder.js';
+import { verdictLabel } from './reviewSummary.js';
 import { isShortDescription } from './tmdbDescriptions.js';
 
-export const DETAIL_REVIEW_COUNT = 2;
 // Valkey TTL of the home and list payloads, for the API and the worker's rebuilds alike.
 export const CATALOG_PAGE_TTL_SECONDS = 300;
-const REVIEWS_MAX_LIMIT = 20;
-const REVIEWS_DEFAULT_LIMIT = 10;
-
-export function reviewsLimit(value) {
-  const parsed = Math.floor(Number(value));
-  if (!Number.isFinite(parsed) || parsed < 1) return REVIEWS_DEFAULT_LIMIT;
-  return Math.min(REVIEWS_MAX_LIMIT, parsed);
-}
 
 export function card(row) {
 function seasonTitle(row) {
@@ -101,6 +91,18 @@ function creditCard(row) {
     slug: row.slug,
     character: row.character_name || null,
     photo: imageUrl(row.profile_asset_id, 'm')
+  };
+}
+
+/** "Có nên xem?" of the detail page; `level` 5 (best) to 1 with its label, both null without any score. */
+function reviewSummaryCard(row) {
+  return {
+    level: row.level,
+    label: verdictLabel(row.level),
+    why: row.why,
+    watchIf: row.watch_if,
+    skipIf: row.skip_if,
+    knowBefore: row.know_before
   };
 }
 
@@ -218,14 +220,13 @@ export async function buildMovie(slug) {
   // Verified TMDB identities only, so most of the catalog has no rows here.
   // `actor`/`director` below stay in the payload for exactly that reason.
   const identity = creditIdentity(movie);
-  // Sources, credits, reviews and the description only need the movie row: read them side by side.
-  const [sources, credits, reviewRows, [description]] = await Promise.all([
+  // Sources, credits, summary and description only need the movie row: read them side by side.
+  const [sources, credits, summary, [description]] = await Promise.all([
     movieSources(movie.id),
     identity ? creditsForMovie(identity.mediaType, identity.tmdbId) : [],
-    reviewsForMovie(movie.id),
+    identity ? reviewSummaryFor(identity.mediaType, identity.tmdbId) : null,
     descriptionsOf([movie])
   ]);
-  const reviews = orderReviews(reviewRows, movie.canonical_slug);
   return {
     status: true,
     movie: {
@@ -237,8 +238,7 @@ export async function buildMovie(slug) {
         cast: credits.filter((row) => row.role === 'cast').map(creditCard),
         directors: credits.filter((row) => row.role === 'director').map(creditCard)
       },
-      reviews: reviews.slice(0, DETAIL_REVIEW_COUNT).map(reviewCard),
-      reviewCount: reviews.length,
+      reviewSummary: summary && reviewSummaryCard(summary),
       episode_total: movie.episode_total,
       category: movie.genres || [],
       country: movie.countries || []
@@ -252,26 +252,6 @@ export async function buildMovie(slug) {
       availability: source.availability,
       provider_slug: source.provider_slug
     }))
-  };
-}
-
-/**
- * One page of TMDB reviews. Null means no such movie (404). Never calls TMDB;
- * the order depends only on the slug and the UTC day, so it is safe to cache
- * by slug+page+limit alone.
- */
-export async function buildReviews(slug, page, limit) {
-  const movieId = await findMovieIdBySlug(slug);
-  if (!movieId) return null;
-  const ordered = orderReviews(await reviewsForMovie(movieId), slug);
-  const totalPages = Math.max(1, Math.ceil(ordered.length / limit));
-  const start = (page - 1) * limit;
-  return {
-    reviews: ordered.slice(start, start + limit).map(reviewCard),
-    reviewCount: ordered.length,
-    page,
-    limit,
-    totalPages
   };
 }
 

@@ -35,12 +35,9 @@ import {
   buildSearch,
   cardsCacheKey,
   parseCardSlugs,
-  buildReviews,
-  CATALOG_PAGE_TTL_SECONDS,
-  reviewsLimit
+  CATALOG_PAGE_TTL_SECONDS
 } from './viewmodels.js';
 import { startSearchIndexPoller } from './listSnapshot.js';
-import { reviewsCacheKey } from './reviewOrder.js';
 import { LIST_TYPE_FILTERS, listCacheKey, listSort } from './ratingSort.js';
 import { normalizeCreditRole } from './people.js';
 import { createAccountHandler, isAccountPath } from './meApi.js';
@@ -275,33 +272,6 @@ async function route(request, response) {
       'movie:' + slug,
       () => buildMovie(slug),
       { ttl: 300 }
-    );
-    observeCache(result.cacheStatus);
-    if (!result.data) {
-      json(response, request, 404, { error: 'Movie not found' }, {
-        'cache-control': 'public, max-age=30, stale-while-revalidate=60'
-      });
-      return;
-    }
-    json(response, request, 200, result.data, {
-      'cache-control': 'public, max-age=60, stale-while-revalidate=' + config.responseCacheStaleSeconds + ', stale-if-error=' + config.responseCacheStaleSeconds,
-      'x-blueflare-cache': result.cacheStatus
-    });
-    return;
-  }
-
-  const reviewsMatch = url.pathname.match(/^\/api\/movies\/([^/]+)\/reviews$/);
-  if (reviewsMatch) {
-    // Public and identical for everyone: the key is slug + page + limit only.
-    const decoded = decodedSlug(reviewsMatch[1]);
-    if (decoded === null) return slugNotFound(request, response, 'Movie not found');
-    const slug = normalizeKeyPart(decoded, 160);
-    const currentPage = page(url.searchParams.get('page'));
-    const limit = reviewsLimit(url.searchParams.get('limit'));
-    const result = await getOrBuild(
-      reviewsCacheKey(slug, currentPage, limit),
-      () => buildReviews(slug, currentPage, limit),
-      { ttl: 60 }
     );
     observeCache(result.cacheStatus);
     if (!result.data) {

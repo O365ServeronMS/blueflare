@@ -34,6 +34,7 @@ import { mergeRecommendationIds, recommendationSource, combineRecommendationRows
 import { personSlug } from './people.js';
 import { episodeTotalsCompatible, nguoncSeason, slugsAgree } from './duplicateMerge.js';
 import { typeConflict, upsertIdentityView } from './providerIdentity.js';
+import { SUMMARY_MIN_SOURCE_CHARS, VERDICTS } from './reviewSummary.js';
 import { DESCRIPTION_MIN_CHARS } from './tmdbDescriptions.js';
 
 async function ensureImageAsset(client, sourceUrl) {
@@ -1162,26 +1163,101 @@ export async function tmdbDescriptionsFor(identities) {
   return new Map(result.rows.map((row) => [row.media_type + ':' + row.tmdb_id, row.content]));
 }
 
-/** Every stored review of one catalog row; ordering is the caller's job. */
-export async function reviewsForMovie(movieId) {
-  const result = await pool.query(
-    'SELECT id, author, rating, content, tmdb_created_at AS "createdAt", tmdb_url AS url, ' +
-    'has_spoiler AS "hasSpoiler", score ' +
-    'FROM movie_reviews WHERE movie_id=$1',
-    [movieId]
+// One 0-100 score per identity: the mean of the scores it has. IMDb is first put on the scale of Rotten
+// Tomatoes' audience, which gives 46% to titles IMDb rates 5.2, 60% at 6.2 and 77% at 7.2 (live catalog, 2026-12-23).
+const VERDICT_SCORE_SQL =
+  '(SELECT avg(score) FROM (VALUES ' +
+  '(CASE WHEN max(t.imdb) IS NOT NULL THEN least(95, greatest(10, max(t.imdb) * 15.5 - 35)) END), ' +
+  '(max(t.critics)::numeric), (max(t.audience)::numeric)) scores(score))';
+const VERDICT_LEVEL_SQL = 'CASE WHEN d.score IS NULL THEN NULL ' +
+  VERDICTS.map(({ min, level }) => 'WHEN d.score >= ' + min + ' THEN ' + level).join(' ') + ' END';
+
+/**
+ * TMDB identities whose review summary is due, newest titles first, with the reviews the model may read:
+ * never summarised, a failed attempt whose wait is over, or a stored one past its refresh time whose verdict
+ * level changed or whose reviews at least doubled. Same identity rule as `creditIdentity`; one entry per
+ * identity with every slug that shows it. Reviews flagged as spoilers never count, nor do reviews
+ * fetched before the row's identity last changed: they may be of another title. 0.4 s on the live catalog.
+ */
+export async function listReviewSummaryCandidates(limit = config.reviewSummaryLimit) {
+  const due = await pool.query(
+    'WITH titles AS (' +
+    '  SELECT m.id, m.canonical_slug, m.title, m.original_title, m.year, m.genres, m.catalog_sort_at, m.reviews_checked_at, ' +
+    '         CASE WHEN m.tmdb_id IS NOT NULL THEN m.tmdb_media_type ELSE m.tmdb_match_media_type END AS media_type, ' +
+    '         CASE WHEN m.tmdb_id IS NOT NULL THEN m.tmdb_id ELSE m.tmdb_match_id END AS tmdb_id, ' +
+    "         CASE WHEN m.ratings->>'imdb' ~ '^[0-9]+([.][0-9]+)?$' THEN nullif((m.ratings->>'imdb')::numeric, 0) END AS imdb, " +
+    '         nullif(m.mdblist_tomatoes, 0) AS critics, nullif(m.mdblist_audience, 0) AS audience ' +
+    "  FROM movies m WHERE m.catalog_state='ready' " +
+    "    AND (m.tmdb_id IS NOT NULL OR (m.tmdb_match_status='verified' AND m.tmdb_match_id > 0))" +
+    '), texts AS (' +
+    '  SELECT media_type, tmdb_id, count(*)::int AS review_count, array_agg(DISTINCT movie_id) AS movie_ids FROM (' +
+    '    SELECT DISTINCT ON (t.media_type, t.tmdb_id, r.tmdb_review_id) t.media_type, t.tmdb_id, r.movie_id, length(r.content) AS chars ' +
+    '    FROM titles t JOIN movie_reviews r ON r.movie_id=t.id ' +
+    "    WHERE t.media_type IN ('movie','tv') AND NOT r.has_spoiler AND NOT EXISTS (" +
+    "      SELECT 1 FROM tmdb_identity_changes c WHERE c.movie_id=t.id AND c.kind IN ('assign','merge') " +
+    '        AND greatest(c.created_at, c.undone_at) > t.reviews_checked_at)' +
+    '  ) distinct_reviews GROUP BY 1, 2 HAVING sum(chars) >= $2' +
+    '), scored AS (' +
+    '  SELECT t.media_type, t.tmdb_id, x.review_count, x.movie_ids, ' +
+    '         array_agg(t.canonical_slug ORDER BY t.canonical_slug) AS slugs, ' +
+    '         (array_agg(t.title ORDER BY t.canonical_slug))[1] AS title, ' +
+    '         (array_agg(t.original_title ORDER BY t.canonical_slug))[1] AS original_title, ' +
+    '         (array_agg(t.genres ORDER BY t.canonical_slug))[1] AS genres, ' +
+    '         max(t.year) AS year, max(t.catalog_sort_at) AS sort_at, ' + VERDICT_SCORE_SQL + ' AS score ' +
+    '  FROM titles t JOIN texts x USING (media_type, tmdb_id) GROUP BY t.media_type, t.tmdb_id, x.review_count, x.movie_ids' +
+    '), leveled AS (SELECT d.*, ' + VERDICT_LEVEL_SQL + ' AS level FROM scored d) ' +
+    'SELECT l.media_type, l.tmdb_id, l.review_count, l.movie_ids, l.slugs, l.title, l.original_title, l.genres, l.year, l.level ' +
+    'FROM leveled l LEFT JOIN movie_review_summaries s ON s.media_type=l.media_type AND s.tmdb_id=l.tmdb_id ' +
+    'WHERE s.tmdb_id IS NULL OR (s.next_retry_at <= now() AND ' +
+    '  (s.why IS NULL OR s.level IS DISTINCT FROM l.level OR l.review_count >= 2 * s.review_count)) ' +
+    'ORDER BY l.year DESC NULLS LAST, l.sort_at DESC NULLS LAST, l.tmdb_id LIMIT $1',
+    [Math.max(1, Math.floor(limit)), SUMMARY_MIN_SOURCE_CHARS]
   );
-  return result.rows;
+  if (!due.rows.length) return [];
+  const reviews = await pool.query(
+    'SELECT movie_id, tmdb_review_id, rating, score, content FROM movie_reviews WHERE movie_id = ANY($1::uuid[]) AND NOT has_spoiler',
+    [due.rows.flatMap((row) => row.movie_ids)]
+  );
+  return due.rows.map(({ movie_ids: movieIds, ...row }) => {
+    // Every season of a series stores the same reviews.
+    const own = new Map(reviews.rows.filter((review) => movieIds.includes(review.movie_id)).map((review) => [review.tmdb_review_id, review]));
+    return { ...row, genres: (row.genres ?? []).map((genre) => genre?.name).filter(Boolean), reviews: [...own.values()] };
+  });
 }
 
-/** Canonical slug, provider slug or merge alias to the catalog row id; same precedence as findMovie. */
-export async function findMovieIdBySlug(slug) {
-  const direct = await pool.query(FIND_MOVIE_ID_SQL, [slug]);
-  if (direct.rows[0]) return direct.rows[0].id;
-  const aliased = await pool.query(
-    "SELECT m.id FROM movie_slug_aliases a JOIN movies m ON m.id=a.movie_id WHERE a.slug=$1 AND m.catalog_state='ready'",
-    [slug]
+/** Store one summary with the verdict level and review count it was written from. */
+export async function recordReviewSummary(identity, summary, options = {}) {
+  await pool.query(
+    'INSERT INTO movie_review_summaries (media_type, tmdb_id, level, why, watch_if, skip_if, know_before, review_count, model, summarized_at, next_retry_at) ' +
+    "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, now(), now() + ($10::bigint * interval '1 millisecond')) " +
+    'ON CONFLICT (media_type, tmdb_id) DO UPDATE SET level=EXCLUDED.level, why=EXCLUDED.why, watch_if=EXCLUDED.watch_if, ' +
+    'skip_if=EXCLUDED.skip_if, know_before=EXCLUDED.know_before, review_count=EXCLUDED.review_count, model=EXCLUDED.model, ' +
+    'failures=0, last_error=NULL, summarized_at=now(), next_retry_at=EXCLUDED.next_retry_at',
+    [
+      identity.mediaType, identity.tmdbId, summary.level ?? null, summary.why, summary.watchIf, summary.skipIf,
+      summary.knowBefore ?? null, summary.reviewCount, summary.model ?? null, options.refreshMs ?? config.reviewSummaryRefreshMs
+    ]
   );
-  return aliased.rows[0]?.id || null;
+}
+
+/** A failed attempt waits retryMs, doubling per failure in a row (at most 16 times). A stored summary stays. */
+export async function recordReviewSummaryFailure(identity, message, options = {}) {
+  await pool.query(
+    'INSERT INTO movie_review_summaries AS s (media_type, tmdb_id, failures, last_error, next_retry_at) ' +
+    "VALUES ($1,$2,1,$3, now() + ($4::bigint * interval '1 millisecond')) " +
+    'ON CONFLICT (media_type, tmdb_id) DO UPDATE SET failures=s.failures+1, last_error=EXCLUDED.last_error, ' +
+    "next_retry_at=now() + ($4::bigint * interval '1 millisecond') * power(2, least(s.failures, 4))",
+    [identity.mediaType, identity.tmdbId, String(message || 'failed').slice(0, 300), options.retryMs ?? config.reviewSummaryRetryMs]
+  );
+}
+
+/** The stored summary of one identity, or null. */
+export async function reviewSummaryFor(mediaType, tmdbId) {
+  const result = await pool.query(
+    'SELECT level, why, watch_if, skip_if, know_before FROM movie_review_summaries WHERE media_type=$1 AND tmdb_id=$2 AND why IS NOT NULL',
+    [mediaType, tmdbId]
+  );
+  return result.rows[0] ?? null;
 }
 
 /**
@@ -2130,18 +2206,14 @@ export async function withHeroTrendingRefreshLock(callback) {
  * (canonical_slug, and the (provider, provider_slug) key by skip scan): the former
  * `canonical_slug=$1 OR EXISTS (...)` filter scanned the whole table (47 ms vs 0.25 ms, 2026-12-14).
  */
-function movieBySlugSql(columns) {
-  return 'WITH candidates AS (SELECT id FROM movies WHERE canonical_slug=$1 ' +
-    'UNION SELECT movie_id FROM movie_provider_sources WHERE provider_slug=$1) ' +
-    'SELECT ' + columns + ', (m.canonical_slug=$1) AS canonical_slug_match, ' +
-    'EXISTS (SELECT 1 FROM movie_provider_sources t WHERE t.movie_id=m.id AND t.provider_slug=$1 ' +
-    "AND t.metadata->>'tmdb_season' = m.tmdb_season_number::text) AS season_match " +
-    "FROM candidates c JOIN movies m ON m.id=c.id WHERE m.catalog_state='ready' " +
-    'ORDER BY season_match DESC, canonical_slug_match DESC, m.catalog_sort_at DESC NULLS LAST, m.canonical_slug ASC LIMIT 1';
-}
-
-export const FIND_MOVIE_SQL = movieBySlugSql('m.*');
-export const FIND_MOVIE_ID_SQL = movieBySlugSql('m.id');
+export const FIND_MOVIE_SQL =
+  'WITH candidates AS (SELECT id FROM movies WHERE canonical_slug=$1 ' +
+  'UNION SELECT movie_id FROM movie_provider_sources WHERE provider_slug=$1) ' +
+  'SELECT m.*, (m.canonical_slug=$1) AS canonical_slug_match, ' +
+  'EXISTS (SELECT 1 FROM movie_provider_sources t WHERE t.movie_id=m.id AND t.provider_slug=$1 ' +
+  "AND t.metadata->>'tmdb_season' = m.tmdb_season_number::text) AS season_match " +
+  "FROM candidates c JOIN movies m ON m.id=c.id WHERE m.catalog_state='ready' " +
+  'ORDER BY season_match DESC, canonical_slug_match DESC, m.catalog_sort_at DESC NULLS LAST, m.canonical_slug ASC LIMIT 1';
 
 /** The ready movie a slug resolves to (canonical, provider slug, then alias), or null. */
 export async function findMovieRow(slug) {

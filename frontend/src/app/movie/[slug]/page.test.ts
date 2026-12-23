@@ -31,7 +31,7 @@ vi.mock("@/components/ExpandableSynopsis", () => ({ ExpandableSynopsis: () => nu
 vi.mock("@/components/LocalMovieActions", () => ({ MovieActions: () => null }));
 vi.mock("@/components/MoviePlayer", () => ({ MoviePlayer: () => null }));
 vi.mock("@/components/LastWatchedBadge", () => ({ LastWatchedBadge: () => null }));
-vi.mock("@/components/ReviewsSection", () => ({ ReviewsSection: () => null }));
+vi.mock("@/components/ReviewVerdict", () => ({ ReviewVerdict: () => null }));
 vi.mock("@/components/RecommendationRail", () => ({ RecommendationRail: () => null }));
 vi.mock("@/components/ScoreBadges", () => ({ ScoreBadges: () => null }));
 vi.mock("@/components/MovieCard", () => ({ MovieCard: () => null }));
@@ -51,7 +51,7 @@ beforeEach(() => {
 });
 
 function movie(slug: string) {
-  return { name: "Phim", slug, content: "", poster: "", thumb: "", episodes: [], people: { cast: [], directors: [] }, reviews: [] };
+  return { name: "Phim", slug, content: "", poster: "", thumb: "", episodes: [], people: { cast: [], directors: [] } };
 }
 
 function propsFor(slug: string) {

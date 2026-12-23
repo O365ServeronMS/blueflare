@@ -10,7 +10,7 @@ import { upsertCanonical } from '../src/repository.js';
 import { invalidateResponseKeys } from '../src/cache.js';
 import { requestSnapshotBuild } from '../src/listSnapshot.js';
 import { revalidateFrontend } from '../src/frontendRevalidation.js';
-import { reviewsInvalidationKeys } from '../src/reviewOrder.js';
+import { slugInvalidationKeys } from '../src/invalidation.js';
 import { KkphimProvider } from '../src/providers/KkphimProvider.js';
 import { NguoncProvider } from '../src/providers/NguoncProvider.js';
 
@@ -27,7 +27,7 @@ try {
     // The list snapshot first, so pages rebuilt after the invalidation see the change. The swap is
     // ordered by snapshot time, so running beside the worker is safe.
     await requestSnapshotBuild({ minGapMs: 0 });
-    await invalidateResponseKeys(['home', ...slugs.flatMap((s) => ['movie:' + s, 'recommendations:' + s, ...reviewsInvalidationKeys(s)])]);
+    await invalidateResponseKeys(['home', ...slugInvalidationKeys(slugs)]);
     await revalidateFrontend(['home', ...slugs.map((s) => 'movie:' + s)]);
   }
   console.log(JSON.stringify({ results, slugs }, null, 2));

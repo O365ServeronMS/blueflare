@@ -49,7 +49,7 @@ async function settle(baseUrl, path, options = {}) {
 }
 
 dbTest('unknown paths are 404 JSON without x-blueflare-cache and without a public cache-control', async () => {
-  for (const path of ['/', '/api', '/api/', '/api/movie', '/api/movie/', '/api/movie/a/b', '/api/movies/seed-le-001', '/api/movies/seed-le-001/reviews/2', '/api/person', '/api/lists', '/favicon.ico', '/robots.txt', '/i', '/.env', '/api/internal/revalidate']) {
+  for (const path of ['/', '/api', '/api/', '/api/movie', '/api/movie/', '/api/movie/a/b', '/api/movies/seed-le-001', '/api/movies/seed-le-001/reviews', '/api/person', '/api/lists', '/favicon.ico', '/robots.txt', '/i', '/.env', '/api/internal/revalidate']) {
     const result = await get(path);
     assert.equal(result.status, 404, path);
     assert.equal(result.headers.get('content-type'), JSON_TYPE, path);
@@ -115,7 +115,7 @@ dbTest('account routes never carry CORS headers, even for an allowed origin', as
 // Regression: was a 5xx before the fix.
 dbTest('malformed percent-encoding in a slug path is a 4xx, not a 503', async () => {
   if (!httpEnabled) return;
-  for (const path of ['/api/movie/%E0%A4%A', '/api/person/%E0%A4%A', '/api/movies/%E0%A4%A/reviews', '/api/recommendations/%E0%A4%A', '/api/movie/%']) {
+  for (const path of ['/api/movie/%E0%A4%A', '/api/person/%E0%A4%A', '/api/recommendations/%E0%A4%A', '/api/movie/%']) {
     const result = await get(path);
     assert.ok(result.status >= 400 && result.status < 500, path + ' -> ' + result.status);
   }

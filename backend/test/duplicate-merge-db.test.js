@@ -18,7 +18,7 @@ const incoming = (provider, slug) => ({
 
 async function setup() {
   const { pool, migrate } = await import('../src/db.js');
-  const { upsertCanonical, findMovieIdBySlug } = await import('../src/repository.js');
+  const { upsertCanonical, findMovieRow } = await import('../src/repository.js');
   const { mergeDuplicate } = await import('../src/duplicateMergeRepository.js');
   await migrate();
   const cleanup = async () => {
@@ -32,11 +32,11 @@ async function setup() {
     keep: (await upsertCanonical(incoming('kkphim', 'dupmerge-' + name + '-kk'))).movie,
     drop: (await upsertCanonical(incoming('nguonc', 'dupmerge-' + name + '-nc'))).movie
   });
-  return { pool, findMovieIdBySlug, mergeDuplicate, cleanup, pair };
+  return { pool, findMovieRow, mergeDuplicate, cleanup, pair };
 }
 
 dbTest('duplicate merge: folds the NguonC row into the KKPhim row with its sources, user rows and slug', async () => {
-  const { pool, findMovieIdBySlug, mergeDuplicate, cleanup, pair } = await setup();
+  const { pool, findMovieRow, mergeDuplicate, cleanup, pair } = await setup();
   try {
     const { keep, drop } = await pair('a');
     assert.notEqual(keep.id, drop.id);
@@ -56,7 +56,7 @@ dbTest('duplicate merge: folds the NguonC row into the KKPhim row with its sourc
     assert.equal((await pool.query('SELECT 1 FROM movies WHERE id=$1', [drop.id])).rowCount, 0);
     const { rows: sources } = await pool.query('SELECT provider FROM movie_provider_sources WHERE movie_id=$1 ORDER BY provider', [keep.id]);
     assert.deepEqual(sources.map((s) => s.provider), ['kkphim', 'nguonc']);
-    assert.equal(await findMovieIdBySlug(drop.canonical_slug), keep.id, 'the dropped slug resolves to the survivor');
+    assert.equal((await findMovieRow(drop.canonical_slug))?.id, keep.id, 'the dropped slug resolves to the survivor');
     assert.equal((await pool.query('SELECT movie_id FROM movie_slug_aliases WHERE slug=$1', [drop.canonical_slug])).rows[0]?.movie_id, keep.id);
     assert.equal((await pool.query('SELECT 1 FROM user_favorites WHERE user_id=$1 AND movie_id=$2', [user.id, keep.id])).rowCount, 1);
     const { rows: history } = await pool.query('SELECT movie_id, episode_key FROM user_history WHERE user_id=$1', [user.id]);
@@ -138,7 +138,7 @@ dbTest('duplicate merge: refuses rows whose providers changed since planning, wr
 });
 
 dbTest('duplicate merge: renameTo gives the survivor a new slug and does not alias the stale one', async () => {
-  const { pool, findMovieIdBySlug, mergeDuplicate, cleanup, pair } = await setup();
+  const { pool, findMovieRow, mergeDuplicate, cleanup, pair } = await setup();
   try {
     const { keep, drop } = await pair('c');
     await pool.query('INSERT INTO movie_slug_aliases (slug, movie_id) VALUES ($1,$2)', ['dupmerge-c-renamed', drop.id]);
@@ -150,7 +150,7 @@ dbTest('duplicate merge: renameTo gives the survivor a new slug and does not ali
       'an alias equal to the new canonical slug is removed');
     assert.equal((await pool.query('SELECT 1 FROM movie_slug_aliases WHERE slug=$1', [keep.canonical_slug])).rowCount, 0,
       'the old season slug is not kept as an alias');
-    assert.equal(await findMovieIdBySlug(drop.canonical_slug), keep.id);
+    assert.equal((await findMovieRow(drop.canonical_slug))?.id, keep.id);
   } finally {
     await cleanup();
     await pool.end();

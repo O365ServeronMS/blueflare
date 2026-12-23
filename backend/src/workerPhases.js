@@ -153,7 +153,8 @@ export function createWorkerPhases({
     enrichment('tmdb-lookups', null, () => tmdb(config.tmdbLookupEnabled), null),
     enrichment('tmdb-recommendations', 'tmdb recommendations pass', () => tmdb(config.tmdbRecommendationsEnabled), null),
     enrichment('tmdb-credits', 'tmdb credits pass', () => tmdb(config.tmdbCreditsEnabled)),
-    enrichment('tmdb-reviews', 'tmdb reviews pass', () => tmdb(config.tmdbReviewsEnabled)),
+    // No page shows the reviews themselves, only the summary written from them below.
+    enrichment('tmdb-reviews', 'tmdb reviews pass', () => tmdb(config.tmdbReviewsEnabled), null),
     enrichment('tmdb-match', 'tmdb match pass', () => tmdb(config.tmdbMatchEnabled)),
     // With the loop on, its own wake-ups spend the AI budget; the two never run the same pass.
     enrichment('tmdb-ai-match', 'tmdb ai match pass', () => !aiLoopEnabled()),
@@ -162,6 +163,7 @@ export function createWorkerPhases({
     enrichment('tmdb-season-infer', 'tmdb season infer', () => config.tmdbSeasonInferMode !== 'off'),
     enrichment('tmdb-lookup-correct', 'tmdb lookup correction', () => config.tmdbMatchEnabled),
     enrichment('tmdb-descriptions', 'tmdb descriptions pass', () => tmdb(config.tmdbDescriptionsEnabled)),
+    enrichment('review-summaries', 'review summary pass', () => config.reviewSummaryEnabled),
     {
       name: 'mdblist-backfill', step: 9, locked: true, bucket: 'enrichment', catches: false,
       when: () => {

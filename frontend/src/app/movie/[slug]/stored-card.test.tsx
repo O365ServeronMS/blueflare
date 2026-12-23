@@ -41,8 +41,7 @@ const rawMovie = {
   country: [{ name: "Anh", slug: "anh" }],
   content: "<p>Đặc nhiệm hải quân Jake Harris được triệu tập trở lại.</p>",
   people: { cast: [{ name: "Scott Adkins", slug: "scott-adkins-78110" }], directors: [] },
-  reviews: [],
-  reviewCount: 0
+  reviewSummary: null
 };
 
 const payload = {

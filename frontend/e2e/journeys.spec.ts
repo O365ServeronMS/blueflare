@@ -170,17 +170,15 @@ test.describe("movie", () => {
     await expect(page.locator("iframe")).toHaveCount(0);
   });
 
-  test("reviews: Xem thêm appends the next page", async ({ page }) => {
+  test("verdict: label in the hero, reasons below it; absent without a summary", async ({ page }) => {
     await gotoSettled(page, "/movie/seed-le-001");
-    const reviews = page.getByRole("region", { name: /Đánh giá/ });
-    const cards = reviews.locator("li");
-    await expect(cards).toHaveCount(2);
-    await reviews.getByRole("button", { name: "Xem thêm đánh giá" }).click();
-    await expect(cards).toHaveCount(4);
-    await reviews.getByRole("button", { name: "Xem thêm đánh giá" }).click();
-    await expect(cards).toHaveCount(6);
-    const authors = await cards.locator("p.truncate").allTextContents();
-    expect(new Set(authors).size).toBe(6);
+    const verdict = page.getByRole("region", { name: "Có nên xem? Đáng xem" });
+    await expect(verdict.getByRole("listitem")).toHaveText([
+      "thích phim thử nghiệm nhẹ nhàng", "muốn xem dàn diễn viên tung hứng", "cần nhịp phim dồn dập", "Phim mở đầu khá chậm."
+    ]);
+    await expect(page.locator(".bf-detail-content").getByText("Đáng xem", { exact: true })).toBeVisible();
+    await gotoSettled(page, "/movie/seed-le-002");
+    await expect(page.getByRole("region", { name: /Có nên xem/ })).toHaveCount(0);
   });
 
   test("cast → person, person paging keeps returnTo", async ({ page }) => {

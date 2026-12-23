@@ -85,6 +85,8 @@ violation in an upsert repeating every cycle.
 | `[worker] tmdb descriptions checked=… tmdb=… ai=… empty=… not_found=… error=… changed=…` | missing descriptions: `tmdb` = TMDB had a Vietnamese one, `ai` = rendered by the model, `changed` = slugs; no line when nothing is due | `error` in every cycle |
 | `[worker] tmdb descriptions ai failed titles=N <reason>` (warn) | the cycle's model call failed; those titles back off | repeated: ChatGPT quota or login in 9router |
 | `[worker] tmdb description failed for <slug>` / `not stored for <slug>` (warn) | one TMDB call / write failed | same slug every time |
+| `[worker] review summaries checked=… ok=… error=… inputTokens=… outputTokens=… changed=…` | review summaries, one model call; no line when nothing is due | `error` in every cycle; `outputTokens` far over 1 000 |
+| `[worker] review summaries ai failed titles=N <reason>` / `not stored for <slug>` (warn) | the cycle's model call / one write failed; those titles back off | repeated: ChatGPT quota or login in 9router |
 | `[worker] image prewarm selected=… cached=… warmed=… failed=… bytes=… durationMs=…` | steady: `warmed=0`, all `cached`; `declined=`: cache unreadable or disk under `IMAGE_PREWARM_MIN_FREE_BYTES` | `failed` (`errors=`) or `declined` |
 | `[worker] hero trending refreshed candidates=… matched=…` | hourly hero list | `hero trending refresh failed` |
 | `[worker] n8n mode: control server on <host>:<port>` | n8n mode started ([SYNC.md](SYNC.md#who-drives-the-cycle)) | |

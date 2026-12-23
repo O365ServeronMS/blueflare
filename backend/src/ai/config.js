@@ -107,6 +107,9 @@ registerRole('DEDUPE', { modelsFrom: 'MATCH', routes: 'openrouter', timeoutMs: 1
 // 'ChatGPT' is a 9router combo on the owner's ChatGPT account, so it counts as paid. No OpenRouter fallback: its
 // text is shown to visitors and never redone, so an outage waits instead of taking any free model's Vietnamese.
 registerRole('DESCRIBE', { defaultNineRouter: 'ChatGPT', routes: '9router', timeoutMs: 120000, reasoning: 'low', paidCap: 100_000 });
+// The review summary (reviewSummarySync.js): same route and reasons. About 100 output tokens a title, 8 titles a
+// cycle: some 80 000 a day while the backlog lasts.
+registerRole('REVIEW', { defaultNineRouter: 'ChatGPT', routes: '9router', timeoutMs: 120000, reasoning: 'low', paidCap: 200_000 });
 
 // ---- env --------------------------------------------------------------------------------
 

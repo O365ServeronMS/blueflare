@@ -228,7 +228,7 @@ async function runApiCold(discovered, slugPool) {
     }
   }
 
-  // Slugs from the deep pages: rarely visited, so their movie/reviews/recommendation keys are cold.
+  // Slugs from the deep pages: rarely visited, so their movie/recommendation keys are cold.
   const slugs = shuffle([...new Set(listItems.map((item) => item.slug).filter(Boolean))]);
   slugPool.push(...slugs);
   const takeSlugs = (count) => slugPool.splice(0, count);
@@ -240,9 +240,6 @@ async function runApiCold(discovered, slugPool) {
   }
   for (let i = 0; i < COLD_N; i += 1) {
     await apiSample('movie-404', api('/api/movie/bench-missing-' + randomToken(12)), { assumeColdWithoutHeader: true });
-  }
-  for (const slug of takeSlugs(COLD_N)) {
-    await apiSample('reviews', api('/api/movies/' + enc(slug) + '/reviews?page=1&limit=10'));
   }
   for (const slug of takeSlugs(COLD_N)) {
     await apiSample('recommendations', api('/api/recommendations/' + enc(slug)));

@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { pool } from '../src/db.js';
 import { hasSpoilerWarning } from '../src/reviewSpoiler.js';
-import { orderReviews, reviewCard } from '../src/reviewOrder.js';
 import { parseTmdbReviews, scoreReview, toPlainText } from '../src/tmdbReviews.js';
 import { fetchTmdbReviews } from '../src/tmdb.js';
 import { syncTmdbReviews } from '../src/tmdbReviewsSync.js';
@@ -11,7 +10,6 @@ import {
   recordTmdbReviewsFailure,
   listTmdbReviewCandidates
 } from '../src/repository.js';
-import { buildReviews } from '../src/viewmodels.js';
 
 const NOW = Date.parse('2026-10-07T12:00:00Z');
 const LONG = 'A thoughtful film with strong performances and a patient, confident script. '.repeat(2);
@@ -74,31 +72,6 @@ test('parse: drops short, dedupes, truncates, caps, rejects foreign urls', () =>
   const all = parseTmdbReviews(results, { now: NOW, maxPerMovie: 10 });
   assert.deepEqual(all.map((r) => r.tmdbReviewId).sort(), ['b', 'c', 'd']);
   assert.equal(all.find((r) => r.tmdbReviewId === 'c').url, null);
-});
-
-function rev(id, score, hasSpoiler = false) {
-  return { id, score, hasSpoiler, author: 'x', rating: null, content: 'c', createdAt: null, url: null };
-}
-
-test('order: spoiler first, bands descending, deterministic per day+slug', () => {
-  const input = [rev('1', 91), rev('2', 93), rev('3', 95), rev('4', 55), rev('5', 12, true), rev('6', 99, false), rev('7', 20, true)];
-  const a = orderReviews(input, 'phim-a', NOW).map((r) => r.id);
-  const b = orderReviews([...input].reverse(), 'phim-a', NOW).map((r) => r.id);
-  assert.deepEqual(a, b);
-  assert.deepEqual(a.slice(0, 2).sort(), ['5', '7']);
-  assert.deepEqual(a.slice(2, 6).sort(), ['1', '2', '3', '6']);
-  assert.equal(a[6], '4');
-  // The shuffle moves with the day and with the slug.
-  const orders = new Set();
-  for (let d = 0; d < 10; d += 1) orders.add(orderReviews(input, 'phim-a', NOW + d * 86400000).map((r) => r.id).join());
-  assert.ok(orders.size > 1);
-  assert.equal(orderReviews(input, 'phim-a', NOW + 3600000).map((r) => r.id).join(), a.join());
-});
-
-test('reviewCard: exact public fields', () => {
-  assert.deepEqual(Object.keys(reviewCard({ id: 'i', author: 'a', rating: '7.5', content: 'c', createdAt: 't', url: 'u', hasSpoiler: 1, score: 9, author_username: 'x' })),
-    ['id', 'author', 'rating', 'content', 'createdAt', 'url', 'hasSpoiler']);
-  assert.equal(reviewCard({ rating: '7.5' }).rating, 7.5);
 });
 
 test('fetchTmdbReviews: at most two pages, stops at total_pages, 404 propagates', async () => {
@@ -247,53 +220,4 @@ test('syncTmdbReviews: disabled flags skip without touching TMDB', async () => {
   const list = async () => { throw new Error('must not run'); };
   assert.deepEqual(await syncTmdbReviews({ config: { ...syncConfig, tmdbReviewsEnabled: false }, listCandidates: list }), []);
   assert.deepEqual(await syncTmdbReviews({ config: { ...syncConfig, tmdbEnabled: false }, listCandidates: list }), []);
-});
-
-test('buildReviews: API shape, paging, empty array, unknown movie', async () => {
-  const rows = Array.from({ length: 12 }, (_, i) => ({
-    id: 'id' + i, author: 'a' + i, rating: '8.0', content: 'c', createdAt: '2026-09-01T00:00:00.000Z',
-    url: 'https://www.themoviedb.org/review/' + i, hasSpoiler: i === 0, score: '70'
-  }));
-  const original = pool.query;
-  let stored = rows;
-  pool.query = async (sql) => {
-    if (/FROM candidates c JOIN movies m/.test(sql)) return { rows: [{ id: 'mid' }] };
-    if (/FROM movie_slug_aliases/.test(sql)) return { rows: [] };
-    if (/FROM movie_provider_sources WHERE/.test(sql)) return { rows: [] };
-    if (/FROM movie_reviews/.test(sql)) return { rows: stored };
-    return { rows: [] };
-  };
-  try {
-    const first = await buildReviews('phim-x', 1, 5);
-    assert.deepEqual(Object.keys(first), ['reviews', 'reviewCount', 'page', 'limit', 'totalPages']);
-    assert.deepEqual(Object.keys(first.reviews[0]), ['id', 'author', 'rating', 'content', 'createdAt', 'url', 'hasSpoiler']);
-    assert.equal(first.reviews.length, 5);
-    assert.equal(first.reviews[0].hasSpoiler, true);
-    assert.equal(first.reviews[0].rating, 8);
-    assert.equal(first.reviewCount, 12);
-    assert.equal(first.totalPages, 3);
-    const third = await buildReviews('phim-x', 3, 5);
-    assert.equal(third.reviews.length, 2);
-    const ids = [...(await buildReviews('phim-x', 1, 5)).reviews, ...(await buildReviews('phim-x', 2, 5)).reviews, ...third.reviews].map((r) => r.id);
-    assert.equal(new Set(ids).size, 12);
-    stored = [];
-    const empty = await buildReviews('phim-x', 1, 5);
-    assert.deepEqual(empty.reviews, []);
-    assert.equal(empty.totalPages, 1);
-    pool.query = async () => ({ rows: [] });
-    assert.equal(await buildReviews('nope', 1, 5), null);
-  } finally { pool.query = original; }
-});
-
-test('reviews cache key normalizes and bounds the slug', async () => {
-  const { reviewsCacheKey } = await import('../src/reviewOrder.js');
-  assert.equal(reviewsCacheKey('  Phim-A ', 2, 5), 'reviews:phim-a:2:5');
-  assert.equal(reviewsCacheKey('X'.repeat(500), 1, 5), 'reviews:' + 'x'.repeat(160) + ':1:5');
-});
-
-test('reviews invalidation covers pages 1..4 for limits 2 and 10', async () => {
-  const { reviewsInvalidationKeys } = await import('../src/reviewOrder.js');
-  const keys = reviewsInvalidationKeys('phim-a');
-  assert.equal(keys.length, 8);
-  for (const limit of [2, 10]) for (let p = 1; p <= 4; p += 1) assert.ok(keys.includes('reviews:phim-a:' + p + ':' + limit));
 });

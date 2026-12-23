@@ -52,7 +52,6 @@ All on `img.bluesia.net`. `<stale>` is `responseCacheStaleSeconds` of the API.
 | --- | --- | --- |
 | `/api/auth/*`, `/api/me/*` | never cached; Caddy answers 404 on the img host, so they are reachable only through the Next proxy on `phim.bluesia.net` (`no-store` there) | `no-store` |
 | `GET /api/cards?slugs=` | public, cacheable; Valkey TTL 60 s, key = sorted slug list only | 200: `public, max-age=60, stale-while-revalidate=<stale>, stale-if-error=<stale>` + `x-blueflare-cache` |
-| `GET /api/movies/:slug/reviews` | public, cacheable; Valkey TTL 60 s | 200: same as above; unknown slug 404: `public, max-age=30, stale-while-revalidate=60` |
 | `GET /api/person/:slug` | public, cacheable; Valkey TTL 1 h | 200: same as above; unknown slug 404: `public, max-age=30, stale-while-revalidate=60` |
 | `GET /api/movie/:slug`, `/api/recommendations/:slug`, `/api/home-data`, `/api/list`, `/api/search` | public from the origin's point of view; whether Cloudflare stores them depends on the cache rule (next section) | 200: same as above; `/api/movie/:slug` 404: `public, max-age=30, stale-while-revalidate=60` |
 | `/api/health`, `/api/metrics`, `/healthz` | do not cache | `no-store` |
@@ -67,8 +66,8 @@ All on `img.bluesia.net`. `<stale>` is `responseCacheStaleSeconds` of the API.
 | `infra/cloudflare/cloudflare-html-cache-rule.json` | `phim.bluesia.net` `/`, `/list/*`, `/movie/*`, `/person/*` (GET/HEAD), excluding `_rsc` and requests with `RSC`/`Next-Router-Prefetch`/`Next-Router-Segment-Prefetch` headers (Cloudflare ignores `Vary`) | respects origin (`s-maxage=60`, SWR 300, stale-if-error 3600, browser revalidates) |
 | `infra/cloudflare/cloudflare-auth-ratelimit-rule.json` | `/api/auth/*` rate limit (see below) | n/a |
 
-`cloudflare-cache-rule.json` does not list `/api/movies/:slug/reviews`,
-`/api/person/:slug`, `/api/cards`, `/api/search` or `/api/health`, so those are cached only by
+`cloudflare-cache-rule.json` does not list `/api/person/:slug`, `/api/cards`, `/api/search` or
+`/api/health`, so those are cached only by
 Valkey and the browser, not at the edge. Neither image nor API rule applies to video/embed URLs.
 
 The four cache rules are applied with `scripts/cf-apply-cache-rules.sh [--dry-run]` and a temporary

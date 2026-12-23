@@ -22,7 +22,6 @@ only `catalog_state='ready'` rows; hidden (`unavailable`) rows answer 404.
 | `GET /api/movie/:canonicalSlug` | detail; an old slug kept in `movie_slug_aliases` resolves to its row |
 | `GET /api/recommendations/:canonicalSlug` | TMDB recommendation/similar rail |
 | `GET /api/person/:slug?role=&page=` | filmography, [below](#person) |
-| `GET /api/movies/:canonicalSlug/reviews?page=1&limit=10` | reviews, [below](#reviews) |
 | `GET /api/cards?slugs=a,b` | public, Valkey 60 s, key = sorted slug list only |
 | `GET /i/{m\|d}/<image_assets.id>.webp` | image variant, [SYNC.md](SYNC.md#cache-layout) |
 | `/api/auth/*`, `/api/me/*` | accounts, [below](#accounts) |
@@ -49,8 +48,9 @@ any other value or type gives the default list, same builder and key `list:<type
 - `movie.people`: `{ cast: [], directors: [] }`, each `{ name, slug, character, photo }`, filled
   only for a row with a verified TMDB identity ([IDENTITY.md](IDENTITY.md)). Most rows have empty
   arrays; the plain-text `actor` / `director` fields stay filled either way.
-- `movie.reviews` (first 2 reviews) and `movie.reviewCount` (total stored), empty/0 without
-  reviews.
+- `movie.reviewSummary`: `{ level, label, why, watchIf: [], skipIf: [], knowBefore }`, Vietnamese plain text
+  ([SYNC.md](SYNC.md#enrichment-passes)); null without a stored summary. `level` 5 (best) to 1 and its `label` are
+  null together when the title has no score; `knowBefore` may be null. The reviews themselves are not served.
 - Image fields (all payloads): `poster_url` is the landscape `d` variant, `thumb_url` the portrait `m`.
 
 ## Person
@@ -63,20 +63,6 @@ any other value or type gives the default list, same builder and key `list:<type
 | Envelope | as the list endpoints: `{ status: 'success', data: { titlePage, person: { name, slug, photo }, items: [...card], params: { pagination: { totalItems, totalItemsPerPage, currentPage, totalPages } } } }` |
 | Unknown slug | 404 `{ error: 'Person not found' }` (not the list endpoints' empty-array shape) |
 | Cache | key `person:<slug>:<role>:<page>`, Valkey 1 h |
-
-## Reviews
-
-`GET /api/movies/:slug/reviews`: one page of TMDB user reviews. Public, cached 60 s. The browser
-"Xem thêm" button calls it on `img.bluesia.net` like the other client catalog calls.
-
-| Item | Contract |
-| --- | --- |
-| Query | `page` (1-based, default 1), `limit` (default 10, max 20) |
-| Response | no envelope: `{ reviews: [...], reviewCount, page, limit, totalPages }` |
-| Review fields | `id`, `author`, `rating` (0-10 or null), `content` (plain English text; clients render it as text, never HTML), `createdAt`, `url` (themoviedb.org or null), `hasSpoiler` |
-| Unknown slug | 404 `{ error: 'Movie not found' }` |
-| Order | `hasSpoiler` first, then 10-wide score bands, then a shuffle stable per slug and UTC day (`reviewOrder.js`), so all pages of one day agree. Computed per request from stored rows; TMDB is never called here. Spoilers are flagged, not hidden. |
-| Cache | key `reviews:<slug>:<page>:<limit>` only, TTL 60 s; the worker drops pages 1-4 for limits 2 and 10 when reviews change ([SYNC.md](SYNC.md#invalidation)) |
 
 ## Accounts
 

@@ -42,7 +42,9 @@ export const metadata: Metadata = {
     icon: "/favicon.ico",
     apple: "/apple-touch-icon.png"
   },
-  manifest: "/manifest.webmanifest"
+  manifest: "/manifest.webmanifest",
+  // TMDB's notice, machine-readable only (no visible text). A page that sets `other` itself must repeat it.
+  other: { attribution: "This website uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB." }
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

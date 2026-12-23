@@ -8,7 +8,7 @@ import { ExpandableSynopsis } from "@/components/ExpandableSynopsis";
 import { MovieActions } from "@/components/LocalMovieActions";
 import { MoviePlayer } from "@/components/MoviePlayer";
 import { LastWatchedBadge } from "@/components/LastWatchedBadge";
-import { ReviewsSection } from "@/components/ReviewsSection";
+import { ReviewVerdict } from "@/components/ReviewVerdict";
 import { RecommendationRail } from "@/components/RecommendationRail";
 import { getMovieServer, getRecommendationsServer } from "@/lib/catalog-server";
 import { episodeWatchKey, findEpisodeByWatchKey, resolveServerIndex } from "@/lib/episodes";
@@ -115,16 +115,19 @@ export default async function MoviePage({ params, searchParams }: { params: Para
         <div className="bf-detail-content bf-content-width bf-page-gutter relative z-10 flex min-h-[74vh] flex-col justify-end pb-16 pt-24 md:min-h-[78vh] md:pb-24">
           <div className="max-w-[42rem]">
             {/* The 13ch display measure ran a long name (61 live titles are over 80 chars) to ~10 lines and
-                pushed Play below the fold: long names get a smaller, wider setting, every name at most 4 lines. */}
+                pushed Play below the fold: long names get a smaller, wider setting, every name at most 4 lines.
+                The clamp hides overflow, so the padding keeps g/ệ/ạ of the last line and the margin gives it back;
+                not on a name long enough to be cut, whose hidden fifth line would show in it. */}
             <h1
               title={movie.name}
-              className={`${movie.name.length > 36 ? "max-w-[22ch] text-[26px] leading-[1.05] sm:text-[34px] md:text-[40px] lg:text-[46px]" : "max-w-[13ch] text-[34px] leading-[0.98] sm:text-[46px] md:text-[56px] lg:text-[64px]"} line-clamp-4 font-black tracking-[-0.035em] text-white`}
+              className={`${movie.name.length > 36 ? "max-w-[22ch] text-[26px] leading-[1.05] sm:text-[34px] md:text-[40px] lg:text-[46px]" : "max-w-[13ch] text-[34px] leading-[0.98] sm:text-[46px] md:text-[56px] lg:text-[64px]"} ${movie.name.length > 75 ? "" : "-mb-[0.16em] pb-[0.16em]"} line-clamp-4 font-black tracking-[-0.035em] text-white`}
             >
               {movie.name}
             </h1>
             {movie.originName && movie.originName !== movie.name ? <p title={movie.originName} className="mt-3 line-clamp-2 text-body font-medium text-silver">{movie.originName}</p> : null}
             <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 text-control font-medium text-white">
               <ScoreBadges movie={movie} className="!text-control" reserveSpace={false} />
+              {movie.reviewSummary?.label ? <span className="font-bold">{movie.reviewSummary.label}</span> : null}
               {displayRating ? <span className="font-bold text-luxury-gold">{displayRating.text}</span> : null}
               {movie.year ? <span>{movie.year}</span> : null}
               {movie.quality ? <span>{movie.quality}</span> : null}
@@ -143,6 +146,8 @@ export default async function MoviePage({ params, searchParams }: { params: Para
           </div>
         </div>
       </section>
+
+      <ReviewVerdict summary={movie.reviewSummary} />
 
       <section id="player" className="bf-content-width bf-page-gutter scroll-mt-16 pt-4">
         <MoviePlayer
@@ -169,7 +174,6 @@ export default async function MoviePage({ params, searchParams }: { params: Para
           </section>
         ) : null}
         <CastStrip cast={movie.people?.cast || []} directors={movie.people?.directors || []} returnTo={returnTo} navSource={navSource} />
-        <ReviewsSection slug={movie.slug} reviews={movie.reviews || []} reviewCount={movie.reviewCount || 0} />
       </div>
 
       <Suspense fallback={null}>

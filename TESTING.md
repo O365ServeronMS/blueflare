@@ -44,7 +44,7 @@ Other commands:
 
 | Layer | Where | Runs in | Catches |
 | --- | --- | --- | --- |
-| Backend unit | `backend/test/*.test.js` without a DB gate | fast tier, CI | pure logic: identity rules, ratings, review order, AI gate, config |
+| Backend unit | `backend/test/*.test.js` without a DB gate | fast tier, CI | pure logic: identity rules, ratings, review summary, AI gate, config |
 | Backend DB/Valkey | files gated on `TEST_DATABASE_URL` (+ `TEST_REDIS_URL`) | fast tier, CI | SQL that only fails when run (42P18-class), upsert/merge/identity writes, cache semantics, accounts |
 | API HTTP contract | `backend/test/http-*.test.js` | fast tier, CI | the real `node src/server.js`: status, headers, cache headers on 404s, accounts, images, Valkey outage |
 | Worker cycle | `backend/test/worker-cycle-*.test.js` | `--full`, CI | the real `node src/worker.js` against fake NguonC/KKPhim: import, skip-unchanged, invalidation, provider failures, stale sources, SIGTERM, prewarm, identity collisions, a cycle driven over the control server (n8n mode) |

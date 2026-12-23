@@ -31,7 +31,8 @@ with backoff and a `degraded` heartbeat; anything else writes `failed` and exits
 8. **Invalidation #1** for every slug changed by steps 1-7.
 9. **Enrichment**: MDBList ratings, TMDB id lookup, recommendations, credits, reviews, cast-verified
    match, AI match (only when `TMDB_MATCH_AI_LOOP=false`), identity promotion
-   (`TMDB_IDENTITY_MODE=apply`), season inference, lookup-id correction, descriptions, MDBList backfill.
+   (`TMDB_IDENTITY_MODE=apply`), season inference, lookup-id correction, descriptions, review
+   summaries, MDBList backfill.
 10. **Invalidation #2** for the slugs step 9 changed.
 11. **List snapshot**, always: it is also built when a pass without its own catch ended the cycle early,
     and never replaces that pass's error.
@@ -164,15 +165,25 @@ Each needs `TMDB_API_KEY` (and `TMDB_ENABLED`) or MDBList keys and is skipped wh
     the row to redo it); no overview or a 404 is asked again after `TMDB_DESCRIPTIONS_REFRESH_MS`, a failure
     after `TMDB_DESCRIPTIONS_RETRY_MS`, doubling.
   - The view models use it only while the provider's text is short, so a real one that arrives later wins.
+- **Review summaries** (`reviewSummarySync.js`; rules and prompt in `reviewSummary.js`): "Có nên xem?" on the
+  detail page. One model call a cycle (role `REVIEW`) for `REVIEW_SUMMARY_LIMIT` identities, newest year first,
+  so new titles go ahead of the backlog; 150 s budget, because the pass holds `catalogLock`.
+  - The verdict level is computed, never chosen by the model: the mean of the IMDb (rescaled) and Rotten
+    Tomatoes critics and audience scores there are, cut at `VERDICTS`. No score, no label. TMDB reviewers' own
+    ratings do not count: a title at IMDb 2.1 averages 8.7 among them.
+  - Input per title: the 3 best-scored reviews and the 2 lowest-rated of the rest, sharing 3 500 characters.
+    Not used: reviews flagged as spoilers, reviews fetched before the row's identity last changed. Titles with
+    under 300 characters left get no summary. Output is limited in the prompt and checked again (`SUMMARY_LIMITS`).
+  - Table `movie_review_summaries` (044), keyed by identity. After `REVIEW_SUMMARY_REFRESH_MS` a summary is redone
+    only if the level changed or the reviews at least doubled; a failure waits `REVIEW_SUMMARY_RETRY_MS`,
+    doubling, and keeps the stored text. Delete the row to redo one.
 - Cast-verified match, AI match, promotion, season inference: [IDENTITY.md](IDENTITY.md).
 
 ## Invalidation
 
 `invalidateForSlugs` (`src/invalidation.js`) runs in order:
 
-0. **Drop the per-movie keys**: `movie:<slug>`, `recommendations:<slug>`, `reviews:<slug>:{1..4}:{2,10}`
-   (the page sizes clients request; deeper pages expire on the 60 s TTL). They do not depend on list
-   order, so they go before step 1's wait, which a shutdown could cut short.
+0. **Drop the per-movie keys**: `movie:<slug>`, `recommendations:<slug>`. They do not depend on list order, so they go before step 1's wait, which a shutdown could cut short.
 1. **List snapshot** (`requestSnapshotBuild`, [ARCHITECTURE.md](ARCHITECTURE.md#cache)): a build that
    *starts after* the call, so it sees the change; one build per process at a time, later requests share
    the next. The sync cycle uses a gap of 0; the AI match loop and the audit (outside `catalogLock`) ask for

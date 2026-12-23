@@ -83,7 +83,7 @@ export const config = Object.freeze({
   tmdbCreditsEmptyRetryMs: integer('TMDB_CREDITS_EMPTY_RETRY_MS', 7 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
   tmdbVoteRetryNewMs: integer('TMDB_VOTE_RETRY_NEW_MS', 2 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
 
-  // TMDB user reviews for the detail page, per catalog row with a verified TMDB
+  // TMDB user reviews, the source of the review summary, per catalog row with a verified TMDB
   // identity. Plain text only; spoiler flag and score are computed at write time.
   tmdbReviewsEnabled: boolean('TMDB_REVIEWS_ENABLED', true),
   tmdbReviewsLimit: integer('TMDB_REVIEWS_LIMIT', 200, 1),
@@ -97,6 +97,12 @@ export const config = Object.freeze({
   tmdbDescriptionsLimit: integer('TMDB_DESCRIPTIONS_LIMIT', 10, 1),
   tmdbDescriptionsRefreshMs: integer('TMDB_DESCRIPTIONS_REFRESH_MS', 30 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
   tmdbDescriptionsRetryMs: integer('TMDB_DESCRIPTIONS_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
+  // "Có nên xem?" on the detail page, written by the AI module (role REVIEW) from the stored reviews. LIMIT
+  // titles a cycle in one model call; a stored one is checked for new input after REFRESH_MS.
+  reviewSummaryEnabled: boolean('REVIEW_SUMMARY_ENABLED', true),
+  reviewSummaryLimit: integer('REVIEW_SUMMARY_LIMIT', 8, 1),
+  reviewSummaryRefreshMs: integer('REVIEW_SUMMARY_REFRESH_MS', 7 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
+  reviewSummaryRetryMs: integer('REVIEW_SUMMARY_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
   // Score 0-100 = rating*10 (neutral 50 when unrated), length and recency parts.
   reviewScore: Object.freeze({
     ratingWeight: 0.6,

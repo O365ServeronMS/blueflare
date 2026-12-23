@@ -9,7 +9,6 @@ import {
   runWithSnapshotAfter,
   warmCatalogPayloads
 } from '../src/invalidation.js';
-import { reviewsInvalidationKeys } from '../src/reviewOrder.js';
 
 // src/invalidation.js with every collaborator injected: the order per-movie keys -> snapshot ->
 // page keys -> rebuild -> revalidate, and that a failing step never skips the ones after it.
@@ -102,8 +101,7 @@ test('invalidationKeys/Tags: the same fan-out as before the extraction', () => {
     'home',
     'list:phim-le:1', 'list:phim-le:2', 'list:phim-bo:1', 'list:phim-bo:2',
     'list-rating:phim-le:1', 'list-rating:phim-le:2', 'list-rating:phim-bo:1', 'list-rating:phim-bo:2',
-    'movie:s1', 'recommendations:s1',
-    ...reviewsInvalidationKeys('s1')
+    'movie:s1', 'recommendations:s1'
   ]);
   assert.deepEqual(invalidationTags(['s1', 's1'], settings), ['home', 'list', 'list:phim-le', 'list:phim-bo', 'page:1', 'page:2', 'movie:s1']);
 });

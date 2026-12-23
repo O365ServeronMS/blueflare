@@ -13,7 +13,7 @@ const CONFIG = {
   providerTmdbMode: 'apply', mergeDuplicatesMode: 'apply',
   mdblistEnabled: true, mdblistApiKeys: ['m'], mdblistBackfillEnabled: true, mdblistBackfillIntervalMs: 1000,
   tmdbLookupEnabled: true, tmdbRecommendationsEnabled: true, tmdbCreditsEnabled: true, tmdbReviewsEnabled: true,
-  tmdbDescriptionsEnabled: true, tmdbMatchEnabled: true, tmdbIdentityMode: 'apply', tmdbSeasonInferMode: 'dry-run', imagePrewarmEnabled: true
+  tmdbDescriptionsEnabled: true, reviewSummaryEnabled: true, tmdbMatchEnabled: true, tmdbIdentityMode: 'apply', tmdbSeasonInferMode: 'dry-run', imagePrewarmEnabled: true
 };
 
 const context = (slugs = {}) => ({ slugs: new Map(Object.entries(slugs)), invalidated: new Set() });
@@ -57,13 +57,14 @@ const EXPECTED = [
   ['tmdb-lookups', 9, true, null, false],
   ['tmdb-recommendations', 9, true, null, true],
   ['tmdb-credits', 9, true, 'enrichment', true],
-  ['tmdb-reviews', 9, true, 'enrichment', true],
+  ['tmdb-reviews', 9, true, null, true],
   ['tmdb-match', 9, true, 'enrichment', true],
   ['tmdb-ai-match', 9, true, 'enrichment', true],
   ['tmdb-identity-promote', 9, true, 'enrichment', true],
   ['tmdb-season-infer', 9, true, 'enrichment', true],
   ['tmdb-lookup-correct', 9, true, 'enrichment', true],
   ['tmdb-descriptions', 9, true, 'enrichment', true],
+  ['review-summaries', 9, true, 'enrichment', true],
   ['mdblist-backfill', 9, true, 'enrichment', false],
   ['invalidate-enrichment', 10, true, null, true],
   ['list-snapshot', 11, true, null, true],
@@ -122,6 +123,7 @@ test('when: each switch disables exactly its own passes', () => {
     [{ tmdbReviewsEnabled: false }, ['tmdb-reviews']],
     [{ tmdbMatchEnabled: false }, ['tmdb-match', 'tmdb-lookup-correct']],
     [{ tmdbDescriptionsEnabled: false }, ['tmdb-descriptions']],
+    [{ reviewSummaryEnabled: false }, ['review-summaries']],
     [{ tmdbIdentityMode: 'dry-run' }, ['tmdb-identity-promote']],
     [{ tmdbSeasonInferMode: 'off' }, ['tmdb-season-infer']],
     [{ mdblistBackfillEnabled: false }, ['mdblist-backfill']],
@@ -169,7 +171,7 @@ test('run: a pass with a catch logs its line and returns no slugs; one without l
     'stale source pass', 'image heal pass', 'image host check', 'tmdb image pass', 'tmdb image fallback pass',
     'provider identity pass', 'duplicate merge pass', 'tmdb recommendations pass', 'tmdb credits pass', 'tmdb reviews pass',
     'tmdb match pass', 'tmdb ai match pass', 'tmdb identity promotion', 'tmdb season infer', 'tmdb lookup correction',
-    'tmdb descriptions pass', 'rating invalidation'
+    'tmdb descriptions pass', 'review summary pass', 'rating invalidation'
   ].map((label) => 'warn [worker] ' + label + ' failed boom'));
   assert.equal(phase('list-snapshot').catches, true);
 });

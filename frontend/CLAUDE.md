@@ -13,7 +13,7 @@ Paths are relative to `frontend/`.
 | `src/app/error.tsx`, `not-found.tsx` | error page with one self-retry per path per 30 s; 404 page |
 | `src/server/cluster.mjs` | balancer + `FRONTEND_WORKERS` Next workers; replays revalidation to all of them (503 while one restarts); answers 404 to any `Next-Action` request (no Server Actions exist; adding one means removing that guard); br/gzip-compresses text responses that arrive uncompressed (`no-transform` makes Next, Caddy and Cloudflare skip it); serves the q11 `.br` the Docker build writes beside `/_next/static` JS/CSS (`scripts/precompress-static.mjs`) |
 | `src/styles/globals.css` | Tailwind and shared tokens |
-| `components/` | shared UI: nav, cards, rails (`SectionRow`), `Pagination`, `CastStrip`, `MoviePlayer`/`HlsVideo`/`IframePlayerFacade`, `ReviewsSection` (server) + `ReviewList` (client), `AuthForm`, `LastWatchedBadge`, `useAccount`, `AdminDashboard`, `TurnstileWidget` |
+| `components/` | shared UI: nav, cards, rails (`SectionRow`), `Pagination`, `CastStrip`, `MoviePlayer`/`HlsVideo`/`IframePlayerFacade`, `ReviewVerdict`, `AuthForm`, `LastWatchedBadge`, `useAccount`, `AdminDashboard`, `TurnstileWidget` |
 | `lib/catalog-server.ts` | cached server API helpers (`"use cache"`, tags), `CatalogHttpError` |
 | `lib/catalog.ts` | browser-safe catalog client (calls `img.bluesia.net`) |
 | `lib/navigation.ts` | `returnTo`/page URL contracts |
@@ -21,7 +21,7 @@ Paths are relative to `frontend/`.
 | `lib/account-proxy.ts` | same-origin proxy to the API: `bf_session`, Origin check, real client IP, hardcoded `CLOUDFLARE_RANGES` |
 | `lib/movie-store.ts`, `lib/movie-sync.ts` | localStorage favorites/history and account sync incl. last watched episode |
 | `lib/features.ts` | server-only runtime feature flags; never import from a `"use client"` file |
-| `lib/reviews.ts`, `lib/episodes.ts`, `lib/image-fallback.ts` | reviews client, episode grouping, image fallback |
+| `lib/episodes.ts`, `lib/image-fallback.ts` | episode grouping, image fallback |
 | `lib/spotlight.ts`, `lib/rail-motion.ts`, `lib/media-session.ts`, `lib/types.ts`, `lib/utils.ts` | home spotlight ranking, rail scrolling, iOS lock-screen metadata, shared types, helpers |
 
 Tests live next to the code and must match an include glob in `vitest.config.ts`.

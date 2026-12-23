@@ -12,8 +12,8 @@ import {
   openHttpContext
 } from '../testkit/http-helpers.js';
 
-// HTTP contract of the per-title endpoints: detail, recommendations, person, reviews and cards
-// (backend/API.md "Detail payload", "Person", "Reviews"; infra/CLOUDFLARE.md for the 404 headers).
+// HTTP contract of the per-title endpoints: detail, recommendations, person and cards
+// (backend/API.md "Detail payload", "Person"; infra/CLOUDFLARE.md for the 404 headers).
 // Gated on TEST_DATABASE_URL and TEST_REDIS_URL (httpEnabled); verify.sh selects DB files by that name.
 const dbTest = httpEnabled ? test : test.skip;
 
@@ -50,9 +50,9 @@ dbTest('/api/movie/:slug: detail payload, MISS then HIT, path-only image variant
   assert.ok(!result.text.includes('?url='), 'no legacy signed image URL is emitted');
 });
 
-dbTest('/api/movie/:slug: people and the first two reviews ride along', async () => {
+dbTest('/api/movie/:slug: people and the review summary ride along', async () => {
   const { body } = await get('/api/movie/' + SEED.reviewMovie);
-  const { people, reviews, reviewCount } = body.movie;
+  const { people, reviewSummary } = body.movie;
   assert.deepEqual(Object.keys(people).sort(), ['cast', 'directors']);
   assert.deepEqual(slugs(people.cast), [SEED.people[0].slug, SEED.people[2].slug, SEED.people[3].slug], 'cast in credit order');
   assert.deepEqual(slugs(people.directors), [SEED.director.slug]);
@@ -62,17 +62,15 @@ dbTest('/api/movie/:slug: people and the first two reviews ride along', async ()
   assert.equal(people.cast[0].character, 'Vai 1');
   assert.equal(people.cast[0].photo, variantUrl('m', SEED.people[0].photo));
   assert.equal(people.cast[2].photo, '', 'a person without a photo has an empty photo');
-  assert.equal(reviewCount, SEED.reviewCount);
-  assert.equal(reviews.length, 2);
-  // Page 1 at limit 2 of the reviews endpoint, same order.
-  const page = await get('/api/movies/' + SEED.reviewMovie + '/reviews?limit=2');
-  assert.deepEqual(reviews.map((review) => review.id), page.body.reviews.map((review) => review.id));
+  assert.deepEqual(reviewSummary, SEED.reviewSummary);
+  // The reviews themselves are the summary's input only.
+  assert.equal('reviews' in body.movie || 'reviewCount' in body.movie, false);
+  assert.equal((await get('/api/movies/' + SEED.reviewMovie + '/reviews')).status, 404);
 
   const bare = await get('/api/movie/seed-le-no-stream');
   assertCatalog200(bare);
   assert.deepEqual(bare.body.movie.people, { cast: [], directors: [] });
-  assert.deepEqual(bare.body.movie.reviews, []);
-  assert.equal(bare.body.movie.reviewCount, 0);
+  assert.equal(bare.body.movie.reviewSummary, null);
   assert.deepEqual(bare.body.episodes, []);
 });
 
@@ -150,82 +148,6 @@ dbTest('/api/person/:slug: unknown slug is 404 { error } with the short public c
   for (const slug of ['khong-ton-tai', 'nguyen-van-dien-1', encodeURIComponent('%_\'"')]) {
     assertCatalog404(await get('/api/person/' + slug), 'Person not found');
     assertCatalog404(await get('/api/person/' + slug + '?role=cast&page=2'), 'Person not found');
-  }
-});
-
-dbTest('/api/movies/:slug/reviews: envelope, fields, spoilers first, MISS then HIT', async () => {
-  const path = '/api/movies/' + SEED.reviewMovie + '/reviews';
-  const first = await assertMissThenHit(ctx.api.url, path);
-  const { reviews, reviewCount, page, limit, totalPages } = first.body;
-  assert.deepEqual(Object.keys(first.body).sort(), ['limit', 'page', 'reviewCount', 'reviews', 'totalPages']);
-  assert.equal(reviewCount, SEED.reviewCount);
-  assert.equal(page, 1);
-  assert.equal(limit, 10);
-  assert.equal(totalPages, Math.ceil(SEED.reviewCount / 10));
-  assert.equal(reviews.length, 10);
-  for (const review of reviews) {
-    assert.deepEqual(Object.keys(review).sort(), ['author', 'content', 'createdAt', 'hasSpoiler', 'id', 'rating', 'url']);
-    assert.ok(review.rating === null || (review.rating >= 0 && review.rating <= 10));
-    assert.equal(typeof review.content, 'string');
-    assert.ok(!Number.isNaN(Date.parse(review.createdAt)));
-  }
-  const spoilerCount = SEED.reviewCount / 5;
-  assert.ok(reviews.slice(0, spoilerCount).every((review) => review.hasSpoiler), 'spoilers lead the order');
-  assert.ok(reviews.slice(spoilerCount).every((review) => !review.hasSpoiler));
-});
-
-dbTest('/api/movies/:slug/reviews: order is stable across pages and limits, no gaps or repeats', async () => {
-  const collect = async (limit) => {
-    const ids = [];
-    const first = await get('/api/movies/' + SEED.reviewMovie + '/reviews?limit=' + limit);
-    for (let pageNumber = 1; pageNumber <= first.body.totalPages; pageNumber += 1) {
-      const result = await get('/api/movies/' + SEED.reviewMovie + '/reviews?limit=' + limit + '&page=' + pageNumber);
-      assertCatalog200(result);
-      assert.equal(result.body.page, pageNumber);
-      ids.push(...result.body.reviews.map((review) => review.id));
-    }
-    return ids;
-  };
-  const byTen = await collect(10);
-  const byTwenty = await collect(20);
-  const byTwo = await collect(2);
-  assert.equal(byTen.length, SEED.reviewCount);
-  assert.equal(new Set(byTen).size, SEED.reviewCount);
-  assert.deepEqual(byTwenty, byTen);
-  assert.deepEqual(byTwo, byTen);
-});
-
-dbTest('/api/movies/:slug/reviews: limit and page bounds', async () => {
-  const base = '/api/movies/' + SEED.reviewMovie + '/reviews';
-  for (const [value, expected] of [['0', 10], ['-3', 10], ['abc', 10], ['1', 1], ['20', 20], ['21', 20], ['1000', 20], ['2.7', 2]]) {
-    const result = await get(base + '?limit=' + value);
-    assertCatalog200(result);
-    assert.equal(result.body.limit, expected, 'limit=' + value);
-    assert.equal(result.body.reviews.length, expected);
-  }
-  // Out-of-range limits share the clamped key: limit=21 and limit=20 are the same cache entry.
-  const clamped = await get(base + '?limit=500');
-  assertCatalog200(clamped, HIT);
-  for (const value of ['0', '-1', 'abc']) {
-    const result = await get(base + '?page=' + value);
-    assert.equal(result.body.page, 1, 'page=' + value);
-  }
-  const beyond = await get(base + '?page=99');
-  assertCatalog200(beyond);
-  // Unlike the lists, reviews do not clamp: a page past the end is an empty page.
-  assert.equal(beyond.body.page, 99);
-  assert.deepEqual(beyond.body.reviews, []);
-  assert.equal(beyond.body.reviewCount, SEED.reviewCount);
-
-  const none = await get('/api/movies/seed-le-002/reviews');
-  assertCatalog200(none, MISS);
-  assert.deepEqual(none.body, { reviews: [], reviewCount: 0, page: 1, limit: 10, totalPages: 1 });
-});
-
-dbTest('/api/movies/:slug/reviews: unknown or hidden slug is 404 with the short public cache', async () => {
-  for (const slug of ['khong-ton-tai', 'seed-le-hidden', 'seed-bo-hidden']) {
-    assertCatalog404(await get('/api/movies/' + slug + '/reviews'), 'Movie not found');
-    assertCatalog404(await get('/api/movies/' + slug + '/reviews?page=2&limit=5'), 'Movie not found');
   }
 });
 

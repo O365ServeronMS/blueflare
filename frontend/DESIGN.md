@@ -32,11 +32,10 @@ Dense, compact and confident rather than decorative.
   the player expands below the hero and stays two-step (the iframe mounts only on the second, explicit
   Play); episodes grouped by server in compact horizontal selectors;
   credits and secondary data as quiet copy; recommendations reuse the home rail.
-- Reviews (below the cast, hidden when none): heading with the count; two-column text cards with the
-  author's initial in a circle (never an avatar image: the two-variant image rule), rating, date, body
-  clamped to 4 lines with "Đọc tiếp", a "Xem trên TMDB" link; "Xem thêm đánh giá" loads 2 more
-  (`PAGE_SIZE` in `components/ReviewList.tsx`). Spoilers sort first with a red "Spoiler" label and are
-  deliberately not blurred or collapsed.
+- Verdict (`ReviewVerdict.tsx`, between the hero and the player, absent without a summary): "Có nên xem?" with
+  the label beside it (gold for the two best levels, grey otherwise), one sentence of reason, then up to three
+  short lists: "Xem nếu bạn", "Bỏ qua nếu bạn", "Nên biết trước". Text only, no cards; the label also sits in the
+  hero's metadata row. It names no source and links to no review.
 - Search opens from the global navigation and keeps its own route; suggestions are poster-led and
   keyboard accessible; an empty search links back into discovery. Lists use a wide poster grid.
 

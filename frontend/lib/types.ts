@@ -63,31 +63,22 @@ export type PersonCredit = {
   photo?: string;
 };
 
-export type Review = {
-  id: string;
-  author: string;
-  rating: number | null;
-  /** Plain text. Always render as a text node, never as HTML. */
-  content: string;
-  createdAt: string | null;
-  url: string | null;
-  hasSpoiler: boolean;
-};
-
-export type ReviewsPage = {
-  reviews: Review[];
-  reviewCount: number;
-  page: number;
-  limit: number;
-  totalPages: number;
+/** "Có nên xem?" of a movie, written by the backend. Plain text: always render as text nodes, never as HTML. */
+export type ReviewSummary = {
+  /** 5 (best) to 1; null, like `label`, when the movie has no score to judge by. */
+  level: number | null;
+  label: string | null;
+  why: string;
+  watchIf: string[];
+  skipIf: string[];
+  knowBefore: string | null;
 };
 
 export type MovieDetail = MovieCard & {
   actor?: string[];
   director?: string[];
   people?: { cast: PersonCredit[]; directors: PersonCredit[] };
-  reviews?: Review[];
-  reviewCount?: number;
+  reviewSummary?: ReviewSummary | null;
   episodeTotal?: string;
   categoryList?: { id?: string; name: string; slug: string }[];
   countryList?: { id?: string; name: string; slug: string }[];

@@ -107,7 +107,7 @@ export function assertCatalog200(result, cacheStatus) {
   else assert.ok(result.headers.get('x-blueflare-cache'), 'x-blueflare-cache present');
 }
 
-/** The documented short-lived 404 of movie/person/reviews (never x-blueflare-cache). */
+/** The documented short-lived 404 of movie/person (never x-blueflare-cache). */
 export function assertCatalog404(result, error) {
   assert.equal(result.status, 404, result.text.slice(0, 300));
   assert.equal(result.headers.get('content-type'), JSON_TYPE);

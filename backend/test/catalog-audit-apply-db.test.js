@@ -118,7 +118,7 @@ dbTest('catalog audit apply: rename_slug moves a slug naming the wrong season, t
     assert.match(newSlug, /^auditapply-show-phan-2/);
     assert.equal((await movie(row.id)).canonical_slug, newSlug);
     assert.equal(await aliasOf('auditapply-show-phan-3'), row.id, 'the old slug becomes an alias of the same row');
-    assert.equal(await repo.findMovieIdBySlug('auditapply-show-phan-3'), row.id);
+    assert.equal((await repo.findMovieRow('auditapply-show-phan-3'))?.id, row.id);
     assert.deepEqual(applied.slugs, ['auditapply-show-phan-3', newSlug]);
     assert.equal((await audit.applyAuditAction({ action, detail: {} })).gate, 'slug-agrees', 'a second apply is refused');
 

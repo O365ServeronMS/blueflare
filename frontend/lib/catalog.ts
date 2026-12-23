@@ -3,7 +3,7 @@
  *
  * All catalog data and pre-signed images are served by the VPS Blueflare Docker
  * API at `img.bluesia.net/api/*`. This module fetches those payloads client-side
- * and maps them to the app's `MovieCard`/`MovieDetail` shapes.
+ * and maps them to the app's `MovieCard` shape.
  *
  * The frontend does NO image signing and NO direct provider metadata calls:
  * `thumb_url` (pre-signed `/i/m/…` portrait) and `poster_url` (pre-signed
@@ -11,8 +11,7 @@
  * only by `sha256(upstreamUrl)+variant`, so phim.bluesia.net and film.bluesia.net
  * reuse the exact same `/m` and `/d` objects.
  */
-import type { CardView, EpisodeServer, HomePayload, ListPayload, MovieCard, MovieDetail, Review, ReviewsPage } from "@/lib/types";
-import { normalizedEpisodeName, normalizedEpisodeSlug } from "@/lib/episodes";
+import type { CardView, HomePayload, ListPayload, MovieCard, ReviewSummary } from "@/lib/types";
 import { normalizePage } from "@/lib/navigation";
 
 export const CATALOG_BASE = "https://img.bluesia.net";
@@ -51,13 +50,6 @@ function labelText(value: unknown): string | undefined {
     return value.map((label) => label?.name).filter(Boolean).join(", ") || undefined;
   }
   return typeof value === "string" && value.trim() ? value : undefined;
-}
-
-function detailLabels(value: unknown) {
-  if (!Array.isArray(value)) return [];
-  return value
-    .filter((label) => label && label.name && label.slug)
-    .map((label) => ({ id: label.id || label._id || undefined, name: label.name, slug: label.slug }));
 }
 
 /** Map a canonical catalog-api item with pre-signed images to a MovieCard. */
@@ -185,78 +177,19 @@ export async function getHome(): Promise<HomePayload> {
   };
 }
 
-export async function getMovie(slug: string): Promise<MovieDetail> {
-  const safeSlug = String(slug || "").trim();
-  const payload = await fetchJson<any>(`${CATALOG_BASE}/api/movie/${encodeURIComponent(safeSlug)}`);
-  const movieRaw = payload?.movie || payload?.data?.item || payload?.data?.movie || {};
-  const episodesRaw = payload?.episodes || movieRaw?.episodes || payload?.data?.episodes || [];
+const textItems = (value: unknown) =>
+  (Array.isArray(value) ? value : []).filter((item): item is string => typeof item === "string" && item.trim() !== "");
 
-  const episodes: EpisodeServer[] = (Array.isArray(episodesRaw) ? episodesRaw : [])
-    .map((server: any) => ({
-      serverName: server?.server_name || server?.serverName || "Server",
-      serverData: (server?.server_data || server?.serverData || []).map((ep: any, index: number) => ({
-        name: normalizedEpisodeName(ep, index),
-        slug: normalizedEpisodeSlug(ep, index),
-        filename: ep?.filename || undefined,
-        linkEmbed: ep?.link_embed || ep?.linkEmbed || undefined,
-        linkM3u8: ep?.link_m3u8 || ep?.linkM3u8 || undefined
-      }))
-    }))
-    .filter((server: EpisodeServer) => server.serverData.length);
-
-  const movie: MovieDetail = {
-    ...normalizeCard(movieRaw),
-    content: movieRaw?.content || movieRaw?.description || undefined,
-    actor: Array.isArray(movieRaw?.actor) ? movieRaw.actor.filter(Boolean) : [],
-    director: Array.isArray(movieRaw?.director) ? movieRaw.director.filter(Boolean) : [],
-    episodeTotal: movieRaw?.episode_total || movieRaw?.episodeTotal || undefined,
-    reviews: normalizeReviews(movieRaw?.reviews),
-    reviewCount: Math.max(0, Number(movieRaw?.reviewCount) || 0),
-    categoryList: detailLabels(movieRaw?.category),
-    countryList: detailLabels(movieRaw?.country),
-    episodes
-  };
-
-  return movie;
-}
-
-export function normalizeReviews(value: unknown): Review[] {
-  if (!Array.isArray(value)) return [];
-  const out: Review[] = [];
-  for (const raw of value) {
-    const content = typeof raw?.content === "string" ? raw.content.trim() : "";
-    const id = raw?.id === null || raw?.id === undefined ? "" : String(raw.id);
-    if (!id || !content) continue;
-    const rating = raw.rating === null || raw.rating === undefined || raw.rating === "" ? NaN : Number(raw.rating);
-    out.push({
-      id,
-      author: String(raw.author || "").trim() || "Ẩn danh",
-      rating: Number.isFinite(rating) && rating >= 0 && rating <= 10 ? rating : null,
-      content,
-      createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : null,
-      // Only http(s) links are ever rendered as hrefs.
-      url: typeof raw.url === "string" && /^https?:\/\//i.test(raw.url) ? raw.url : null,
-      hasSpoiler: raw.hasSpoiler === true
-    });
-  }
-  return out;
-}
-
-export function normalizeReviewsPage(payload: any): ReviewsPage {
+export function normalizeReviewSummary(raw: any): ReviewSummary | null {
+  const why = typeof raw?.why === "string" ? raw.why.trim() : "";
+  if (!why) return null;
+  const rated = Number.isInteger(raw.level) && raw.level >= 1 && raw.level <= 5 && typeof raw.label === "string" && raw.label !== "";
   return {
-    reviews: normalizeReviews(payload?.reviews),
-    reviewCount: Math.max(0, Number(payload?.reviewCount) || 0),
-    page: Math.max(1, Number(payload?.page) || 1),
-    limit: Math.max(1, Number(payload?.limit) || 10),
-    totalPages: Math.max(0, Number(payload?.totalPages) || 0)
+    level: rated ? raw.level : null,
+    label: rated ? raw.label : null,
+    why,
+    watchIf: textItems(raw.watchIf),
+    skipIf: textItems(raw.skipIf),
+    knowBefore: typeof raw.knowBefore === "string" && raw.knowBefore.trim() ? raw.knowBefore.trim() : null
   };
-}
-
-export async function getReviewsPage(slug: string, page = 1, limit = 2): Promise<ReviewsPage> {
-  const safePage = normalizePage(page);
-  const safeLimit = Math.min(20, Math.max(1, Math.trunc(limit) || 5));
-  const payload = await fetchJson<any>(
-    `${CATALOG_BASE}/api/movies/${encodeURIComponent(String(slug || "").trim())}/reviews?page=${safePage}&limit=${safeLimit}`
-  );
-  return normalizeReviewsPage(payload);
 }

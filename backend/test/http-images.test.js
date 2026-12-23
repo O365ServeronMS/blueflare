@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
+import { access, readFile, utimes, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import path from 'node:path';
 import { after, before, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import sharp from 'sharp';
 import { call, httpEnabled, openHttpContext } from '../testkit/http-helpers.js';
 
@@ -19,6 +22,8 @@ const extra = {};
 before(async () => {
   if (!httpEnabled) return;
   ctx = await openHttpContext('http-images', {
+    // The hourly cache sweep, every second here; the 8 GiB ceiling evicts nothing.
+    env: { IMAGE_CACHE_SWEEP_START_DELAY_MS: '1000', IMAGE_CACHE_SWEEP_INTERVAL_MS: '1000' },
     prepare: async ({ stack, fake, seed }) => {
       // Extra assets owned by this file: a source the upstream answers 404 for, a host outside
       // IMAGE_ALLOWED_HOSTS (the 127.0.0.1 literal), and sources the tests below turn into redirects.
@@ -241,4 +246,26 @@ dbTest('/i/ legacy ?url=&sig=: a missing or non-https url is a 4xx, not a 5xx', 
     const result = await get('/i/m/' + hash + '.webp' + query);
     assert.ok(result.status >= 400 && result.status < 500, query + ' -> ' + result.status);
   }
+});
+
+dbTest('the api sweeps its image cache on its own: a stale .tmp goes, a fresh .tmp and the images stay', async () => {
+  const image = '/i/m/' + SEED.assetId('thumb-01.jpg') + '.webp';
+  assert.equal((await get(image)).status, 200);
+  const stale = path.join(ctx.api.imageCacheDir, 'stale.webp.tmp');
+  const fresh = path.join(ctx.api.imageCacheDir, 'fresh.webp.tmp');
+  await writeFile(stale, 'x');
+  await writeFile(fresh, 'x');
+  const old = new Date(Date.now() - 2 * 3600_000);
+  await utimes(stale, old, old);
+
+  const gone = () => access(stale).then(() => false, () => true);
+  const deadline = Date.now() + 10_000;
+  while (!(await gone()) && Date.now() < deadline) await delay(100);
+  assert.equal(await gone(), true, 'stale .tmp still there:\n' + ctx.api.tail());
+  assert.equal(await readFile(fresh, 'utf8'), 'x');
+
+  ctx.fake.reset();
+  const again = await get(image);
+  assert.equal(again.status, 200);
+  assert.equal(ctx.fake.calls({ prefix: '/img/' }).length, 0, 'the image is still on disk');
 });

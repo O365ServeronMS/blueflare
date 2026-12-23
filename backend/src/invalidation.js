@@ -1,7 +1,6 @@
 // What the worker does after a set of movies changed, with every collaborator injected so the
 // order can be tested without importing worker.js (top-level await, starts the loops).
 import { listCacheKey, ratingListCacheKey, ratingListInvalidationKeys, RATING_SORT, RATING_SORT_TYPES } from './ratingSort.js';
-import { reviewsInvalidationKeys } from './reviewOrder.js';
 
 /**
  * Per-movie keys: they do not depend on the list order, so they can be dropped before the wait for
@@ -11,9 +10,6 @@ export function slugInvalidationKeys(changedSlugs) {
   const keys = [];
   for (const slug of changedSlugs) keys.push('movie:' + slug);
   for (const slug of changedSlugs) keys.push('recommendations:' + slug);
-  // The review pages clients request (limit 2 from the UI, 10 as the API default); deeper pages
-  // expire on their 60 s TTL.
-  for (const slug of changedSlugs) keys.push(...reviewsInvalidationKeys(slug));
   return keys;
 }
 

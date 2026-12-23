@@ -230,6 +230,16 @@ function buildReviews() {
 }
 export const SEED_REVIEWS = Object.freeze(buildReviews());
 
+/** The stored "Có nên xem?" of the same movie. */
+export const SEED_REVIEW_SUMMARY = Object.freeze({
+  level: 4,
+  label: 'Đáng xem',
+  why: 'Câu chuyện thử nghiệm kể chắc tay và diễn xuất có duyên, dù đoạn giữa hơi chùng.',
+  watchIf: Object.freeze(['thích phim thử nghiệm nhẹ nhàng', 'muốn xem dàn diễn viên tung hứng']),
+  skipIf: Object.freeze(['cần nhịp phim dồn dập']),
+  knowBefore: 'Phim mở đầu khá chậm.'
+});
+
 /** Hero trending: eight generated phim-le rows, in this position order. */
 export const SEED_HERO_SLUGS = Object.freeze(['seed-le-010', 'seed-le-003', 'seed-le-021', 'seed-le-007', 'seed-le-015', 'seed-le-002', 'seed-le-030', 'seed-le-012']);
 
@@ -267,6 +277,7 @@ export const SEED = Object.freeze({
   director: SEED_PEOPLE[1],
   reviewMovie: SEED_REVIEW_MOVIE,
   reviewCount: SEED_REVIEW_COUNT,
+  reviewSummary: SEED_REVIEW_SUMMARY,
   heroSlugs: SEED_HERO_SLUGS,
   genres: GENRES,
   countries: COUNTRIES,
@@ -353,6 +364,13 @@ export async function seedCatalog(pool, { imageBaseUrl }) {
           createHash('sha256').update(review.content).digest('hex'), fixed]
       );
     }
+
+    await client.query(
+      'INSERT INTO movie_review_summaries (media_type, tmdb_id, level, why, watch_if, skip_if, know_before, review_count, model, ' +
+      "summarized_at, next_retry_at) VALUES ('movie',$1,$2,$3,$4,$5,$6,$7,'seed',$8, now() + interval '1 year')",
+      [SEED.movie(SEED_REVIEW_MOVIE).tmdb_id, SEED_REVIEW_SUMMARY.level, SEED_REVIEW_SUMMARY.why, SEED_REVIEW_SUMMARY.watchIf,
+        SEED_REVIEW_SUMMARY.skipIf, SEED_REVIEW_SUMMARY.knowBefore, SEED_REVIEW_COUNT, fixed]
+    );
 
     for (const [index, slug] of SEED_HERO_SLUGS.entries()) {
       await client.query('INSERT INTO hero_trending_entries (position, movie_id, tmdb_id, fetched_at) VALUES ($1,$2,$3,$4)',

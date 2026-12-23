@@ -142,16 +142,14 @@ dbTest('pool sessions run with jit=off', async () => {
   assert.equal((await db.pool.query('SHOW jit')).rows[0].jit, 'off');
 });
 
-dbTest('findMovie and the id-only lookup never seq-scan movies or movie_provider_sources', async () => {
+dbTest('findMovie never seq-scans movies or movie_provider_sources', async () => {
   const client = await db.pool.connect();
   try {
     await client.query('SET enable_seqscan = off');
-    for (const [label, sql] of [['findMovie', repo.FIND_MOVIE_SQL], ['id-only', repo.FIND_MOVIE_ID_SQL]]) {
-      for (const slug of ['seed-le-two-sources', 'seed-le-two-sources-kk', 'missing']) {
-        const plan = (await client.query('EXPLAIN ' + sql, [slug])).rows.map((row) => row['QUERY PLAN']).join('\n');
-        assert.doesNotMatch(plan, /Seq Scan on movies\b/, label + ' ' + slug + '\n' + plan);
-        assert.doesNotMatch(plan, /Seq Scan on movie_provider_sources\b/, label + ' ' + slug + '\n' + plan);
-      }
+    for (const slug of ['seed-le-two-sources', 'seed-le-two-sources-kk', 'missing']) {
+      const plan = (await client.query('EXPLAIN ' + repo.FIND_MOVIE_SQL, [slug])).rows.map((row) => row['QUERY PLAN']).join('\n');
+      assert.doesNotMatch(plan, /Seq Scan on movies\b/, slug + '\n' + plan);
+      assert.doesNotMatch(plan, /Seq Scan on movie_provider_sources\b/, slug + '\n' + plan);
     }
   } finally {
     await client.query('RESET enable_seqscan').catch(() => {});
@@ -159,18 +157,13 @@ dbTest('findMovie and the id-only lookup never seq-scan movies or movie_provider
   }
 });
 
-dbTest('findMovie precedence: season match, then canonical slug, then newest; id-only agrees on every slug', async () => {
+dbTest('findMovie precedence: season match, then canonical slug, then newest', async () => {
   const slugOf = async (slug) => (await repo.findMovie(slug))?.movie.canonical_slug ?? null;
   assert.equal(await slugOf('snapprio-shared'), 'snapprio-s2', 'the source whose tmdb_season matches its row wins over a newer row');
   assert.equal(await slugOf('snapprio-canon'), 'snapprio-canon', 'a canonical match wins over a newer provider-slug match');
   assert.equal(await slugOf('snapprio-both'), 'snapprio-new', 'two provider-slug candidates: the newest');
   assert.equal(await slugOf('snapprio-hidden-src'), null, 'a hidden row never answers');
   assert.equal(await slugOf('snapprio-hidden'), null);
-  for (const slug of ['snapprio-shared', 'snapprio-canon', 'snapprio-both', 'snapprio-hidden-src', 'seed-le-two-sources',
-    'seed-le-two-sources-kk', SEED.alias.slug, 'seed-le-hidden', 'missing', '%', "o'brien"]) {
-    const found = await repo.findMovie(slug);
-    assert.equal(await repo.findMovieIdBySlug(slug), found ? found.movie.id : null, slug);
-  }
 });
 
 // ---- 3.3 list snapshot ----------------------------------------------------------------------------

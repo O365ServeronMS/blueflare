@@ -176,8 +176,7 @@ dbTest('findMovie: canonical, provider slug, alias; hidden/unknown null; only av
   } finally {
     await pool.query("UPDATE movie_provider_sources SET availability=true WHERE provider_slug='seed-le-two-sources-kk'");
   }
-  assert.equal(await repo.findMovieIdBySlug('missing'), null);
-  assert.equal(await repo.findMovieIdBySlug(SEED.alias.slug), SEED.movieId(SEED.alias.target));
+  assert.equal((await repo.findMovieRow(SEED.alias.slug)).id, SEED.movieId(SEED.alias.target));
 });
 
 // ---- view models --------------------------------------------------------------------------------
@@ -242,14 +241,13 @@ dbTest('listByRating: unsupported type throws; past-the-end page clamps; one row
   assert.equal(kingdom[0].canonical_slug, 'seed-bo-vuong-quoc', 'the season-less row represents the show');
 });
 
-dbTest('buildMovie: unknown null; credits, first reviews, episodes and sources for a seeded movie', async () => {
+dbTest('buildMovie: unknown null; credits, review summary, episodes and sources for a seeded movie', async () => {
   assert.equal(await views.buildMovie('missing'), null);
   assert.equal(await views.buildMovie('seed-le-hidden'), null);
   const detail = await views.buildMovie(SEED.reviewMovie);
   assert.equal(detail.status, true);
   assert.equal(detail.movie.slug, SEED.reviewMovie);
-  assert.equal(detail.movie.reviewCount, SEED.reviewCount);
-  assert.equal(detail.movie.reviews.length, views.DETAIL_REVIEW_COUNT);
+  assert.deepEqual(detail.movie.reviewSummary, SEED.reviewSummary);
   assert.deepEqual(detail.movie.people.cast.map((person) => person.character), ['Vai 1', 'Bạn Thân', 'Phản Diện']);
   assert.deepEqual(detail.movie.people.directors.map((person) => person.slug), [SEED.director.slug]);
   assert.equal(detail.movie.people.cast[0].photo, PUBLIC_BASE + '/i/m/' + SEED.assetId('person-01.jpg') + '.webp');
@@ -259,30 +257,11 @@ dbTest('buildMovie: unknown null; credits, first reviews, episodes and sources f
 
   const noIdentity = await views.buildMovie('seed-le-score-none');
   assert.deepEqual(noIdentity.movie.people, { cast: [], directors: [] });
-  assert.equal(noIdentity.movie.reviewCount, 0);
+  assert.equal(noIdentity.movie.reviewSummary, null);
   const noStream = await views.buildMovie('seed-le-no-stream');
   assert.deepEqual(noStream.episodes, []);
   assert.equal(noStream.sources.length, 1);
   assert.equal((await views.buildMovie(SEED.alias.slug)).movie.slug, SEED.alias.target, 'alias resolves to canonical');
-});
-
-dbTest('buildReviews: unknown null; pages are disjoint, stable and cover every review; past-the-end empty', async () => {
-  assert.equal(await views.buildReviews('missing', 1, 10), null);
-  const seen = [];
-  for (let page = 1; page <= 5; page += 1) {
-    const result = await views.buildReviews(SEED.reviewMovie, page, 10);
-    assert.equal(result.totalPages, 5);
-    assert.equal(result.reviewCount, SEED.reviewCount);
-    seen.push(...result.reviews.map((review) => review.id));
-  }
-  assert.equal(seen.length, SEED.reviewCount);
-  assert.equal(new Set(seen).size, SEED.reviewCount);
-  const again = await views.buildReviews(SEED.reviewMovie, 2, 10);
-  assert.deepEqual(again.reviews.map((review) => review.id), seen.slice(10, 20));
-  assert.deepEqual((await views.buildReviews(SEED.reviewMovie, 9, 10)).reviews, []);
-  const empty = await views.buildReviews('seed-le-score-none', 1, 10);
-  assert.deepEqual([empty.reviews, empty.reviewCount, empty.totalPages], [[], 0, 1]);
-  assert.deepEqual([views.reviewsLimit('abc'), views.reviewsLimit(0), views.reviewsLimit(3.7), views.reviewsLimit(500)], [10, 10, 3, 20]);
 });
 
 dbTest('buildPerson: unknown null; filmography paging, role filter, invalid role means all', async () => {

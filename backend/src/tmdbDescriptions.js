@@ -19,13 +19,18 @@ export function isShortDescription(value) {
 // Letters only Vietnamese uses; à, é, ô and the like also occur in French or Portuguese.
 const VIETNAMESE_LETTERS = /[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/giu;
 
-/** Plain text fit to store, or null: length, really Vietnamese, no link. */
-export function cleanDescription(value) {
+/** Plain text of min..max characters with at least `letters` letters only Vietnamese uses and no link, or null. */
+export function cleanVietnamese(value, { min, max, letters }) {
   const text = toPlainText(value);
-  if (text.length < DESCRIPTION_MIN_CHARS || text.length > DESCRIPTION_MAX_CHARS) return null;
-  if ((text.normalize('NFC').match(VIETNAMESE_LETTERS) ?? []).length < 3) return null;
+  if (text.length < min || text.length > max) return null;
+  if ((text.normalize('NFC').match(VIETNAMESE_LETTERS) ?? []).length < letters) return null;
   if (/https?:|www\./i.test(text)) return null;
   return text;
+}
+
+/** A description fit to store, or null. */
+export function cleanDescription(value) {
+  return cleanVietnamese(value, { min: DESCRIPTION_MIN_CHARS, max: DESCRIPTION_MAX_CHARS, letters: 3 });
 }
 
 /**

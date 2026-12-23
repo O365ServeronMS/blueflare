@@ -272,3 +272,13 @@ test('provider identity: junk ids are dropped, metadata stores the normalized cl
   assert.equal(normalizeKkphim({ movie: { slug: 'z', name: 'Z', imdb: { id: 'N/A' } } }).imdbId, null);
   assert.equal(normalizeNguonc({ movie: { slug: 'z', name: 'Z', imdb: { id: '' }, tmdb: null } }).imdbId, null);
 });
+
+test('a TMDB id with a slug tail keeps its number, anything else is no id', () => {
+  const idOf = (id) => {
+    const movie = normalizeKkphim({ movie: { _id: 'x', slug: 'x', name: 'X', origin_name: 'X', year: 2020, type: 'single', tmdb: { id, type: 'movie' } }, episodes: [] });
+    assert.equal(movie.metadata.tmdb_id ?? null, movie.tmdbId, 'the stored claim and the upsert agree');
+    return movie.tmdbId;
+  };
+  for (const [raw, id] of [['1147266-6', 1147266], ['97-tron', 97], ['99073-', 99073], ['75465-1999', 75465], ['603', 603], [603, 603]]) assert.equal(idOf(raw), id, String(raw));
+  for (const raw of ['', null, 'tron', '-5', '0', '12.5', 'tt0133093', '99999999999999999999']) assert.equal(idOf(raw), null, String(raw));
+});

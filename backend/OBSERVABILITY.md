@@ -66,8 +66,8 @@ violation in an upsert repeating every cycle.
 | `[worker] image heal pages=… changed=… fromAlternate=…` | heal walk | |
 | `[worker] image host check probed=… dead=…` | daily host verdicts | `dead` not `-` |
 | `[worker] tmdb image fallback checked=… matched=…`, `[worker] tmdb lookup checked=…` | TMDB passes | |
-| `[worker] provider ids mode=… pages=… … assigned=… merged=… conflict=… imdbFilled=… lookups=… deferred=… errors=… reasons=…` | provider id pass | `errors` rising, `deferred` high for days |
-| `[worker] provider identity pass failed`, `[worker] provider ids <provider> page N failed` (warn) | pass/walk failed | repeated: walk stuck |
+| `[worker] provider ids mode=… checked=… … assigned=… merged=… conflict=… imdbFilled=… lookups=… deferred=… errors=… reasons=…` | provider id pass | `errors` rising, `deferred` high for days |
+| `[worker] provider identity pass failed`, `[worker] <provider> refresh of list ids failed` (warn) | pass failed / a list page's ids were not stored | repeated |
 | `[worker] duplicate merge ok <drop> => <keep> …`, `… merged=… skipped=… remaining=… ambiguous=…` | merge applied / summary | |
 | `[worker] ALERT duplicate merge …` (warn) | failed/stale merges, ambiguous pairs, `remaining` > `MERGE_ALERT_PENDING`, or 3 cycles without progress | any |
 | `[worker] resource invalidation changed=N home precomputed` / `no canonical changes; existing cache remains active` (warn) | invalidation #1 | |
@@ -102,6 +102,7 @@ violation in an upsert repeating every cycle.
 | --- | --- | --- |
 | `[repository] dropped summary source provider=… slug=… hidden=…` (warn) | renamed slug's detail arrived; summary source removed, source-less movies hidden (`-`: none) | repeated for one slug |
 | `[repository] imdb <id> dropped on type change for <slug>, held by <owner>` (warn) | media_type change collided on `movies_imdb_identity_idx`; imdb_id cleared | repeated for one slug (provider flip-flopping the type) |
+| `[repository] provider id ignored provider=… slug=… ids=… holder=… reason=different-work` (warn) | the provider's id belongs to another film's row | the two films are the same work |
 | `[repository] identity candidate rejected provider=…` (warn) | an identity lookup refused a candidate row | |
 
 ### AI match, audit and AI module

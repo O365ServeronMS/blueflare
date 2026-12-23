@@ -8,6 +8,12 @@ import {
   recordTmdbReviewsFailure
 } from './repository.js';
 
+/** People still review a title of this year or the last; an older one is asked again far less often. */
+export function reviewRefreshMs(year, settings, now = Date.now()) {
+  const recent = !year || Number(year) >= new Date(now).getUTCFullYear() - 1;
+  return recent ? settings.tmdbReviewsRefreshMs : settings.tmdbReviewsOldRefreshMs;
+}
+
 /**
  * Fetch and store TMDB reviews for catalog rows with a verified TMDB identity.
  *
@@ -45,7 +51,7 @@ export async function syncTmdbReviews(deps = {}) {
         if (error.status !== 404) throw error;
         status = 'not_found';
       }
-      const result = await record(candidate.id, reviews, { refreshMs: settings.tmdbReviewsRefreshMs });
+      const result = await record(candidate.id, reviews, { refreshMs: reviewRefreshMs(candidate.year, settings, deps.now) });
       counts[status] += 1;
       if (result?.changed) changed.push(candidate.canonical_slug);
     } catch (error) {

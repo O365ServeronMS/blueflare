@@ -15,8 +15,8 @@ Goal: one row per TMDB movie or tv season. A **verified identity** is `tmdb_id` 
 - `tmdbIdentity.js` (`assignTmdbIdentity`, merge, promote, `undoTmdbIdentity`): every assign, merge,
   overwrite, block and conflict is a `tmdb_identity_changes` row (migration 030; a merge points at its
   `movie_merges` snapshot). The upsert's `tmdb_id_source='provider'` fill is the one unlogged write.
-- `movies.tmdb_identity_pinned` (039, back-filled by 040) is set by audit applies, every undo and a manual
-  batch with `pin: true`. The provider pass skips pinned rows (`respectPin`); the upsert never fills one.
+- `movies.tmdb_identity_pinned` (039, back-filled by 040) is set by audit applies, every undo, a manual
+  batch with `pin: true` and `split-mixed-rows.mjs`. The provider pass skips pinned rows (`respectPin`); the upsert never fills one.
 - A season change resets the row's TMDB artwork like any identity change.
 - `movies_imdb_identity_idx` (008): unique (`imdb_id`, `media_type`) where `imdb_id` is set and
   `tmdb_season_number` is null. `undoTmdbIdentity` reports a dropped imdb id as `imdbCleared`.
@@ -41,19 +41,27 @@ Fill details (the rules are in [backend/CLAUDE.md](CLAUDE.md#identity)):
 - NguonC's tmdb/imdb ids reach the upsert only once `PROVIDER_TMDB_MODE=apply` and the `fill` tier are
   on; before that they live in source metadata only.
 - `createUpsertIdentityGuard` (`providerIdentitySync.js`): one TMDB lookup per row about to be filled,
-  the `PROVIDER_TMDB_VERIFY` year check, at most `PROVIDER_TMDB_LOOKUPS_PER_CYCLE` per cycle.
+  the `PROVIDER_TMDB_VERIFY` year check, at most `PROVIDER_TMDB_LOOKUPS_PER_CYCLE` per cycle. When TMDB
+  names another year, the lookup fails or the budget is spent, the imdb id sent along may still find the
+  film's row (step 2) but is not stored (`imdbUnverified`). A TMDB 404, or no TMDB key, strips only the
+  tuple; `PROVIDER_TMDB_VERIFY=false` skips the guard and both ids are used.
+- **Foreign ids** (`withoutForeignIds`): KKPhim sends one TMDB+IMDb pair for unrelated films (one pair came
+  with 22). Before steps 1-2 the row holding the id is compared with the record
+  (`identity.js differentWork`: years more than one apart and no related title); a different work's ids are
+  ignored for the lookup and the fill (warn `[repository] provider id ignored`) and stay in the source
+  metadata. A row already settled on another TMDB id ignores the imdb id too.
 
 ## Provider TMDB/IMDb ids
 
 Both providers publish `tmdb {id, type, season}` and `imdb {id}` on list and detail records;
-`normalize.js` stores them in source metadata (`tmdb_id`, `tmdb_type`, `tmdb_season` >= 1, season 0 =
-null, `imdb_id`). `providerIdentitySync.js` turns them into row identities, before the duplicate merge.
+`normalize.js` stores them in source metadata (`tmdb_id`, also from KKPhim's malformed `123-slug` form,
+`tmdb_type`, `tmdb_season` >= 1, season 0 = null, `imdb_id`). `providerIdentitySync.js` turns them into row identities, before the duplicate merge.
 `PROVIDER_TMDB_MODE=off|dry-run|apply` (default `dry-run`), `PROVIDER_TMDB_TIERS` (default `fill`).
 
-- **List walk** (lane `provider-ids` in `crawl_checkpoints`): `PROVIDER_IDS_PAGES_PER_RUN` pages per
-  provider per cycle; refreshes only the identity keys of `movie_provider_sources.metadata`, never
-  `updated_at`. A finished walk restarts after `PROVIDER_IDS_REWALK_DAYS`; delete the checkpoint rows to
-  restart now.
+- **List pages** (`refreshListClaims`, from `syncPage`): every page the crawl reads refreshes the identity
+  keys of `movie_provider_sources.metadata`, never `updated_at`. Head pages do it each cycle, the backfill
+  reaches the whole catalog once per `SWEEP_CYCLE_DAYS`. The `provider-ids` lane of `crawl_checkpoints` is
+  a leftover of the separate walk this replaced.
 - **Resolve**: `PROVIDER_TMDB_BATCH` ready rows per cycle in id order, through `providerIdentity.js`:
   - two agreeing providers beat an inferred id; one provider fills an empty row;
   - disagreeing ids, one provider against a held id, and a type contradiction go to the AI match as
@@ -65,7 +73,7 @@ null, `imdb_id`). `providerIdentitySync.js` turns them into row identities, befo
   - an IMDb conflict (`imdb-conflict`) includes two providers naming different imdb ids when one
     matches the row.
 - **Year check** (`PROVIDER_TMDB_VERIFY`, default on): a fill resting on one provider (`single-provider`,
-  or `season-unknown` with its `/tv` body) is written only when the TMDB title is within one year of the
+  `season-unknown` with its `/tv` body, or `imdb-find` for an IMDb-only row) is written only when the TMDB title is within one year of the
   row (a known season's air date for tv); an unaired title or a row without a year passes. Otherwise
   the review is `pending` / `provider-unverified` and the id becomes an AI-match candidate.
 - **Tiers** (of `fill,season,overwrite,merge`): `fill` (empty row/season, empty imdb_id), `season`
@@ -101,7 +109,8 @@ after promotion.
   rejects conflicting title numbers, fewer than 3 episodes, and gaps.
 - A total equal to consecutive seasons added up is declined `multi-season-span`. `ambiguous` and
   `multi-season-span` declines keep the candidate/spanned seasons in their evidence for the monthly batch.
-- Writes: `assignTmdbIdentity`, source `inferred`, evidence `pass:'season-infer'`. Declines are logged.
+- Writes: `assignTmdbIdentity`, source `inferred`, evidence `pass:'season-infer'`. Declines are logged and
+  retried after `BLOCK_RETRY_DAYS` (constant in `tmdbSeasonInferSync.js`).
 
 ## AI match
 
@@ -207,7 +216,8 @@ When sampling identity changes, review `source='inferred'` rows first and most c
 `backend/tools/`: `merge-backtest.mjs`, `merge-duplicates.mjs` ([SYNC.md](SYNC.md#duplicate-merge)),
 `tmdb-match-backtest.mjs` (cast-matcher backtest: `collect` rows on stdin, `report` offline),
 `split-kk-seasons.mjs` (one-off repair: re-ingest KKPhim sources collapsed into one season-less row; dry
-run by default, `--apply`).
+run by default, `--apply`), `split-mixed-rows.mjs` (one-off repair: gives unrelated films that share one row
+a page each, from a plan file; dry run by default, `--apply --undo-file`, `--undo FILE`, `--invalidate`).
 
 **Undo scripts write the database only.** Invalidate the printed slugs afterwards (Valkey keys and Next
 render tags), or readers keep the old page; restored or moved rows join list pages at the next cycle's

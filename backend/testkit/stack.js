@@ -343,7 +343,6 @@ export function workerEnv(options) {
     STALE_SOURCE_MODE: 'off',
     MERGE_DUPLICATES_MODE: 'off',
     PROVIDER_TMDB_MODE: 'off',
-    PROVIDER_IDS_PAGES_PER_RUN: 0,
     TMDB_IDENTITY_MODE: 'off',
     TMDB_SEASON_INFER_MODE: 'off',
     TMDB_MATCH_AI_MODE: 'off',

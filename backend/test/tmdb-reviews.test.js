@@ -181,13 +181,13 @@ test('listTmdbReviewCandidates: verified identity only, retry-gated, oldest firs
 
 const syncConfig = {
   tmdbEnabled: true, tmdbReviewsEnabled: true, tmdbApiKey: 'k', tmdbReviewsLimit: 10,
-  tmdbReviewsConcurrency: 2, tmdbReviewsMaxPerMovie: 40, tmdbReviewsRefreshMs: 111, tmdbReviewsRetryMs: 222
+  tmdbReviewsConcurrency: 2, tmdbReviewsMaxPerMovie: 40, tmdbReviewsRefreshMs: 111, tmdbReviewsOldRefreshMs: 999, tmdbReviewsRetryMs: 222
 };
 
 test('syncTmdbReviews: 404 and empty stamp checked, other errors only back off, changed slugs returned', async () => {
   const candidates = [
-    { id: 'ok', canonical_slug: 'ok', media_type: 'movie', tmdb_id: '1' },
-    { id: 'nf', canonical_slug: 'nf', media_type: 'movie', tmdb_id: '2' },
+    { id: 'ok', canonical_slug: 'ok', media_type: 'movie', tmdb_id: '1', year: 2024 },
+    { id: 'nf', canonical_slug: 'nf', media_type: 'movie', tmdb_id: '2', year: 2025 },
     { id: 'em', canonical_slug: 'em', media_type: 'tv', tmdb_id: '3' },
     { id: 'er', canonical_slug: 'er', media_type: 'tv', tmdb_id: '4' }
   ];
@@ -211,7 +211,7 @@ test('syncTmdbReviews: 404 and empty stamp checked, other errors only back off, 
   });
   assert.deepEqual(changed, ['ok']);
   assert.deepEqual(recorded.sort((a, b) => a.id.localeCompare(b.id)), [
-    { id: 'em', n: 0, refreshMs: 111 }, { id: 'nf', n: 0, refreshMs: 111 }, { id: 'ok', n: 1, refreshMs: 111 }
+    { id: 'em', n: 0, refreshMs: 111 }, { id: 'nf', n: 0, refreshMs: 111 }, { id: 'ok', n: 1, refreshMs: 999 }
   ]);
   assert.deepEqual(failed, [{ id: 'er', retryMs: 222 }]);
 });

@@ -23,6 +23,13 @@ function number(value) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
+// KKPhim sometimes sends the id with a slug tail ("1147266-6", "97-tron", "99073-"): the leading digits are the id.
+function tmdbIdentifier(raw) {
+  const match = /^(\d+)(?:-.*)?$/.exec(String(raw ?? '').trim());
+  const id = match ? Number(match[1]) : 0;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 function tmdbMediaType(value) {
   const type = String(value || '').trim().toLowerCase();
   return type === 'movie' || type === 'tv' ? type : null;
@@ -128,7 +135,7 @@ function canonical(input) {
     mediaType: mediaFamily(displayType),
     displayType,
     year: number(input.year),
-    tmdbId: number(input.tmdbId),
+    tmdbId: tmdbIdentifier(input.tmdbId),
     imdbId: imdbIdentifier(input.imdbId),
     tmdbMediaType: tmdbMediaType(input.tmdbMediaType),
     tmdbSeasonNumber: seasonNumber(input.tmdbSeasonNumber),
@@ -162,7 +169,7 @@ function compactMetadata(input) {
     year: input.year,
     type: input.displayType,
     // The provider's own claim, normalized: the identity pass reads these back later.
-    tmdb_id: number(input.tmdbId),
+    tmdb_id: tmdbIdentifier(input.tmdbId),
     tmdb_type: tmdbMediaType(input.tmdbMediaType),
     tmdb_season: seasonNumber(input.tmdbSeasonNumber),
     imdb_id: imdbIdentifier(input.imdbId),

@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  createUpsertIdentityGuard, identityMetaOf, pickFindResult, refreshProviderIdClaims, resetProviderIdentityCursor, resolveProviderIdentities,
+  createUpsertIdentityGuard, formatProviderIdentityStats, identityMetaOf, pickFindResult, refreshListClaims, resetProviderIdentityCursor, resolveProviderIdentities,
   reviewFingerprint, reviewUnchanged, seasonFromShow
 } from '../src/providerIdentitySync.js';
 import { claimFromMetadata } from '../src/providerIdentity.js';
 
 const base = {
   providerTmdbMode: 'apply', providerTmdbTiers: ['fill'], providerTmdbOverwritePerDay: 300, providerTmdbBatch: 100,
-  providerTmdbLookupsPerCycle: 10, providerTmdbVerify: false, providerIdsPagesPerRun: 5, providerIdsRewalkDays: 30, tmdbApiKey: 'k'
+  providerTmdbLookupsPerCycle: 10, providerTmdbVerify: false, tmdbApiKey: 'k'
 };
 const film = (extra = {}) => ({
   id: 'm1', title: 'Phim', canonical_slug: 'phim', display_type: 'single', media_type: 'movie', year: 2024, episode_total: '1',
@@ -46,38 +46,16 @@ test('list items: only identity keys travel, records naming no id are skipped', 
     { tmdb_id: 5, tmdb_type: 'tv', imdb_id: 'tt0012345' });
 });
 
-test('list walk pages through, saves the checkpoint and stops at the last page', async () => {
+test('a crawled list page refreshes the ids of its items, unless the mode is off', async () => {
+  const provider = { name: 'nguonc' };
+  const items = [{ slug: 's1', tmdb: 1 }, { slug: 's2', tmdb: null }, { slug: 's3', tmdb: 3 }];
+  const normalize = (_p, item) => ({ providerSlug: item.slug, metadata: { title: 't', tmdb_id: item.tmdb, tmdb_type: 'movie' } });
   const updates = [];
-  const saves = [];
-  const provider = {
-    name: 'nguonc',
-    list: async (_type, page) => ({ data: { page, items: page <= 2 ? [{ slug: 's' + page, tmdb: page }] : [] } }),
-    listItems: (data) => data.items
-  };
-  const stats = await refreshProviderIdClaims({
-    settings: base,
-    providers: [provider],
-    normalize: (_p, item) => ({ providerSlug: item.slug, metadata: { tmdb_id: item.tmdb, tmdb_type: 'movie' } }),
-    getCheckpoint: async () => ({ next_page: 1, completed_at: null }),
-    saveCheckpoint: async (_name, _lane, checkpoint) => { saves.push(checkpoint); },
-    recordFailure: async () => {},
-    resetCheckpoint: async () => false,
-    update: async (name, entries) => { updates.push([name, entries]); return entries.length; },
-    totalPages: () => 2
-  });
-  assert.deepEqual([stats.pages, stats.updated], [2, 2]);
-  assert.deepEqual(saves.map((s) => [s.nextPage, s.completed]), [[2, false], [3, true]]);
-  assert.deepEqual(updates[0], ['nguonc', [{ slug: 's1', meta: { tmdb_id: 1, tmdb_type: 'movie' } }]]);
-});
-
-test('list walk does nothing when the mode is off or a walk is complete', async () => {
-  const off = await refreshProviderIdClaims({ settings: { ...base, providerTmdbMode: 'off' }, providers: [{ name: 'x' }] });
-  assert.equal(off.pages, 0);
-  const done = await refreshProviderIdClaims({
-    settings: base, providers: [{ name: 'x', list: () => { throw new Error('no'); } }],
-    getCheckpoint: async () => ({ completed_at: new Date() }), resetCheckpoint: async () => false
-  });
-  assert.equal(done.pages, 0);
+  const update = async (name, entries) => { updates.push([name, entries]); return entries.length; };
+  assert.equal(await refreshListClaims(provider, items, normalize, { settings: base, update }), 2);
+  assert.deepEqual(updates, [['nguonc', [{ slug: 's1', meta: { tmdb_id: 1, tmdb_type: 'movie' } }, { slug: 's3', meta: { tmdb_id: 3, tmdb_type: 'movie' } }]]]);
+  assert.equal(await refreshListClaims(provider, items, normalize, { settings: { ...base, providerTmdbMode: 'off' }, update }), 0);
+  assert.equal(updates.length, 1);
 });
 
 test('fill tier on: an empty row gets the provider id with source provider, guard and pin respected', async () => {
@@ -161,6 +139,10 @@ test('an IMDb id alone is resolved through /find when the result is unique and f
   assert.equal(clash.assigns.length, 0);
   assert.deepEqual([clash.saved[0].status, clash.saved[0].reason], ['blocked', 'find-type-mismatch']);
   assert.equal(pickFindResult({ movie_results: [{ id: 1 }], tv_results: [{ id: 2 }] }), null);
+
+  const both = harness([film({ imdb_id: 'tt1234567' })], {}, { client: { get: async () => ({ movie_results: [{ id: 1 }], tv_results: [{ id: 2 }] }) } });
+  await resolveProviderIdentities(both.deps);
+  assert.deepEqual([both.assigns.length, both.saved[0].status, both.saved[0].reason], [0, 'done', 'find-no-unique-result']);
 });
 
 test('imdb is filled only with the fill tier, and a conflict is only reported', async () => {
@@ -174,6 +156,23 @@ test('imdb is filled only with the fill tier, and a conflict is only reported', 
   await resolveProviderIdentities(conflict.deps);
   assert.deepEqual(conflict.imdb, []);
   assert.match(conflict.saved[0].outcome, /imdb-conflict/);
+});
+
+test('a write that fails is counted and tried again, a refused one is recorded, and the pass goes on', async () => {
+  const rows = ['broken', 'pinned', 'same', 'fine'].map((id) => film({ id, provider_claims: [claim('nguonc', 10), claim('kkphim', 10)] }));
+  const h = harness(rows, {}, {
+    assign: async (movieId) => {
+      if (movieId === 'broken') throw new Error('deadlock');
+      if (movieId === 'pinned') return { action: 'blocked', reason: 'pinned' };
+      if (movieId === 'same') return { action: 'noop' };
+      return { action: 'assigned', survivorId: movieId, survivorSlug: 'slug-fine' };
+    }
+  });
+  const stats = await resolveProviderIdentities(h.deps);
+  assert.deepEqual([stats.errors, stats.blocked, stats.noop, stats.assigned, stats.slugs], [1, 1, 1, 1, ['slug-fine']]);
+  assert.deepEqual(h.saved.map((entry) => [entry.movieId, entry.status, entry.outcome]),
+    [['pinned', 'blocked', 'pinned'], ['same', 'done', 'noop'], ['fine', 'done', 'assigned']], 'no review for the failed one: it is decided again');
+  assert.match(formatProviderIdentityStats(stats), /^\[worker\] provider ids mode=apply checked=4 .* errors=1 /);
 });
 
 test('merge-disabled waits as planned until the merge tier is on', async () => {
@@ -304,13 +303,15 @@ test('upsert guard: a fitting TMDB year keeps the tuple, one lookup per title', 
   assert.deepEqual(gets, ['/movie/10']);
 });
 
-test('upsert guard: a distant year, a 404 or an exhausted budget strips the tuple but keeps imdb', async () => {
+test('upsert guard: a distant year or an unchecked id strips the tuple and marks imdb as lookup-only; a 404 strips the tuple', async () => {
   const far = guardHarness({ bodies: { '/movie/10': { release_date: '1999-01-01' } } });
   const out = await far.guard(incomingFilm());
-  assert.deepEqual([out.tmdbId, out.tmdbMediaType, out.tmdbSeasonNumber, out.imdbId], [null, null, null, 'tt1']);
-  assert.equal((await guardHarness().guard(incomingFilm())).tmdbId, null);
+  assert.deepEqual([out.tmdbId, out.tmdbMediaType, out.tmdbSeasonNumber, out.imdbId, out.imdbUnverified], [null, null, null, 'tt1', true]);
+  const gone = await guardHarness({ bodies: { '/movie/10': null } }).guard(incomingFilm());
+  assert.deepEqual([gone.tmdbId, gone.imdbId, gone.imdbUnverified], [null, 'tt1', undefined]);
   const capped = guardHarness({ bodies: { '/movie/10': { release_date: '2020-01-01' } }, settings: { providerTmdbLookupsPerCycle: 0 } });
-  assert.equal((await capped.guard(incomingFilm())).tmdbId, null);
+  const unchecked = await capped.guard(incomingFilm());
+  assert.deepEqual([unchecked.tmdbId, unchecked.imdbId, unchecked.imdbUnverified], [null, 'tt1', true]);
 });
 
 test('upsert guard: no lookup when nothing would be filled', async () => {
@@ -334,4 +335,33 @@ test('upsert guard: a tv season is checked against that season\'s air date', asy
   assert.equal((await ok.guard(incomingFilm({ tmdbId: 7, tmdbMediaType: 'tv', tmdbSeasonNumber: 2 }))).tmdbId, 7);
   const bad = guardHarness({ bodies: { '/tv/7': body } });
   assert.equal((await bad.guard(incomingFilm({ tmdbId: 7, tmdbMediaType: 'tv', tmdbSeasonNumber: 2, year: 2012 }))).tmdbId, null);
+});
+
+test('resolve: an imdb id is not filled next to a TMDB id that is refused, unchecked or not the row\'s', async () => {
+  const withImdb = [claim('kkphim', 10, 'movie', null, 'tt0000010')];
+  const run = async (row, { settings = {}, bodies = {} } = {}) => {
+    const h = harness([film({ provider_claims: withImdb, ...row })], { providerTmdbVerify: true, ...settings },
+      { client: { get: async (path) => bodies[path] ?? null } });
+    await resolveProviderIdentities(h.deps);
+    return h.imdb.map(([, id]) => id);
+  };
+  const film2024 = { '/movie/10': { release_date: '2024-02-02' } };
+  assert.deepEqual(await run({}, { bodies: film2024 }), ['tt0000010'], 'the checked id brings its imdb id');
+  assert.deepEqual(await run({}, { bodies: { '/movie/10': { release_date: '1999-01-01' } } }), [], 'another year, another film');
+  assert.deepEqual(await run({}, { bodies: film2024, settings: { providerTmdbLookupsPerCycle: 0 } }), [], 'budget spent: decided later');
+  assert.deepEqual(await run({ tmdb_id: 99, tmdb_media_type: 'movie' }, { bodies: film2024 }), [], 'the row holds another title');
+  assert.deepEqual(await run({ tmdb_identity_pinned: true }, { bodies: film2024 }), [], 'a person refused this title');
+  assert.deepEqual(await run({ tmdb_id: 10, tmdb_media_type: 'movie' }, { bodies: film2024 }), ['tt0000010'], 'the row\'s own title');
+});
+
+test('resolve: a title found through an imdb id alone must fit the year too', async () => {
+  const row = film({ provider_claims: [claim('kkphim', null, null, null, 'tt0000010')] });
+  const run = async (date) => {
+    const h = harness([row], { providerTmdbVerify: true }, { client: { get: async (path) => (path.startsWith('/find/')
+      ? { movie_results: [{ id: 10 }], tv_results: [] } : { release_date: date }) } });
+    await resolveProviderIdentities(h.deps);
+    return [h.assigns.length, h.imdb.length, h.saved[0]?.reason];
+  };
+  assert.deepEqual(await run('2024-05-05'), [1, 1, 'imdb-find']);
+  assert.deepEqual(await run('1990-05-05'), [0, 0, 'provider-unverified']);
 });

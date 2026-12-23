@@ -72,12 +72,15 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
   pinned row, a type conflict or a tuple another row holds. It never re-points a source attached to
   another row. Every upsert runs through `createUpsertIdentityGuard`; a tuple that fails or cannot be
   checked is stripped so the provider pass decides it later.
+- A provider id is never trusted on its own: providers send one id for unrelated films. An id held by a row
+  that is a different work (`differentWork`) neither attaches the record to that row nor fills its own.
 - `movies_imdb_identity_idx`: an imdb_id another season-less row of the same media type holds is
   never filled; when a media_type change makes the row's own imdb_id collide, the upsert clears it
   (warn `[repository] imdb … dropped on type change`) instead of failing; `undoTmdbIdentity` does the
   same for a restored row (`imdbCleared`).
 - `movies.tmdb_identity_pinned` marks an identity a person or the audit settled; the provider pass
-  never rewrites a pinned row. A manual batch pins with `pin: true`.
+  never rewrites a pinned row, and `assignTmdbIdentity` never merges a row pinned without an id. A manual
+  batch pins with `pin: true`.
 - The provider pass writes only for enabled `PROVIDER_TMDB_TIERS`; season, overwrite and merge share
   `PROVIDER_TMDB_OVERWRITE_PER_DAY`. imdb_id is only filled, an IMDb conflict only reported. A pass not
   in `apply` keeps its reviews out of the AI match and the audit.
@@ -87,7 +90,7 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
   refused action refuses the rest of the group; `report` is never applied; apply holds `catalogLock`
   (shared with the sync cycle) and writes at most `CATALOG_AUDIT_MAX_ACTIONS` a run.
 - Season inference never assigns a `multi-season-span`; declines are not retried for
-  `BLOCK_RETRY_DAYS` (constant, 7 days).
+  `BLOCK_RETRY_DAYS` (constant, 30 days).
 - Undo scripts write the DB only; invalidate the affected slugs afterwards.
 
 ## AI

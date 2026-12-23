@@ -61,6 +61,34 @@ export function reconcileSourceIdentity(incoming, existing) {
   return { providerMovieId: incoming.providerMovieId, rekeyFrom: existing.provider_movie_id };
 }
 
+function titleTokens(title) {
+  return new Set(normalizeTitle(title)
+    .replace(/\b(?:phan|season|part|ss|tap) \d+\b/g, ' ')
+    .replace(/\b(?:19|20)\d{2}\b/g, ' ')
+    .split(' ').filter(Boolean));
+}
+
+// Two titles that may name one work: one contains the other, or most words are shared.
+function titlesRelated(left, right) {
+  const shared = [...left].filter((token) => right.has(token)).length;
+  return shared === Math.min(left.size, right.size) || (2 * shared) / (left.size + right.size) >= 0.6;
+}
+
+/**
+ * True when a row and an incoming record are plainly different films although a provider gave them one
+ * TMDB/IMDb id: no title of one is related to a title of the other AND their years are more than one
+ * apart. Either alone is not enough: translations differ, and one provider's year is often wrong.
+ * Missing data never refuses (no year, or a title that is only a number such as "1944").
+ */
+export function differentWork(row, incoming) {
+  const [yearA, yearB] = [Number(row?.year), Number(incoming?.year)];
+  if (!yearA || !yearB || Math.abs(yearA - yearB) <= 1) return false;
+  const mine = [row.title, row.original_title].filter(Boolean).map(titleTokens);
+  const theirs = [incoming.title, incoming.originalTitle].filter(Boolean).map(titleTokens);
+  if (!mine.length || !theirs.length || [...mine, ...theirs].some((tokens) => !tokens.size)) return false;
+  return !mine.some((left) => theirs.some((right) => titlesRelated(left, right)));
+}
+
 const SEASON_WORD = /(?:^| )(?:season|phan) (\d{1,2})(?: |$)/u;
 const SEASON_SLUG = /(?:^|-)phan-(\d{1,2})(?:-(?:19|20)\d{2})?$/u;
 

@@ -24,6 +24,7 @@ import {
   sanitizeMovieImageSources
 } from './imageSourcePolicy.js';
 import {
+  differentWork,
   identityConflict,
   isControlledFuzzyMatch,
   normalizeTitle,
@@ -92,6 +93,8 @@ export async function writeTmdbIdentity(client, movieId, identity, source = null
     `tmdb_identity_verified_at=CASE WHEN ${changed} THEN NULL ELSE tmdb_identity_verified_at END, ` +
     `tmdb_thumb_asset_id=CASE WHEN ${changed} THEN NULL ELSE tmdb_thumb_asset_id END, ` +
     `tmdb_poster_asset_id=CASE WHEN ${changed} THEN NULL ELSE tmdb_poster_asset_id END, ` +
+    // The stored reviews are the previous title's: fetch the new one's in the next cycle, not in a month.
+    'reviews_next_retry_at=CASE WHEN tmdb_id IS DISTINCT FROM $2 OR tmdb_media_type IS DISTINCT FROM $3 THEN NULL ELSE reviews_next_retry_at END, ' +
     // A self-fetched TMDB score belongs to its id: a new id/type drops it (a season-only change keeps it).
     "ratings=CASE WHEN ratings ? 'tmdb_src' AND (tmdb_id IS DISTINCT FROM $2 OR tmdb_media_type IS DISTINCT FROM $3) " +
     "THEN ratings - 'tmdb' - 'tmdb_count' - 'tmdb_src' ELSE ratings END " +
@@ -238,6 +241,44 @@ async function findByImdb(client, incoming) {
   );
   const identity = tmdbIdentity(incoming);
   return result.rows.find((row) => !identityConflict(row, incoming, identity)) || null;
+}
+
+/**
+ * The record without provider ids that belong to another film. KKPhim sends one film's TMDB/IMDb pair for
+ * unrelated titles, and an id is enough to join a row or be filled into it, so an id whose holder is plainly
+ * a different work (differentWork) is dropped here; the source metadata keeps what the provider sent.
+ * `own` is the row the record is attached to, if any: an id is only looked up when it could still be filled.
+ */
+async function withoutForeignIds(client, incoming, own) {
+  const drop = (fields, holder, reason) => {
+    console.warn('[repository] provider id ignored provider=' + incoming.provider + ' slug=' + incoming.providerSlug +
+      ' ids=' + (fields.tmdbId === null ? 'tmdb+imdb' : 'imdb') + ' holder=' + holder + ' reason=' + reason);
+    return { ...incoming, ...fields };
+  };
+  const settled = own && (own.tmdb_identity_pinned === true || present(own.tmdb_id));
+  const imdbOpen = Boolean(incoming.imdbId) && !own?.imdb_id;
+  // The row settled on another TMDB title (or a person refused this one): the imdb id sent with it is not the row's.
+  if (settled && imdbOpen && incoming.tmdbId && Number(own.tmdb_id) !== Number(incoming.tmdbId)) return { ...incoming, imdbId: null };
+  const columns = 'SELECT canonical_slug, title, original_title, year, tmdb_id, tmdb_season_number FROM movies WHERE id IS DISTINCT FROM $1 AND ';
+  const tmdb = tmdbIdentity(incoming);
+  if (tmdb && !present(own?.tmdb_id)) {
+    const [holder] = (await client.query(
+      columns + 'tmdb_id=$2 AND tmdb_media_type=$3 AND tmdb_season_number IS NOT DISTINCT FROM $4 LIMIT 1',
+      [own?.id ?? null, tmdb.id, tmdb.mediaType, tmdb.season]
+    )).rows;
+    if (holder) {
+      return differentWork(holder, incoming)
+        ? drop({ tmdbId: null, tmdbMediaType: null, tmdbSeasonNumber: null, imdbId: null }, holder.canonical_slug, 'different-work')
+        : incoming;
+    }
+  }
+  if (imdbOpen) {
+    // Seasons of one series share the imdb id and may be titled quite differently: they are no evidence.
+    const rows = (await client.query(columns + 'imdb_id=$2 LIMIT 50', [own?.id ?? null, incoming.imdbId])).rows
+      .filter((row) => !(tmdb && Number(row.tmdb_id) === tmdb.id && row.tmdb_season_number !== tmdb.season));
+    if (rows.length && rows.every((row) => differentWork(row, incoming))) return drop({ imdbId: null }, rows[0].canonical_slug, 'different-work');
+  }
+  return incoming;
 }
 
 async function findIdentity(client, incoming) {
@@ -533,13 +574,16 @@ export async function upsertCanonical(incoming, { relocate = false } = {}) {
     incoming = { ...incoming, providerMovieId: reconciled.providerMovieId };
     // Identity lookups and fills use only the ids this path may trust; the source metadata
     // written below keeps every id the provider sent, for providerIdentitySync.
-    const lookup = upsertIdentityView(incoming, config);
+    let lookup = upsertIdentityView(incoming, config);
     // A record already attached to a row stays there (unless relocating): moving it because its
     // TMDB tuple names another row left the old row ready with no source. providerIdentitySync
     // merges the two rows instead, through tmdbIdentity.js (guard, log, alias, undo).
     const sourceMovie = relocate ? null : await findBySource(client, incoming);
+    lookup = await withoutForeignIds(client, lookup, sourceMovie);
     let movie = sourceMovie;
     if (!movie) movie = (await findStrongIdentity(client, lookup)) || (await findIdentity(client, lookup));
+    // createUpsertIdentityGuard could not vouch for the ids: the imdb id may lead to the film's row, not be stored.
+    if (lookup.imdbUnverified) lookup = { ...lookup, imdbId: null };
     const previousFingerprint = movie ? movieFingerprint(movie) : null;
     const previousSourceResult = await client.query(
       "SELECT provider_slug, priority, availability, metadata, streams, provider_updated_at FROM movie_provider_sources WHERE provider=$1 AND provider_movie_id=$2 LIMIT 1",
@@ -751,10 +795,15 @@ export async function listTmdbImageFallbackCandidates(limit = config.tmdbImageFa
   return result.rows;
 }
 
+// A title TMDB does not know yet may still get an entry while it is new, as a film or in the catalog. After that a
+// retry is wasted: the monthly retry of the whole catalog found 6 matches in 3,647 rows (2026-12-23).
+const RETRY_WORTH_SQL = "(created_at > now() - interval '90 days' OR year >= extract(year FROM now()) - 1)";
+
 /**
  * Rows with no tmdb_id and no imdb_id, which therefore need an id guessed from
  * their title before MDBList can be asked for a rating. A 'matched' row is
- * never revisited; the rest are retried on the configured cadence.
+ * never revisited; an unresolved one is retried on the configured cadence while
+ * it is new (RETRY_WORTH_SQL), a failed attempt always.
  */
 export async function listTmdbLookupCandidates(limit = config.tmdbLookupLimit) {
   const result = await pool.query(
@@ -763,7 +812,8 @@ export async function listTmdbLookupCandidates(limit = config.tmdbLookupLimit) {
     "AND original_title IS NOT NULL AND original_title <> '' " +
     'AND (tmdb_lookup_checked_at IS NULL ' +
     "  OR (tmdb_lookup_status <> 'matched' " +
-    "      AND tmdb_lookup_checked_at < now() - ($1::bigint * interval '1 millisecond'))) " +
+    "      AND tmdb_lookup_checked_at < now() - ($1::bigint * interval '1 millisecond') " +
+    "      AND (tmdb_lookup_status = 'error' OR " + RETRY_WORTH_SQL + '))) ' +
     'ORDER BY tmdb_lookup_checked_at NULLS FIRST, updated_at ASC LIMIT $2',
     [config.tmdbLookupRetryMs, Math.max(1, Math.floor(limit))]
   );
@@ -1006,12 +1056,12 @@ export async function recordTmdbCreditsFailure(mediaType, tmdbId, status, messag
  */
 export async function listTmdbReviewCandidates(limit = config.tmdbReviewsLimit) {
   const result = await pool.query(
-    'SELECT id, canonical_slug, media_type, tmdb_id FROM (' +
-    '  SELECT m.id, m.canonical_slug, m.tmdb_media_type AS media_type, m.tmdb_id, ' +
+    'SELECT id, canonical_slug, media_type, tmdb_id, year FROM (' +
+    '  SELECT m.id, m.canonical_slug, m.year, m.tmdb_media_type AS media_type, m.tmdb_id, ' +
     '         m.reviews_checked_at, m.reviews_next_retry_at, m.catalog_sort_at FROM movies m ' +
     "  WHERE m.catalog_state='ready' AND m.tmdb_id IS NOT NULL AND m.tmdb_media_type IN ('movie','tv') " +
     '  UNION ALL ' +
-    '  SELECT m.id, m.canonical_slug, m.tmdb_match_media_type, m.tmdb_match_id, ' +
+    '  SELECT m.id, m.canonical_slug, m.year, m.tmdb_match_media_type, m.tmdb_match_id, ' +
     '         m.reviews_checked_at, m.reviews_next_retry_at, m.catalog_sort_at FROM movies m ' +
     "  WHERE m.catalog_state='ready' AND m.tmdb_id IS NULL AND m.tmdb_match_status='verified' " +
     "    AND m.tmdb_match_media_type IN ('movie','tv') AND m.tmdb_match_id > 0" +
@@ -1266,7 +1316,8 @@ export async function reviewSummaryFor(mediaType, tmdbId) {
 /**
  * Rows with no provider tmdb_id whose cast could corroborate a TMDB title.
  * Never-checked rows first, newest first. 'verified' is final; 'none' and
- * 'unverifiable' come back after the refresh window, 'error' after the retry one.
+ * 'unverifiable' come back after the refresh window while the row is new
+ * (RETRY_WORTH_SQL), 'error' after the retry one.
  */
 export async function listTmdbMatchCandidates(limit = config.tmdbMatchLimit) {
   const result = await pool.query(
@@ -1277,7 +1328,7 @@ export async function listTmdbMatchCandidates(limit = config.tmdbMatchLimit) {
     "  AND COALESCE(countries->0->>'slug','') <> ALL($1::text[]) " +
     '  AND (tmdb_match_status IS NULL ' +
     "    OR (tmdb_match_status IN ('none','unverifiable') " +
-    "        AND tmdb_match_checked_at < now() - ($2::bigint * interval '1 millisecond')) " +
+    "        AND tmdb_match_checked_at < now() - ($2::bigint * interval '1 millisecond') AND " + RETRY_WORTH_SQL + ') ' +
     "    OR (tmdb_match_status='error' " +
     "        AND tmdb_match_checked_at < now() - ($3::bigint * interval '1 millisecond'))) " +
     'ORDER BY (tmdb_match_status IS NULL) DESC, catalog_sort_at DESC NULLS LAST LIMIT $4',

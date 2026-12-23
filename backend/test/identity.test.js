@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  differentWork,
   normalizeTitle,
   slugify,
   mediaFamily,
@@ -146,4 +147,23 @@ test('reconcileSourceIdentity: unchanged when the slug is new or the id matches'
   const incoming = { providerMovieId: 'abc', providerSlug: 'x' };
   assert.deepEqual(reconcileSourceIdentity(incoming, undefined), { providerMovieId: 'abc', rekeyFrom: null });
   assert.deepEqual(reconcileSourceIdentity(incoming, { provider_movie_id: 'abc' }), { providerMovieId: 'abc', rekeyFrom: null });
+});
+
+// Real pairs, 2026-12-23: [row title, row original, row year, record title, record original, record year].
+const same = (a, b, y1, c, d, y2) => !differentWork({ title: a, original_title: b, year: y1 }, { title: c, originalTitle: d, year: y2 });
+test('differentWork: unrelated titles more than a year apart are two films', () => {
+  assert.equal(same('Cuộc Đào Tẩu Trên Không', 'Flight Risk', 2025, 'Cánh Đồng Hoang', 'The Wild Field', 1979), false);
+  assert.equal(same('Đấm Phát Chết Luôn (Phần 3)', 'One Punch Man (Season 3)', 2025, 'Xa Và Gần', 'Far And Near', 1983), false);
+  assert.equal(same('Biệt Đội Lính Cứu Hỏa (Phần 3)', 'Fire Force (Season 3)', 2025, 'Nhân Gian Huyền Ảo', 'A Traditional Story Of Taiwan', 1999), false);
+  // A shared season marker or year is not a shared title.
+  assert.equal(same('Án Mạng (Phần 2)', 'Homicide (Season 2)', 2024, 'Shin (Phần 2)', 'Shinchan (Season 2)', 2019), false);
+});
+
+test('differentWork: a translation, a wrong year, another season or missing data never splits a film', () => {
+  assert.equal(same('Kẻ Đánh Cắp Báu Vật', 'Stealer: The Treasure Keeper', 2023, 'Stealer', 'Stealer The Treasure Keeper', 2019), true, 'one title is enough');
+  assert.equal(same('Suy Luận Hư Cấu', 'In Spectre', 2020, 'Kyokou Suiri', 'Kyokou Suiri', 2021), true, 'years within one');
+  assert.equal(same('Nhà Ngoại Giao (Phần 1)', 'The Diplomat (Season 1)', 2023, 'Nhà Ngoại Giao (Phần 4)', 'The Diplomat (Season 4)', 2026), true, 'seasons');
+  assert.equal(same('1944', '1944', 2015, 'Trận Chiến', 'Battle', 2001), true, 'a title that is only a number proves nothing');
+  assert.equal(same('Cánh Đồng Hoang', null, null, 'Flight Risk', 'Flight Risk', 2025), true, 'no year');
+  assert.equal(differentWork(null, { title: 'x', year: 2000 }), false);
 });

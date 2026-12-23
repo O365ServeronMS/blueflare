@@ -79,7 +79,7 @@ dbTest('kkphim refresh that flips media_type and fills an imdb id another movie 
   try {
     await pool.query(
       'INSERT INTO movies (canonical_slug, title, normalized_title, year, media_type, display_type, imdb_id, ' +
-      "primary_provider, catalog_state) VALUES ('imdbfill-holder', 'h', 'h', 2016, 'movie', 'single', 'tt0000777', 'kkphim', 'ready')"
+      "primary_provider, catalog_state) VALUES ('imdbfill-holder', 'h', 'h', 2026, 'movie', 'single', 'tt0000777', 'kkphim', 'ready')"
     );
     const { rows: [row] } = await pool.query(
       'INSERT INTO movies (canonical_slug, title, normalized_title, year, media_type, display_type, ' +

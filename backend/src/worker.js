@@ -82,7 +82,7 @@ import { catalogLock, runCatalogAuditLoop } from './catalogAudit.js';
 import { getAi } from './ai/index.js';
 import { promoteVerifiedMatches } from './tmdbIdentity.js';
 import { refreshSeasonInference } from './tmdbSeasonInferSync.js';
-import { createUpsertIdentityGuard, formatProviderIdentityStats, refreshProviderIdClaims, resolveProviderIdentities } from './providerIdentitySync.js';
+import { createUpsertIdentityGuard, formatProviderIdentityStats, refreshListClaims, resolveProviderIdentities } from './providerIdentitySync.js';
 
 // Year check for ids the upsert would fill into an empty row; budget and cache reset every sync cycle.
 const upsertIdentityGuard = createUpsertIdentityGuard();
@@ -183,6 +183,9 @@ async function syncPage(provider, page) {
   // Unchanged items are skipped below, so this is what keeps their last_seen_at fresh.
   await touchSourcesSeen(provider.name, items.map((item) => item.slug)).catch((error) => {
     console.warn('[worker] ' + provider.name + ' touch last_seen_at failed', error.message);
+  });
+  await refreshListClaims(provider, items, summaryFallback).catch((error) => {
+    console.warn('[worker] ' + provider.name + ' refresh of list ids failed', error.message);
   });
 
   let interrupted = false;
@@ -508,24 +511,14 @@ async function healImageSources() {
 }
 
 /**
- * Provider TMDB/IMDb ids (providerIdentitySync.js): refresh the ids stored on provider records from
- * the list pages, then decide and (in apply, per enabled tier) write each row's identity. Runs inside
- * the sync cycle, so under catalogLock, and before invalidation.
+ * Provider TMDB/IMDb ids (providerIdentitySync.js): decide and (in apply, per enabled tier) write each ready
+ * row's identity from the ids stored on its sources (syncPage refreshes those). Runs inside the sync cycle,
+ * so under catalogLock, and before invalidation.
  */
 async function providerIdentityPass() {
-  const walk = await refreshProviderIdClaims({
-    providers,
-    normalize: summaryFallback,
-    getCheckpoint: getCrawlCheckpoint,
-    saveCheckpoint: saveCrawlCheckpoint,
-    recordFailure: recordCrawlCheckpointFailure,
-    resetCheckpoint: resetCompletedCheckpoint,
-    totalPages,
-    stopping: () => stopping
-  });
-  const resolved = stopping ? { mode: config.providerTmdbMode, checked: 0, skipped: 0, slugs: [] } : await resolveProviderIdentities();
-  if (walk.pages || resolved.checked) console.log(formatProviderIdentityStats(walk, { assigned: 0, merged: 0, planned: 0, queued: 0, blocked: 0, conflict: 0, imdbFilled: 0, lookups: 0, capped: 0, errors: 0, reasons: {}, ...resolved }));
-  return { slugs: resolved.slugs, stats: { ...resolved, pages: walk.pages } };
+  const resolved = await resolveProviderIdentities();
+  if (resolved.checked) console.log(formatProviderIdentityStats(resolved));
+  return { slugs: resolved.slugs, stats: resolved };
 }
 
 async function refreshTmdbImages() {

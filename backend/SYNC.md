@@ -84,6 +84,8 @@ Differences in n8n mode only:
 - Detail fetches run `SYNC_CONCURRENCY` at a time, but upserts are written one at a time (two records of
   one work on a page would otherwise race into a duplicate or a 23505). After SIGTERM the rest of a page
   is left for the next run; a backfill page cut short keeps its checkpoint in `crawl_checkpoints`.
+- Every list page read also refreshes the TMDB/IMDb ids stored on its sources, skipped items included
+  ([IDENTITY.md](IDENTITY.md#provider-tmdbimdb-ids)).
 - A list item whose `modified` equals the stored `provider_updated_at`, with a stored source that has
   streams, is skipped without a detail fetch (head log `skippedUnchanged=`). Never skipped: a movie with
   no usable thumb (empty or on a dead host) or a poster on a dead host; dead hosts are
@@ -144,7 +146,8 @@ Each needs `TMDB_API_KEY` (and `TMDB_ENABLED`) or MDBList keys and is skipped wh
   id. The backfill walks `movies` by id cursor from a persisted checkpoint and idles when done.
 - **TMDB id lookup**: guesses an id from the title for rows with neither `tmdb_id` nor `imdb_id` into
   `tmdb_lookup_id`, never `tmdb_id`. It only feeds MDBList, so a wrong guess costs one score, never a
-  merge.
+  merge. Like the cast-verified match, it asks again only while a title is new (`RETRY_WORTH_SQL`: added in
+  the last 90 days, or released this year or last); an old title TMDB does not know stays unmatched.
 - **Recommendations** (`recommendations.js`): TMDB recommendation/similar ids for the detail rail.
 - **Credits** (`tmdbCreditsSync.js`; slugs in `people.js`): cast and director for verified identities;
   feeds `/person/<slug>` and the cast strip; also carries TMDB's vote score.
@@ -152,7 +155,7 @@ Each needs `TMDB_API_KEY` (and `TMDB_ENABLED`) or MDBList keys and is skipped wh
   first, up to 2 TMDB pages (`en-US`). Bodies become plain text, truncated to 4000 characters, dropped
   under 40; no avatars. `score` (0-100 from rating, length, recency) and `has_spoiler`
   (`reviewSpoiler.js`) are computed at write time. A success (incl. empty or a TMDB 404) repeats after
-  `TMDB_REVIEWS_REFRESH_MS`; any other failure retries after `TMDB_REVIEWS_RETRY_MS` and keeps the stored
+  `TMDB_REVIEWS_REFRESH_MS`, for a title released before last year after `TMDB_REVIEWS_OLD_REFRESH_MS`; any other failure retries after `TMDB_REVIEWS_RETRY_MS` and keeps the stored
   rows. Table `movie_reviews` (025), re-fetchable.
 - **Descriptions** (`tmdbDescriptionsSync.js`; rules in `tmdbDescriptions.js`): for ready titles with a
   verified identity whose provider text is under 40 visible characters (none, a placeholder, a stub). One
@@ -200,8 +203,8 @@ Each needs `TMDB_API_KEY` (and `TMDB_ENABLED`) or MDBList keys and is skipped wh
    of at most 32; the frontend replays each to every worker process (root `CLAUDE.md`).
 
 A failing step 1 or 3 is logged and the rest still run. The snapshot is also built at worker startup
-(after `migrate()`, before the loops) and at the end of every cycle; `scripts/catalog-audit-apply.mjs`
-and `tools/split-kk-seasons.mjs` build it before their own invalidation. Undo scripts that do not touch
+(after `migrate()`, before the loops) and at the end of every cycle; `scripts/catalog-audit-apply.mjs`,
+`tools/split-kk-seasons.mjs` and `tools/split-mixed-rows.mjs` build it before their own invalidation. Undo scripts that do not touch
 Valkey rely on the end-of-cycle build and the read path's 50 min age limit.
 
 ## Images

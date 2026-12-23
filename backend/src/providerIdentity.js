@@ -111,9 +111,12 @@ function imdbDecision(row, claims) {
  */
 export function decideProviderIdentity({ row, claims }) {
   const valid = (claims || []).filter((claim) => PROVIDERS.has(claim.provider));
-  const imdb = imdbDecision(row, valid);
   const have = rowIdentity(row);
   const withId = valid.filter((claim) => claim.tmdbId);
+  // The row holds another TMDB title, or a person refused this one: the imdb id sent with it is not the row's.
+  const refused = (have || row?.tmdb_identity_pinned === true) && withId.length > 0 && withId.every((claim) => claim.tmdbId !== have?.id);
+  const imdbFound = imdbDecision(row, valid);
+  const imdb = refused && imdbFound?.action === 'fill' ? null : imdbFound;
   const result = (decision) => ({ ...decision, imdb });
 
   if (!withId.length) {
@@ -228,7 +231,7 @@ function uniqueCandidates(list) {
 export const AI_REVIEW_REASONS = new Set(['providers-disagree', 'single-vs-existing', 'type-mismatch', 'provider-unverified']);
 
 /** Fill reasons resting on one provider's word: checked against TMDB before they are written. */
-export const VERIFY_REASONS = new Set(['single-provider', 'season-unknown']);
+export const VERIFY_REASONS = new Set(['single-provider', 'season-unknown', 'imdb-find']);
 
 /**
  * Plausibility of one provider id against the TMDB title it names: null when it fits, else why not.

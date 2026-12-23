@@ -3,9 +3,9 @@
  * providerIdentity.js). Two steps, both worker only, never a request path, run inside the sync cycle
  * (which holds catalogLock) before cache invalidation:
  *
- *  1. List walk (crawl_checkpoints lane 'provider-ids'): pages through each provider's
- *     "phim-moi-cap-nhat" list (the list items already carry tmdb/imdb) and refreshes only the
- *     identity keys of the stored source metadata. Re-walks after PROVIDER_IDS_REWALK_DAYS.
+ *  1. List pages: every page the crawl reads (head pages each cycle, the whole catalog once per
+ *     SWEEP_CYCLE_DAYS) already carries tmdb/imdb per item; refreshListClaims stores only the identity
+ *     keys in the source metadata, called by worker.js syncPage.
  *  2. Resolve: a keyset walk over ready rows that decides each one from its sources' claims and
  *     writes through tmdbIdentity.js (logged in tmdb_identity_changes, undoable). Every decision
  *     lands in provider_identity_reviews; an unchanged fingerprint is skipped next time.
@@ -24,13 +24,11 @@ import { createTmdbClient } from './tmdbMatchAi.js';
 import { inferSeasonFromTmdb } from './tmdbSeasonInfer.js';
 import { nguoncSeason } from './duplicateMerge.js';
 
-export const LANE = 'provider-ids';
 export const PASS = 'provider-ids';
 export const IDENTITY_KEYS = ['tmdb_id', 'tmdb_type', 'tmdb_season', 'imdb_id'];
-const DAY_MS = 86400000;
 
 // ---------------------------------------------------------------------------------------------
-// 1. List walk
+// 1. Ids on list pages
 
 /** The identity keys of a normalized record's metadata, or null when it names neither id. */
 export function identityMetaOf(normalized) {
@@ -65,49 +63,18 @@ export async function updateSourceIdentityClaims(provider, entries, { db = pool 
 }
 
 /**
- * Walk up to `pagesPerRun` list pages per provider. deps: providers, normalize(provider, item),
- * getCheckpoint, saveCheckpoint, recordFailure, resetCheckpoint, update, stopping(), totalPages.
+ * Refresh the stored ids from one list page the crawl just read. A page's unchanged items never reach the
+ * detail upsert, so this is how an id a provider adds or corrects later gets in. Returns the sources changed.
  */
-export async function refreshProviderIdClaims(deps) {
-  const settings = deps.settings ?? config;
-  const stats = { pages: 0, items: 0, updated: 0, errors: 0 };
-  if (settings.providerTmdbMode === 'off' || !settings.providerIdsPagesPerRun) return stats;
-  const update = deps.update ?? updateSourceIdentityClaims;
-  const stopping = deps.stopping ?? (() => false);
-  for (const provider of deps.providers) {
-    if (stopping()) break;
-    await deps.resetCheckpoint(provider.name, LANE, 1, settings.providerIdsRewalkDays * DAY_MS).catch(() => false);
-    const checkpoint = await deps.getCheckpoint(provider.name, LANE, 1);
-    if (checkpoint.completed_at) continue;
-    let page = checkpoint.next_page;
-    let pages = 0;
-    try {
-      while (pages < settings.providerIdsPagesPerRun && !stopping()) {
-        const list = await provider.list('phim-moi-cap-nhat', page);
-        const items = provider.listItems(list.data);
-        const entries = [];
-        for (const item of items) {
-          const normalized = deps.normalize(provider, item);
-          const meta = identityMetaOf(normalized);
-          if (meta && normalized.providerSlug) entries.push({ slug: normalized.providerSlug, meta });
-        }
-        stats.items += items.length;
-        stats.updated += await update(provider.name, entries);
-        pages += 1;
-        stats.pages += 1;
-        const total = deps.totalPages(list.data);
-        const completed = !items.length || Boolean(total && page >= total);
-        page += 1;
-        await deps.saveCheckpoint(provider.name, LANE, { nextPage: page, totalPages: total, completed });
-        if (completed) break;
-      }
-    } catch (error) {
-      stats.errors += 1;
-      await deps.recordFailure(provider.name, LANE, error).catch(() => {});
-      console.warn('[worker] provider ids ' + provider.name + ' page ' + page + ' failed', error.message);
-    }
+export async function refreshListClaims(provider, items, normalize, { settings = config, update = updateSourceIdentityClaims } = {}) {
+  if (settings.providerTmdbMode === 'off') return 0;
+  const entries = [];
+  for (const item of items) {
+    const normalized = normalize(provider, item);
+    const meta = identityMetaOf(normalized);
+    if (meta && normalized.providerSlug) entries.push({ slug: normalized.providerSlug, meta });
   }
-  return stats;
+  return update(provider.name, entries);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -297,12 +264,18 @@ export async function resolveProviderIdentities(deps = {}) {
       if (body === undefined) lookupMissed = true;
       else {
         const why = providerYearCheck(row, decision.identity, body);
-        if (why) decision = { ...decision, action: 'queue', reason: 'provider-unverified', detail: why, candidates: [{ id, type: mediaType }] };
+        if (why) {
+          // The imdb id came with the id TMDB just contradicted: it names the same other film.
+          const imdb = why.startsWith('tmdb-year-') && decision.imdb?.action === 'fill' ? null : decision.imdb;
+          decision = { ...decision, imdb, action: 'queue', reason: 'provider-unverified', detail: why, candidates: [{ id, type: mediaType }] };
+        }
       }
     }
 
     // imdb: fill only, never overwrite; conflicts are reported in the review, not in tmdb_identity_changes.
     let imdbOutcome = null;
+    // An id TMDB has not checked yet fills nothing; without TMDB nothing ever will, so the imdb id goes in.
+    if (lookupMissed && tmdbReady) decision = { ...decision, imdb: null };
     if (decision.imdb?.action === 'fill' && !row.imdb_id) {
       if (tierEnabled(settings, 'fill')) {
         imdbOutcome = await fillImdb(row, decision.imdb.imdbId).catch(() => false) ? 'imdb-filled' : 'imdb-taken';
@@ -313,7 +286,7 @@ export async function resolveProviderIdentities(deps = {}) {
     const withImdb = (outcome) => [outcome, imdbOutcome].filter(Boolean).join(';') || null;
 
     if (lookupMissed) {
-      // TMDB budget or error: leave no fingerprint so the row is decided again next walk.
+      // TMDB budget or error: leave no fingerprint so the row is decided again the next time round.
       stats.capped += 1;
       bump('lookup-deferred');
       continue;
@@ -406,12 +379,11 @@ export async function resolveProviderIdentities(deps = {}) {
   return stats;
 }
 
-export function formatProviderIdentityStats(walk, resolved) {
-  return '[worker] provider ids mode=' + resolved.mode + ' pages=' + walk.pages + ' items=' + walk.items + ' claimsUpdated=' + walk.updated +
-    ' checked=' + resolved.checked + ' skipped=' + resolved.skipped + ' assigned=' + resolved.assigned + ' merged=' + resolved.merged +
+export function formatProviderIdentityStats(resolved) {
+  return '[worker] provider ids mode=' + resolved.mode + ' checked=' + resolved.checked + ' skipped=' + resolved.skipped + ' assigned=' + resolved.assigned + ' merged=' + resolved.merged +
     ' planned=' + resolved.planned + ' queued=' + resolved.queued + ' blocked=' + resolved.blocked + ' conflict=' + resolved.conflict +
     ' imdbFilled=' + resolved.imdbFilled + ' lookups=' + resolved.lookups + ' deferred=' + resolved.capped +
-    ' errors=' + (walk.errors + resolved.errors) + ' reasons=' + JSON.stringify(resolved.reasons);
+    ' errors=' + resolved.errors + ' reasons=' + JSON.stringify(resolved.reasons);
 }
 
 /** Test hook. */
@@ -437,6 +409,8 @@ export function createUpsertIdentityGuard({ settings = config, db = pool, client
   let used = 0;
   let tmdb = client;
   const strip = (record) => ({ ...record, tmdbId: null, tmdbMediaType: null, tmdbSeasonNumber: null });
+  // The imdb id stays usable to find the film's own row (a provider's wrong year is common) but is not stored.
+  const unverified = (record) => ({ ...strip(record), imdbUnverified: true });
 
   const guard = async (incoming) => {
     if (settings.providerTmdbVerify === false) return incoming;
@@ -464,14 +438,18 @@ export function createUpsertIdentityGuard({ settings = config, db = pool, client
     let body = cache.get(key);
     if (body === undefined) {
       const ready = Boolean(tmdb) || Boolean(settings.tmdbEnabled !== false && settings.tmdbApiKey);
-      if (!ready || used >= budget) return strip(incoming);
+      if (!ready) return strip(incoming); // no TMDB at all: nothing will ever check the imdb id either
+      if (used >= budget) return unverified(incoming);
       used += 1;
       tmdb ??= createTmdbClient({ concurrency: 2 });
-      try { body = await tmdb.get('/' + mediaType + '/' + id, { language: '' }); } catch { return strip(incoming); }
-      if (body === undefined) return strip(incoming);
+      try { body = await tmdb.get('/' + mediaType + '/' + id, { language: '' }); } catch { return unverified(incoming); }
+      if (body === undefined) return unverified(incoming);
       cache.set(key, body ?? null);
     }
-    return providerYearCheck({ year }, { id, mediaType, season }, body) ? strip(incoming) : incoming;
+    const why = providerYearCheck({ year }, { id, mediaType, season }, body);
+    if (!why) return incoming;
+    // Another year: the id names another film, and the imdb id was copied from the same TMDB entry. A dead id says nothing.
+    return why.startsWith('tmdb-year-') ? unverified(incoming) : strip(incoming);
   };
   guard.resetBudget = () => { used = 0; cache.clear(); };
   return guard;

@@ -89,6 +89,7 @@ export const config = Object.freeze({
   tmdbReviewsLimit: integer('TMDB_REVIEWS_LIMIT', 200, 1),
   tmdbReviewsConcurrency: integer('TMDB_REVIEWS_CONCURRENCY', 3, 1),
   tmdbReviewsRefreshMs: integer('TMDB_REVIEWS_REFRESH_MS', 7 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
+  tmdbReviewsOldRefreshMs: integer('TMDB_REVIEWS_OLD_REFRESH_MS', 30 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
   tmdbReviewsRetryMs: integer('TMDB_REVIEWS_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
   tmdbReviewsMaxPerMovie: integer('TMDB_REVIEWS_MAX_PER_MOVIE', 40, 1),
   // Vietnamese descriptions for titles whose provider sent none or a placeholder: TMDB's own, else an AI
@@ -141,8 +142,6 @@ export const config = Object.freeze({
   // A fill resting on one provider (single-provider, season-unknown) is written only when the TMDB title exists and
   // its year is within one of the row's; otherwise it is queued for the AI match as 'provider-unverified'.
   providerTmdbVerify: boolean('PROVIDER_TMDB_VERIFY', true),
-  providerIdsPagesPerRun: integer('PROVIDER_IDS_PAGES_PER_RUN', 30, 0),
-  providerIdsRewalkDays: integer('PROVIDER_IDS_REWALK_DAYS', 30, 1),
   // Weekly catalog audit (catalogAudit.js, fifth worker loop): off | dry-run (log proposals only) | apply.
   catalogAuditMode: ['off', 'dry-run', 'apply'].includes(process.env.CATALOG_AUDIT_MODE) ? process.env.CATALOG_AUDIT_MODE : 'dry-run',
   // Weekly slot in Vietnam time (UTC+7, no DST): day 0 = Sunday, hour 0-23. A missed slot is caught up at start.

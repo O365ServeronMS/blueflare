@@ -10,7 +10,8 @@ import { assignTmdbIdentity, recordDeclinedIdentity } from './tmdbIdentity.js';
 import { createTmdbClient } from './tmdbMatchAi.js';
 import { inferSeasonFromTmdb } from './tmdbSeasonInfer.js';
 
-const BLOCK_RETRY_DAYS = 7;
+// Every declined row costs a TMDB call: retried weekly, 299 rows gave 6 seasons in 28 days (2026-12-23).
+const BLOCK_RETRY_DAYS = 30;
 const PASS = 'season-infer';
 
 // Dry-run writes nothing, so without a cursor every cycle would replay the same batch.

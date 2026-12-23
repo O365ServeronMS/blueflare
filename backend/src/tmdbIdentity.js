@@ -177,6 +177,8 @@ async function planWith(db, movieId, input, {
   const refused = mergeGuard(target, holder, source, { force: guard });
   if (refused) return { ...base, action: 'blocked', reason: refused, season };
   if (respectPin && holder.tmdb_identity_pinned === true) return { ...base, action: 'blocked', reason: 'holder-pinned', season };
+  // Pinned without an id: a person took this film off the holder's row, no pass folds it back.
+  if (target.tmdb_identity_pinned === true && !held) return { ...base, action: 'blocked', reason: 'pinned', season };
   if (!allowMerge) return { ...base, action: 'blocked', reason: 'merge-disabled', season, holderId: holder.id, holderSlug: holder.canonical_slug };
   const providers = await providersOf(db, [target.id, holder.id]);
   const rows = [target, holder].map((row) => ({ ...row, providers: providers.get(row.id) || [] }));

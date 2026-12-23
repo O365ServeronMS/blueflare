@@ -427,6 +427,12 @@ dbTest('provider options: replace ignores the stored season, respectPin, holder-
   const waiting = await identity.assignTmdbIdentity(target.id, { tmdbId: 600, mediaType: 'movie' }, { ...opts, allowMerge: false });
   assert.deepEqual([waiting.reason, waiting.holderSlug], ['merge-disabled', 'h']);
 
+  // A row pinned without an id was taken off the holder's row by hand: no pass folds it back, a free id is still fine.
+  const split = await movie({ slug: 'split', tmdb_identity_pinned: true });
+  assert.equal((await identity.assignTmdbIdentity(split.id, { tmdbId: 600, mediaType: 'movie' }, { mode: 'apply' })).reason, 'pinned');
+  assert.equal(await count('SELECT count(*) n FROM movies WHERE id=$1', [split.id]), 1);
+  assert.equal((await identity.assignTmdbIdentity(split.id, { tmdbId: 601, mediaType: 'movie' }, { mode: 'dry-run' })).action, 'planned');
+
   // pin: true pins the written row; undo pins it as well.
   const free = await movie({ slug: 'free' });
   const written = await identity.assignTmdbIdentity(free.id, { tmdbId: 700, mediaType: 'movie' }, { mode: 'apply', pin: true });

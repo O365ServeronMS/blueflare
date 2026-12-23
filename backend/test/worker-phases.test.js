@@ -13,7 +13,7 @@ const CONFIG = {
   providerTmdbMode: 'apply', mergeDuplicatesMode: 'apply',
   mdblistEnabled: true, mdblistApiKeys: ['m'], mdblistBackfillEnabled: true, mdblistBackfillIntervalMs: 1000,
   tmdbLookupEnabled: true, tmdbRecommendationsEnabled: true, tmdbCreditsEnabled: true, tmdbReviewsEnabled: true,
-  tmdbMatchEnabled: true, tmdbIdentityMode: 'apply', tmdbSeasonInferMode: 'dry-run', imagePrewarmEnabled: true
+  tmdbDescriptionsEnabled: true, tmdbMatchEnabled: true, tmdbIdentityMode: 'apply', tmdbSeasonInferMode: 'dry-run', imagePrewarmEnabled: true
 };
 
 const context = (slugs = {}) => ({ slugs: new Map(Object.entries(slugs)), invalidated: new Set() });
@@ -63,6 +63,7 @@ const EXPECTED = [
   ['tmdb-identity-promote', 9, true, 'enrichment', true],
   ['tmdb-season-infer', 9, true, 'enrichment', true],
   ['tmdb-lookup-correct', 9, true, 'enrichment', true],
+  ['tmdb-descriptions', 9, true, 'enrichment', true],
   ['mdblist-backfill', 9, true, 'enrichment', false],
   ['invalidate-enrichment', 10, true, null, true],
   ['list-snapshot', 11, true, null, true],
@@ -98,7 +99,7 @@ test('when: after SIGTERM only the passes that never had a stopping guard still 
 
 test('when: each switch disables exactly its own passes', () => {
   const tmdbPasses = ['hero-trending', 'tmdb-images', 'tmdb-image-fallback', 'tmdb-lookups', 'tmdb-recommendations',
-    'tmdb-credits', 'tmdb-reviews', 'tmdb-match'];
+    'tmdb-credits', 'tmdb-reviews', 'tmdb-match', 'tmdb-descriptions'];
   const cases = [
     [{ syncEnabled: false }, ['nguonc-head', 'kkphim-head']],
     [{ syncProviders: ['KKPhim'] }, ['nguonc-head']],
@@ -120,6 +121,7 @@ test('when: each switch disables exactly its own passes', () => {
     [{ tmdbCreditsEnabled: false }, ['tmdb-credits']],
     [{ tmdbReviewsEnabled: false }, ['tmdb-reviews']],
     [{ tmdbMatchEnabled: false }, ['tmdb-match', 'tmdb-lookup-correct']],
+    [{ tmdbDescriptionsEnabled: false }, ['tmdb-descriptions']],
     [{ tmdbIdentityMode: 'dry-run' }, ['tmdb-identity-promote']],
     [{ tmdbSeasonInferMode: 'off' }, ['tmdb-season-infer']],
     [{ mdblistBackfillEnabled: false }, ['mdblist-backfill']],
@@ -167,7 +169,7 @@ test('run: a pass with a catch logs its line and returns no slugs; one without l
     'stale source pass', 'image heal pass', 'image host check', 'tmdb image pass', 'tmdb image fallback pass',
     'provider identity pass', 'duplicate merge pass', 'tmdb recommendations pass', 'tmdb credits pass', 'tmdb reviews pass',
     'tmdb match pass', 'tmdb ai match pass', 'tmdb identity promotion', 'tmdb season infer', 'tmdb lookup correction',
-    'rating invalidation'
+    'tmdb descriptions pass', 'rating invalidation'
   ].map((label) => 'warn [worker] ' + label + ' failed boom'));
   assert.equal(phase('list-snapshot').catches, true);
 });

@@ -360,6 +360,17 @@ export function parseTmdbCredits(body, options = {}) {
   return { cast, directors };
 }
 
+/**
+ * One TMDB title with its overview in every language (`translations`), for tmdbDescriptions.js. Series
+ * level for tv, like the credits. A 404 propagates with `error.status === 404`.
+ */
+export async function fetchTmdbOverviews(identity, options = {}) {
+  const tmdbId = validMovieId(identity?.tmdbId);
+  const mediaType = validMediaType(identity?.mediaType);
+  if (!tmdbId || !mediaType) throw new Error('TMDB identity is incomplete');
+  return fetchTmdb('/' + mediaType + '/' + tmdbId + '?append_to_response=translations', options);
+}
+
 const REVIEW_PAGES = 2;
 
 /**

@@ -18,10 +18,12 @@ import {
   listPersonMovies,
   recommendationsForSlug,
   reviewsForMovie,
-  findMovieIdBySlug
+  findMovieIdBySlug,
+  tmdbDescriptionsFor
 } from './repository.js';
 import { creditIdentity, normalizeCreditRole } from './people.js';
 import { orderReviews, reviewCard } from './reviewOrder.js';
+import { isShortDescription } from './tmdbDescriptions.js';
 
 export const DETAIL_REVIEW_COUNT = 2;
 // Valkey TTL of the home and list payloads, for the API and the worker's rebuilds alike.
@@ -172,6 +174,19 @@ export async function buildSearch(keyword, page) {
   return listResponse(result, 'Tìm kiếm: ' + keyword);
 }
 
+/**
+ * Description per row, in order: the provider's, or the stored TMDB/AI one (tmdbDescriptionsSync.js) when
+ * the provider sent none or a stub. A row without either keeps what the provider sent.
+ */
+async function descriptionsOf(rows) {
+  const identities = rows.map((row) => (isShortDescription(row.overview) ? creditIdentity(row) : null));
+  const stored = await tmdbDescriptionsFor(identities.filter(Boolean));
+  return rows.map((row, index) => {
+    const identity = identities[index];
+    return (identity && stored.get(identity.mediaType + ':' + identity.tmdbId)) || row.overview;
+  });
+}
+
 export async function buildHome() {
   const [heroTrending, newMovies, phimLe, phimBo, hoatHinh] = await Promise.all([
     getHeroTrendingMovies(),
@@ -183,11 +198,12 @@ export async function buildHome() {
   const fallbackHero = phimLe.rows
     .filter((movie) => movie.has_playable_source && movie.canonical_slug && (movie.poster_asset_id || movie.thumb_asset_id))
     .slice(0, config.heroTrendingLimit);
+  const heroRows = heroTrending.length ? heroTrending : fallbackHero;
+  const heroDescriptions = await descriptionsOf(heroRows);
   return {
     // Hero cards carry the synopsis so the slider can render it without a
     // detail fetch; list/search cards stay lean.
-    heroMovies: (heroTrending.length ? heroTrending : fallbackHero)
-      .map((row) => ({ ...card(row), content: row.overview || null })),
+    heroMovies: heroRows.map((row, index) => ({ ...card(row), content: heroDescriptions[index] || null })),
     newMovies: { items: newMovies.rows.map(card) },
     phimLe: { items: phimLe.rows.slice(0, 16).map(card) },
     phimBo: { items: phimBo.rows.map(card) },
@@ -202,18 +218,19 @@ export async function buildMovie(slug) {
   // Verified TMDB identities only, so most of the catalog has no rows here.
   // `actor`/`director` below stay in the payload for exactly that reason.
   const identity = creditIdentity(movie);
-  // Sources, credits and reviews only need the movie row: read them side by side.
-  const [sources, credits, reviewRows] = await Promise.all([
+  // Sources, credits, reviews and the description only need the movie row: read them side by side.
+  const [sources, credits, reviewRows, [description]] = await Promise.all([
     movieSources(movie.id),
     identity ? creditsForMovie(identity.mediaType, identity.tmdbId) : [],
-    reviewsForMovie(movie.id)
+    reviewsForMovie(movie.id),
+    descriptionsOf([movie])
   ]);
   const reviews = orderReviews(reviewRows, movie.canonical_slug);
   return {
     status: true,
     movie: {
       ...base,
-      content: movie.overview,
+      content: description,
       actor: movie.actors || [],
       director: movie.directors || [],
       people: {

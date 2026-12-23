@@ -161,6 +161,7 @@ export function createWorkerPhases({
     enrichment('tmdb-identity-promote', 'tmdb identity promotion', () => config.tmdbIdentityMode === 'apply'),
     enrichment('tmdb-season-infer', 'tmdb season infer', () => config.tmdbSeasonInferMode !== 'off'),
     enrichment('tmdb-lookup-correct', 'tmdb lookup correction', () => config.tmdbMatchEnabled),
+    enrichment('tmdb-descriptions', 'tmdb descriptions pass', () => tmdb(config.tmdbDescriptionsEnabled)),
     {
       name: 'mdblist-backfill', step: 9, locked: true, bucket: 'enrichment', catches: false,
       when: () => {

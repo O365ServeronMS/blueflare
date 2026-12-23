@@ -24,6 +24,7 @@ what must not break.
 | `mdblist.js`, `mdblistRatingsSync.js`, `ratingSlugs.js` | Rotten Tomatoes scores under a per-key daily budget; slugs on the home/list payloads |
 | `tmdb.js`, `tmdbCreditsSync.js`, `recommendations.js`, `people.js` | TMDB client, credits pass, recommendation rail, cast/director slug |
 | `tmdbReviews.js`, `tmdbReviewsSync.js`, `reviewSpoiler.js`, `reviewOrder.js` | review normalising/score/spoiler; worker pass; display order + cache keys |
+| `tmdbDescriptions.js`, `tmdbDescriptionsSync.js` | missing descriptions: pure rules + prompt; worker pass |
 | `ai/` (`index.js`, `config.js`, `client.js`, `util.js`) | the only AI client ([AI.md](AI.md)) |
 | `tmdbIdentity.js` | the identity write path: assign/merge/promote/undo, `tmdb_identity_changes` |
 | `tmdbMatch.js` | cast-verified match (`tmdb_match_*`) |

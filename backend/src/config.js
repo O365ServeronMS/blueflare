@@ -91,6 +91,12 @@ export const config = Object.freeze({
   tmdbReviewsRefreshMs: integer('TMDB_REVIEWS_REFRESH_MS', 7 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
   tmdbReviewsRetryMs: integer('TMDB_REVIEWS_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
   tmdbReviewsMaxPerMovie: integer('TMDB_REVIEWS_MAX_PER_MOVIE', 40, 1),
+  // Vietnamese descriptions for titles whose provider sent none or a placeholder: TMDB's own, else an AI
+  // rendering of TMDB's overview (role DESCRIBE). LIMIT titles a cycle, at most one model call.
+  tmdbDescriptionsEnabled: boolean('TMDB_DESCRIPTIONS_ENABLED', true),
+  tmdbDescriptionsLimit: integer('TMDB_DESCRIPTIONS_LIMIT', 10, 1),
+  tmdbDescriptionsRefreshMs: integer('TMDB_DESCRIPTIONS_REFRESH_MS', 30 * 24 * 60 * 60 * 1000, 60 * 60 * 1000),
+  tmdbDescriptionsRetryMs: integer('TMDB_DESCRIPTIONS_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
   // Score 0-100 = rating*10 (neutral 50 when unrated), length and recency parts.
   reviewScore: Object.freeze({
     ratingWeight: 0.6,

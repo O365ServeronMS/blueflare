@@ -778,12 +778,40 @@
       "onError": "stopWorkflow"
     },
     {
-      "id": "mdblist-backfill",
-      "name": "23 mdblist-backfill",
+      "id": "tmdb-descriptions",
+      "name": "23 tmdb-descriptions",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
         2200,
+        920
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://worker:3300/internal/worker/cycle/{{ $('begin').first().json.body.cycleId }}/phase/tmdb-descriptions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WORKER_CONTROL_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 2100000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "mdblist-backfill",
+      "name": "24 mdblist-backfill",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2420,
         920
       ],
       "parameters": {
@@ -807,11 +835,11 @@
     },
     {
       "id": "invalidate-enrichment",
-      "name": "24 invalidate-enrichment",
+      "name": "25 invalidate-enrichment",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        2480,
+        2700,
         920
       ],
       "parameters": {
@@ -835,7 +863,7 @@
     },
     {
       "id": "list-snapshot",
-      "name": "25 list-snapshot",
+      "name": "26 list-snapshot",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -863,7 +891,7 @@
     },
     {
       "id": "image-prewarm",
-      "name": "26 image-prewarm",
+      "name": "27 image-prewarm",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
@@ -1087,7 +1115,7 @@
         820
       ],
       "parameters": {
-        "width": 2420,
+        "width": 2640,
         "height": 280,
         "color": 7,
         "content": "### 9. Enrichment"
@@ -1099,7 +1127,7 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
-        2440,
+        2660,
         820
       ],
       "parameters": {
@@ -1436,47 +1464,58 @@
       "main": [
         [
           {
-            "node": "23 mdblist-backfill",
+            "node": "23 tmdb-descriptions",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "23 mdblist-backfill": {
+    "23 tmdb-descriptions": {
       "main": [
         [
           {
-            "node": "24 invalidate-enrichment",
+            "node": "24 mdblist-backfill",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "24 invalidate-enrichment": {
+    "24 mdblist-backfill": {
       "main": [
         [
           {
-            "node": "25 list-snapshot",
+            "node": "25 invalidate-enrichment",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "25 list-snapshot": {
+    "25 invalidate-enrichment": {
       "main": [
         [
           {
-            "node": "26 image-prewarm",
+            "node": "26 list-snapshot",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "26 image-prewarm": {
+    "26 list-snapshot": {
+      "main": [
+        [
+          {
+            "node": "27 image-prewarm",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "27 image-prewarm": {
       "main": [
         [
           {

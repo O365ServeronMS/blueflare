@@ -31,7 +31,7 @@ with backoff and a `degraded` heartbeat; anything else writes `failed` and exits
 8. **Invalidation #1** for every slug changed by steps 1-7.
 9. **Enrichment**: MDBList ratings, TMDB id lookup, recommendations, credits, reviews, cast-verified
    match, AI match (only when `TMDB_MATCH_AI_LOOP=false`), identity promotion
-   (`TMDB_IDENTITY_MODE=apply`), season inference, lookup-id correction, MDBList backfill.
+   (`TMDB_IDENTITY_MODE=apply`), season inference, lookup-id correction, descriptions, MDBList backfill.
 10. **Invalidation #2** for the slugs step 9 changed.
 11. **List snapshot**, always: it is also built when a pass without its own catch ended the cycle early,
     and never replaces that pass's error.
@@ -153,6 +153,17 @@ Each needs `TMDB_API_KEY` (and `TMDB_ENABLED`) or MDBList keys and is skipped wh
   (`reviewSpoiler.js`) are computed at write time. A success (incl. empty or a TMDB 404) repeats after
   `TMDB_REVIEWS_REFRESH_MS`; any other failure retries after `TMDB_REVIEWS_RETRY_MS` and keeps the stored
   rows. Table `movie_reviews` (025), re-fetchable.
+- **Descriptions** (`tmdbDescriptionsSync.js`; rules in `tmdbDescriptions.js`): for ready titles with a
+  verified identity whose provider text is under 40 visible characters (none, a placeholder, a stub). One
+  TMDB call reads every translation: a Vietnamese overview is stored as is; otherwise one model call per
+  cycle (role `DESCRIBE`) renders the English one, else the original language's, in Vietnamese. Never
+  written from a title alone: without an identity or any overview the page keeps the provider's text.
+  - At most `TMDB_DESCRIPTIONS_LIMIT` identities a cycle, never-tried and newest first; the model calls
+    share 150 s, because the pass holds `catalogLock`.
+  - Table `tmdb_descriptions` (043), keyed by identity, so all seasons share a row. `ok` is final (delete
+    the row to redo it); no overview or a 404 is asked again after `TMDB_DESCRIPTIONS_REFRESH_MS`, a failure
+    after `TMDB_DESCRIPTIONS_RETRY_MS`, doubling.
+  - The view models use it only while the provider's text is short, so a real one that arrives later wins.
 - Cast-verified match, AI match, promotion, season inference: [IDENTITY.md](IDENTITY.md).
 
 ## Invalidation

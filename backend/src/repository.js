@@ -34,6 +34,7 @@ import { mergeRecommendationIds, recommendationSource, combineRecommendationRows
 import { personSlug } from './people.js';
 import { episodeTotalsCompatible, nguoncSeason, slugsAgree } from './duplicateMerge.js';
 import { typeConflict, upsertIdentityView } from './providerIdentity.js';
+import { DESCRIPTION_MIN_CHARS } from './tmdbDescriptions.js';
 
 async function ensureImageAsset(client, sourceUrl) {
   const normalized = normalizeAllowedImageSourceUrl(sourceUrl);
@@ -1086,6 +1087,79 @@ export async function recordTmdbReviewsFailure(movieId, options = {}) {
     "UPDATE movies SET reviews_next_retry_at=now() + ($2::bigint * interval '1 millisecond') WHERE id=$1",
     [movieId, retryMs]
   );
+}
+
+const SHORT_OVERVIEW_SQL =
+  // The cheap test runs first: the regexp over every overview took 3.6 s (live catalog, 2026-12-23), this 0.3 s.
+  "CASE WHEN length(coalesce(m.overview,'')) < 120 OR m.overview LIKE '%Phim chưa có nội dung%' " +
+  "THEN length(btrim(regexp_replace(coalesce(m.overview,''), '<[^>]*>|&nbsp;|\\s+', ' ', 'g'))) < " + DESCRIPTION_MIN_CHARS +
+  ' ELSE false END';
+
+/**
+ * TMDB identities of ready rows without a real provider description, whose own text is due: never
+ * tried first, then fewest failures, newest titles first. Same identity rule as `creditIdentity`. One
+ * entry per identity with every slug that shows it (a series has one row per season).
+ */
+export async function listTmdbDescriptionCandidates(limit = config.tmdbDescriptionsLimit) {
+  const result = await pool.query(
+    'SELECT c.media_type, c.tmdb_id, array_agg(c.canonical_slug ORDER BY c.canonical_slug) AS slugs, ' +
+    '  (array_agg(c.title ORDER BY c.canonical_slug))[1] AS title, ' +
+    '  (array_agg(c.original_title ORDER BY c.canonical_slug))[1] AS original_title, min(c.year) AS year FROM (' +
+    '  SELECT m.canonical_slug, m.title, m.original_title, m.year, m.catalog_sort_at, ' +
+    '         CASE WHEN m.tmdb_id IS NOT NULL THEN m.tmdb_media_type ELSE m.tmdb_match_media_type END AS media_type, ' +
+    '         CASE WHEN m.tmdb_id IS NOT NULL THEN m.tmdb_id ELSE m.tmdb_match_id END AS tmdb_id ' +
+    "  FROM movies m WHERE m.catalog_state='ready' " +
+    "    AND (m.tmdb_id IS NOT NULL OR (m.tmdb_match_status='verified' AND m.tmdb_match_id > 0)) " +
+    '    AND ' + SHORT_OVERVIEW_SQL +
+    ') c LEFT JOIN tmdb_descriptions d ON d.media_type=c.media_type AND d.tmdb_id=c.tmdb_id ' +
+    "WHERE c.media_type IN ('movie','tv') AND (d.tmdb_id IS NULL OR (d.status <> 'ok' AND d.next_retry_at <= now())) " +
+    'GROUP BY c.media_type, c.tmdb_id, d.failures ' +
+    'ORDER BY d.failures ASC NULLS FIRST, max(c.catalog_sort_at) DESC NULLS LAST, c.tmdb_id LIMIT $1',
+    [Math.max(1, Math.floor(limit))]
+  );
+  return result.rows;
+}
+
+/** Store the outcome of one identity: an `ok` text is final, `empty` and `not_found` are asked again after refreshMs. */
+export async function recordTmdbDescription(identity, result, options = {}) {
+  const refreshMs = options.refreshMs ?? config.tmdbDescriptionsRefreshMs;
+  await pool.query(
+    'INSERT INTO tmdb_descriptions (media_type, tmdb_id, status, content, origin, source_language, model, next_retry_at) ' +
+    "VALUES ($1,$2,$3,$4,$5,$6,$7, CASE WHEN $3='ok' THEN NULL ELSE now() + ($8::bigint * interval '1 millisecond') END) " +
+    'ON CONFLICT (media_type, tmdb_id) DO UPDATE SET status=EXCLUDED.status, content=EXCLUDED.content, ' +
+    'origin=EXCLUDED.origin, source_language=EXCLUDED.source_language, model=EXCLUDED.model, failures=0, ' +
+    'last_error=NULL, checked_at=now(), next_retry_at=EXCLUDED.next_retry_at',
+    [
+      identity.mediaType, identity.tmdbId, result.status, result.content ?? null, result.origin ?? null,
+      result.language ?? null, result.model ?? null, refreshMs
+    ]
+  );
+}
+
+/** A failed attempt waits retryMs, doubling per failure in a row (at most 128 times). Never touches a stored text. */
+export async function recordTmdbDescriptionFailure(identity, message, options = {}) {
+  const retryMs = options.retryMs ?? config.tmdbDescriptionsRetryMs;
+  await pool.query(
+    'INSERT INTO tmdb_descriptions AS d (media_type, tmdb_id, status, failures, last_error, next_retry_at) ' +
+    "VALUES ($1,$2,'error',1,$3, now() + ($4::bigint * interval '1 millisecond')) " +
+    "ON CONFLICT (media_type, tmdb_id) DO UPDATE SET status='error', failures=d.failures+1, " +
+    'last_error=EXCLUDED.last_error, checked_at=now(), ' +
+    "next_retry_at=now() + ($4::bigint * interval '1 millisecond') * power(2, least(d.failures, 7)) " +
+    "WHERE d.status <> 'ok'",
+    [identity.mediaType, identity.tmdbId, String(message || 'failed').slice(0, 300), retryMs]
+  );
+}
+
+/** Stored descriptions of the given identities as Map<'movie:123', text>. */
+export async function tmdbDescriptionsFor(identities) {
+  if (!identities.length) return new Map();
+  const result = await pool.query(
+    'SELECT d.media_type, d.tmdb_id, d.content FROM tmdb_descriptions d ' +
+    'JOIN unnest($1::text[], $2::bigint[]) AS wanted(media_type, tmdb_id) USING (media_type, tmdb_id) ' +
+    "WHERE d.status='ok'",
+    [identities.map((identity) => identity.mediaType), identities.map((identity) => identity.tmdbId)]
+  );
+  return new Map(result.rows.map((row) => [row.media_type + ':' + row.tmdb_id, row.content]));
 }
 
 /** Every stored review of one catalog row; ordering is the caller's job. */

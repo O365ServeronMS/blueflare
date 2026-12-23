@@ -82,6 +82,9 @@ violation in an upsert repeating every cycle.
 | `[worker] tmdb identity promote checked=… assigned=… merged=… blocked=… conflict=…` | promotion (apply only); error: `tmdb identity promotion failed` | `conflict` rising, any failure |
 | `[worker] tmdb season infer mode=… checked=… assigned=… blocked=… reasons=…` | season inference | |
 | `[worker] tmdb lookup corrected=N` | lookup ids fixed from cast matches | |
+| `[worker] tmdb descriptions checked=… tmdb=… ai=… empty=… not_found=… error=… changed=…` | missing descriptions: `tmdb` = TMDB had a Vietnamese one, `ai` = rendered by the model, `changed` = slugs; no line when nothing is due | `error` in every cycle |
+| `[worker] tmdb descriptions ai failed titles=N <reason>` (warn) | the cycle's model call failed; those titles back off | repeated: ChatGPT quota or login in 9router |
+| `[worker] tmdb description failed for <slug>` / `not stored for <slug>` (warn) | one TMDB call / write failed | same slug every time |
 | `[worker] image prewarm selected=… cached=… warmed=… failed=… bytes=… durationMs=…` | steady: `warmed=0`, all `cached`; `declined=`: cache unreadable or disk under `IMAGE_PREWARM_MIN_FREE_BYTES` | `failed` (`errors=`) or `declined` |
 | `[worker] hero trending refreshed candidates=… matched=…` | hourly hero list | `hero trending refresh failed` |
 | `[worker] n8n mode: control server on <host>:<port>` | n8n mode started ([SYNC.md](SYNC.md#who-drives-the-cycle)) | |

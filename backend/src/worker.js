@@ -8,6 +8,7 @@ import {
 import { config } from './config.js';
 import { mapLimit } from './concurrency.js';
 import { syncTmdbReviews } from './tmdbReviewsSync.js';
+import { syncTmdbDescriptions } from './tmdbDescriptionsSync.js';
 import { refreshTmdbCredits } from './tmdbCreditsSync.js';
 import { closeDatabase, configurePool, logPostgresJit, migrate } from './db.js';
 import { revalidateFrontend } from './frontendRevalidation.js';
@@ -919,6 +920,7 @@ const phases = createWorkerPhases({
     'tmdb-identity-promote': promoteIdentities,
     'tmdb-season-infer': inferSeasons,
     'tmdb-lookup-correct': correctLookupIds,
+    'tmdb-descriptions': () => syncTmdbDescriptions({ signal: stopController.signal }),
     'mdblist-backfill': refreshMdblistBackfill,
     'image-prewarm': prewarmHotImages
   }

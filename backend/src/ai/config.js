@@ -104,6 +104,9 @@ export const roleNames = () => [...roles.keys()];
 registerRole('MATCH', { defaultNineRouter: 'oc/deepseek-v4.1-flash-free', defaultOr: 'openrouter/free', timeoutMs: 180000, reasoning: 'medium', paidCap: 1_000_000, ledgerScope: 'tmdb-match' });
 // DEDUPE borrows MATCH's models but not its routes: 9router authored 7 of 624 groups in run 8.
 registerRole('DEDUPE', { modelsFrom: 'MATCH', routes: 'openrouter', timeoutMs: 180000, reasoning: 'medium', paidCap: 1_000_000, ledgerScope: 'catalog-audit' });
+// 'ChatGPT' is a 9router combo on the owner's ChatGPT account, so it counts as paid. No OpenRouter fallback: its
+// text is shown to visitors and never redone, so an outage waits instead of taking any free model's Vietnamese.
+registerRole('DESCRIBE', { defaultNineRouter: 'ChatGPT', routes: '9router', timeoutMs: 120000, reasoning: 'low', paidCap: 100_000 });
 
 // ---- env --------------------------------------------------------------------------------
 

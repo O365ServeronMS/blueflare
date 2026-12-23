@@ -4,7 +4,8 @@ Owns: the AI module (`backend/src/ai/`): call API, roles, routing, fallback, quo
 Not here: what the callers do with answers ([IDENTITY.md](IDENTITY.md)).
 
 Every model call goes through `backend/src/ai/` (root `CLAUDE.md`). Callers today: the TMDB AI match
-(role `MATCH`, `tmdbMatchAi.js`) and the weekly catalog audit (role `DEDUPE`, `catalogAudit.js`).
+(role `MATCH`, `tmdbMatchAi.js`), the weekly catalog audit (role `DEDUPE`, `catalogAudit.js`) and missing
+descriptions (role `DESCRIBE`, `tmdbDescriptionsSync.js`).
 
 ## Calling it
 
@@ -57,7 +58,7 @@ provider is not down.
 
 ## Adding a role
 
-One line in `src/ai/config.js` (example; only `MATCH` and `DEDUPE` are registered):
+One line in `src/ai/config.js` (example; only `MATCH`, `DEDUPE` and `DESCRIBE` are registered):
 
 ```js
 registerRole('POSTER', { vision: true, defaultOr: 'google/gemini-2.5-flash', timeoutMs: 60000 });
@@ -83,6 +84,9 @@ startup warning, and a list naming only it counts as unset. The list only select
 provider with no keys or models is still skipped, and a vision role never gets 9router. `modelsFrom`
 shares models, never routes. MATCH has no `routes` (both); DEDUPE has `routes: 'openrouter'` because
 9router answered almost none of the audit's groups (back to the chain: `AI_ROUTE_DEDUPE=9router,openrouter`).
+DESCRIBE has `routes: '9router'` with the model `ChatGPT`, a 9router combo: the models of the owner's
+ChatGPT account, with a free one among its fallbacks, so it spends that account's quota and counts as paid.
+Its text is public and never redone, so an outage waits instead of taking any free OpenRouter model.
 
 - With `NINEROUTER_API_KEY` (+ `NINEROUTER_BASE_URL`, required with it): 9router first, models from
   `NINEROUTER_MODEL_<ROLE>`, else `NINEROUTER_MODEL_PRIMARY`, else the role default. It is a plain
@@ -111,18 +115,18 @@ Defaults live in `src/ai/config.js` (`AI_DEFAULTS`, roles); `.env.example` mirro
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `AI_ROUTE` / `AI_ROUTE_<ROLE>` | role default (MATCH: both; DEDUPE: `openrouter`) | comma list of `9router|openrouter`, order = order of attempts |
+| `AI_ROUTE` / `AI_ROUTE_<ROLE>` | role default (MATCH: both; DEDUPE: `openrouter`; DESCRIBE: `9router`) | comma list of `9router|openrouter`, order = order of attempts |
 | `NINEROUTER_BASE_URL` | empty | 9router base URL incl. `/v1`; required when `NINEROUTER_API_KEY` is set (startup error otherwise) |
 | `NINEROUTER_API_KEY` | empty | secret, comma list; empty = no 9router route |
-| `NINEROUTER_MODEL_PRIMARY` / `_<ROLE>` | role default (MATCH: `oc/deepseek-v4.1-flash-free`) | `id[:rpm[:rpd]]`, best first |
+| `NINEROUTER_MODEL_PRIMARY` / `_<ROLE>` | role default (MATCH: `oc/deepseek-v4.1-flash-free`; DESCRIBE: `ChatGPT`) | `id[:rpm[:rpd]]`, best first |
 | `OPENROUTER_API_KEY` | empty | secret, comma list; empty = no OpenRouter |
 | `OPENROUTER_MODEL_PRIMARY` / `_<ROLE>` | role default | `id[:rpm[:rpd]]`, best first |
-| `AI_TIMEOUT_MS` / `AI_TIMEOUT_MS_<ROLE>` | role default (60000, MATCH and DEDUPE 180000) | per request |
+| `AI_TIMEOUT_MS` / `AI_TIMEOUT_MS_<ROLE>` | role default (60000, MATCH and DEDUPE 180000, DESCRIBE 120000) | per request |
 | `AI_MAX_TOKENS` | 8192 | completion ceiling when a call names none |
-| `AI_REASONING` / `AI_REASONING_<ROLE>` | role's `reasoning` (MATCH, DEDUPE: `medium`) | `off|low|medium|high`, overrides the caller's `reasoning`; empty = the role's default, `off` = no reasoning; the caller's own `reasoning` applies only to a role without a default. Sent as `reasoning` to OpenRouter, as `reasoning_effort` to 9router |
+| `AI_REASONING` / `AI_REASONING_<ROLE>` | role's `reasoning` (MATCH, DEDUPE: `medium`; DESCRIBE: `low`) | `off|low|medium|high`, overrides the caller's `reasoning`; empty = the role's default, `off` = no reasoning; the caller's own `reasoning` applies only to a role without a default. Sent as `reasoning` to OpenRouter, as `reasoning_effort` to 9router |
 | `AI_RETRIES` | 2 | extra tries of a pair on 429/5xx |
 | `AI_COOLDOWN_MS` | 3600000 | longest park of a key/model |
-| `AI_PAID_DAILY_OUTPUT_TOKENS_<ROLE>` | role's `paidCap` (MATCH, DEDUPE: 1000000) | paid completion tokens per UTC day; 0 = no cap |
+| `AI_PAID_DAILY_OUTPUT_TOKENS_<ROLE>` | role's `paidCap` (MATCH, DEDUPE: 1000000; DESCRIBE: 100000) | paid completion tokens per UTC day; 0 = no cap |
 | `AI_FAKE` | empty | `1` = canned answers, no network |
 
 Old names (`OPENROUTER_API_KEYS`, `OPENROUTER_MATCH_*`, `TMDB_MATCH_AI_TIMEOUT_MS`,

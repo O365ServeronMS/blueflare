@@ -34,7 +34,7 @@ import { mergeRecommendationIds, recommendationSource, combineRecommendationRows
 import { personSlug } from './people.js';
 import { episodeTotalsCompatible, nguoncSeason, slugsAgree } from './duplicateMerge.js';
 import { typeConflict, upsertIdentityView } from './providerIdentity.js';
-import { SUMMARY_MIN_SOURCE_CHARS, VERDICTS } from './reviewSummary.js';
+import { SCORE_MARKS, SUMMARY_MIN_SOURCE_CHARS } from './reviewSummary.js';
 import { DESCRIPTION_MIN_CHARS } from './tmdbDescriptions.js';
 
 async function ensureImageAsset(client, sourceUrl) {
@@ -1163,14 +1163,17 @@ export async function tmdbDescriptionsFor(identities) {
   return new Map(result.rows.map((row) => [row.media_type + ':' + row.tmdb_id, row.content]));
 }
 
-// One 0-100 score per identity: the mean of the scores it has. IMDb is first put on the scale of Rotten
-// Tomatoes' audience, which gives 46% to titles IMDb rates 5.2, 60% at 6.2 and 77% at 7.2 (live catalog, 2026-12-23).
+// A score's place on the verdict scale: 4.5 is halfway through level 4. NULL without a score.
+const verdictPlaceSql = (score, marks) => '(CASE ' + [4, 3, 2, 1, 0].map((step) =>
+  'WHEN ' + score + ' >= ' + marks[step] + ' THEN ' + (step + 1) + ' + (' + score + ' - ' + marks[step] + ')::numeric / ' + (marks[step + 1] - marks[step])
+).join(' ') + ' WHEN ' + score + ' IS NOT NULL THEN 1 END)';
+// IMDb counts for one half, Rotten Tomatoes (critics and audience together) for the other; one side alone decides.
 const VERDICT_SCORE_SQL =
-  '(SELECT avg(score) FROM (VALUES ' +
-  '(CASE WHEN max(t.imdb) IS NOT NULL THEN least(95, greatest(10, max(t.imdb) * 15.5 - 35)) END), ' +
-  '(max(t.critics)::numeric), (max(t.audience)::numeric)) scores(score))';
-const VERDICT_LEVEL_SQL = 'CASE WHEN d.score IS NULL THEN NULL ' +
-  VERDICTS.map(({ min, level }) => 'WHEN d.score >= ' + min + ' THEN ' + level).join(' ') + ' END';
+  '(SELECT avg(place) FROM (VALUES (' + verdictPlaceSql('max(t.imdb)', SCORE_MARKS.imdb) + '), ' +
+  '((SELECT avg(half) FROM (VALUES (' + verdictPlaceSql('max(t.critics)', SCORE_MARKS.critics) + '), (' +
+  verdictPlaceSql('max(t.audience)', SCORE_MARKS.audience) + ')) halves(half)))) places(place))';
+// CASE, because least() skips NULL: a title without a score would become level 5.
+const VERDICT_LEVEL_SQL = 'CASE WHEN d.score IS NOT NULL THEN least(5, floor(d.score))::int END';
 
 /**
  * TMDB identities whose review summary is due, newest titles first, with the reviews the model may read:

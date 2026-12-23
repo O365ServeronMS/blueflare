@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test, { after } from 'node:test';
 
 // Runs only against a throwaway database (TEST_DATABASE_URL, name must contain "test").
@@ -96,15 +97,15 @@ dbTest('candidates: reviews fetched before the identity changed wait for a new f
   assert.deepEqual((await dueIds()).sort(), ['movie:1', 'movie:2', 'movie:3']);
 });
 
-dbTest('verdict level: the mean of the scores there are, IMDb rescaled first', async () => {
+dbTest('verdict level: IMDb 7.0, critics 80 and audience 75 start level 4; IMDb weighs as much as both Rotten Tomatoes scores', async () => {
   await reset();
   const cases = [
-    [{ imdb: 8.6, critics: 94, audience: 96 }, 5], // 95, 94, 96
-    [{ imdb: 6.8, critics: 95, audience: 87 }, 4], // 70.4, 95, 87
-    [{ imdb: '6.5' }, 3], // 65.75
-    [{ imdb: 2.1, critics: 39, audience: 69 }, 2], // 10, 39, 69
-    [{ critics: 37, audience: 38 }, 1],
-    [{ audience: 88 }, 5],
+    [{ imdb: 7 }, 4], [{ imdb: '6.9' }, 3], [{ imdb: 8 }, 5], [{ imdb: 10 }, 5], [{ imdb: 4.9 }, 1], [{ imdb: 0.5 }, 1],
+    [{ critics: 80 }, 4], [{ critics: 79 }, 3], [{ audience: 75 }, 4], [{ audience: 74 }, 3], [{ critics: 100, audience: 100 }, 5],
+    [{ imdb: 7, critics: 80, audience: 75 }, 4],
+    [{ imdb: 7.2, critics: 64, audience: 61 }, 3], // 4.2 and 3.3
+    [{ imdb: 6.4, critics: 92, audience: 82 }, 4], // 3.4 and 4.6
+    [{ imdb: 2.1, critics: 39, audience: 69 }, 2], // 1.3 and 2.9
     [{ imdb: 0, critics: 0 }, null],
     [{ imdb: 'N/A' }, null]
   ];
@@ -145,4 +146,15 @@ dbTest('records: a stored summary is redone only for a new level or twice the re
   await repo.recordReviewSummary(identity(1), { ...SUMMARY, knowBefore: null, level: null, reviewCount: 2 });
   assert.deepEqual([(await row(1)).failures, (await row(1)).review_count, (await row(1)).level], [0, 2, null]);
   assert.deepEqual((await views.buildMovie('revsum-kept')).movie.reviewSummary, { level: null, label: null, ...SUMMARY, knowBefore: null });
+});
+
+dbTest('migration 045 makes every stored summary due again and keeps its text', async () => {
+  await reset();
+  const { pool, repo, views } = await setup();
+  await add('again', { id: 1, audience: 80 });
+  await repo.recordReviewSummary(identity(1), { ...SUMMARY, level: 4, reviewCount: 1 }, { refreshMs: 3600000 });
+  assert.deepEqual(await dueIds(), []);
+  await pool.query(await readFile(new URL('../migrations/045_requeue_review_summaries.sql', import.meta.url), 'utf8'));
+  assert.deepEqual(await dueIds(), ['movie:1']);
+  assert.equal((await views.buildMovie('revsum-again')).movie.reviewSummary.why, SUMMARY.why);
 });

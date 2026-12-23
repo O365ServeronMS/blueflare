@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createAi } from '../src/ai/index.js';
 import { readAiConfig, rolePaidCap, roleRoutes } from '../src/ai/config.js';
 import {
-  acceptReviewSummaries, clipReview, pickReviews, reviewSummaryMessages, SUMMARY_LIMITS, VERDICTS, verdictLabel
+  acceptReviewSummaries, clipReview, opposingLead, pickReviews, reviewSummaryMessages, SCORE_MARKS, SUMMARY_LIMITS, VERDICTS, verdictLabel
 } from '../src/reviewSummary.js';
 import { syncReviewSummaries } from '../src/reviewSummarySync.js';
 
@@ -17,10 +17,13 @@ const entry = (reviews = 2, extra = {}) => ({
 });
 const answer = (id, extra = {}) => ({ id, why: WHY, yes: ['thích hài đen'], no: ['cần nhịp nhanh'], know: 'Mở đầu chậm.', ...extra });
 
-test('verdicts: five levels, best first, the lowest open-ended', () => {
+test('verdicts: five levels, best first; every score has a rising mark for each level and its end', () => {
   assert.deepEqual(VERDICTS.map((verdict) => verdict.level), [5, 4, 3, 2, 1]);
-  assert.ok(VERDICTS.every((verdict, index) => index === 0 || verdict.min < VERDICTS[index - 1].min));
-  assert.equal(VERDICTS.at(-1).min, 0);
+  for (const marks of Object.values(SCORE_MARKS)) {
+    assert.equal(marks.length, VERDICTS.length + 1);
+    assert.ok(marks.every((mark, index) => index === 0 || mark > marks[index - 1]));
+  }
+  assert.deepEqual([SCORE_MARKS.imdb[3], verdictLabel(4)], [7, 'Đáng xem']);
   assert.equal(verdictLabel(5), 'Rất đáng xem');
   assert.equal(verdictLabel(null), null);
 });
@@ -58,6 +61,31 @@ test('messages: English rules with the limits, compact data without empty fields
     { id: 1, title: 'Phim A', original: 'Film A', year: 2026, genres: 'Hài', verdict: 'Đáng xem', thin: true, reviews: ['only one'] },
     { id: 2, title: 'Phim A', reviews: ['7/10: text 0', '7/10: text 1'] }
   ] });
+});
+
+test('opposingLead: only when every review is rated and contradicts the level', () => {
+  const lead = (level, ...ratings) => opposingLead({ level, reviews: ratings.map((rating) => ({ rating, text: 'x' })) });
+  assert.equal(lead(5, 5), 'Điểm chung rất cao, nhưng ');
+  assert.equal(lead(4, 2, 5), 'Điểm chung cao, nhưng ');
+  assert.equal(lead(2, 7), 'Điểm chung thấp, dù ');
+  assert.equal(lead(1, 10, 7), 'Điểm chung rất thấp, dù ');
+  for (const args of [[5, 5, 6], [1, 7, 6], [3, 1], [3, 10], [null, 1], [null, 9], [5, null], [4, 2, null]]) assert.equal(lead(...args), undefined, String(args));
+  const [title] = JSON.parse(reviewSummaryMessages([entry(1, { level: 1 })])[1].content).titles;
+  assert.equal(title.lead, 'Điểm chung rất thấp, dù');
+});
+
+test('accept: after a lead "why" continues it, and never stands against the label', () => {
+  const low = entry(1, { level: 1 });
+  const why = (value, target = low) => acceptReviewSummaries([answer(1, { why: value }), answer(2)], [target, entry()]).get(0)?.why;
+  const full = 'Điểm chung rất thấp, dù có người khen không khí rình rập và diễn xuất.';
+  assert.equal(why('Có người khen không khí rình rập và diễn xuất'), full);
+  assert.equal(why('Điểm chung rất thấp, dù có người khen không khí rình rập và diễn xuất.'), full, 'a repeated lead is said once');
+  assert.equal(why('Phim được khen căng thẳng, diễn xuất ổn.'), undefined);
+  assert.equal(why('có người khen ' + 'đ'.repeat(SUMMARY_LIMITS.why)), undefined);
+  assert.equal(why(WHY, entry(1, { level: 4 })), WHY, 'no lead when they agree');
+  const disliked = entry(1, { level: 4, reviews: [{ rating: 2, text: 'x' }] });
+  const only = acceptReviewSummaries([answer(1, { why: 'có người chê nhịp kể lê thê, gượng gạo', yes: [] })], [disliked]).get(0);
+  assert.deepEqual([only.why, only.watchIf], ['Điểm chung cao, nhưng có người chê nhịp kể lê thê, gượng gạo.', []]);
 });
 
 test('accept: cleans phrases, enforces the limits and drops repeats', () => {

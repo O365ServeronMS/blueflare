@@ -168,15 +168,17 @@ Each needs `TMDB_API_KEY` (and `TMDB_ENABLED`) or MDBList keys and is skipped wh
 - **Review summaries** (`reviewSummarySync.js`; rules and prompt in `reviewSummary.js`): "Có nên xem?" on the
   detail page. One model call a cycle (role `REVIEW`) for `REVIEW_SUMMARY_LIMIT` identities, newest year first,
   so new titles go ahead of the backlog; 150 s budget, because the pass holds `catalogLock`.
-  - The verdict level is computed, never chosen by the model: the mean of the IMDb (rescaled) and Rotten
-    Tomatoes critics and audience scores there are, cut at `VERDICTS`. No score, no label. TMDB reviewers' own
-    ratings do not count: a title at IMDb 2.1 averages 8.7 among them.
+  - The verdict level is computed, never chosen by the model. Each score is placed on the scale of `SCORE_MARKS`
+    ("Đáng xem" starts at IMDb 7.0, critics 80%, audience 75%); IMDb counts for one half, Rotten Tomatoes for the
+    other. No score, no label. TMDB reviewers' own ratings do not count: a title at IMDb 2.1 averages 8.7 among them.
+  - When every review read is rated and contradicts the level, the code opens the sentence ("Điểm chung rất thấp, dù …",
+    `opposingLead`) and the model only finishes it, so the text never argues against its label.
   - Input per title: the 3 best-scored reviews and the 2 lowest-rated of the rest, sharing 3 500 characters.
     Not used: reviews flagged as spoilers, reviews fetched before the row's identity last changed. Titles with
     under 300 characters left get no summary. Output is limited in the prompt and checked again (`SUMMARY_LIMITS`).
   - Table `movie_review_summaries` (044), keyed by identity. After `REVIEW_SUMMARY_REFRESH_MS` a summary is redone
     only if the level changed or the reviews at least doubled; a failure waits `REVIEW_SUMMARY_RETRY_MS`,
-    doubling, and keeps the stored text. Delete the row to redo one.
+    doubling, and keeps the stored text. To redo rows, set `review_count=0, next_retry_at=now()` (as 045 did).
 - Cast-verified match, AI match, promotion, season inference: [IDENTITY.md](IDENTITY.md).
 
 ## Invalidation

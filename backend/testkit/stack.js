@@ -317,8 +317,7 @@ export function apiEnv({ databaseUrl, redisUrl, port, imageCacheDir, fake = null
     ALLOWED_ORIGINS: 'http://localhost:3000',
     // AI: no key, no base URL, so src/ai has no route and makes no call.
     NINEROUTER_BASE_URL: '',
-    NINEROUTER_API_KEY: '',
-    OPENROUTER_API_KEY: ''
+    NINEROUTER_API_KEY: ''
   };
 }
 

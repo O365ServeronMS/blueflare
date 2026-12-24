@@ -1,7 +1,6 @@
 import { AI_DEFAULTS, readAiConfig, getRole, roleRoutes, roleTimeoutMs, rolePaidCap, roleReasoning } from './config.js';
 import {
-  checkSchema, classifyRateLimit, contentText, extractJson, isFree, keyFingerprint, nextUtcMidnight, scopedFingerprint,
-  sniffImageType, usageOf
+  checkSchema, classifyRateLimit, contentText, extractJson, keyFingerprint, nextUtcMidnight, scopedFingerprint, usageOf
 } from './util.js';
 
 /**
@@ -9,12 +8,10 @@ import {
  * `json(role, messages, options)`; HTTP, keys, model order, fallback, retries, quota and
  * response_format negotiation all live here.
  *
- * Order of attempts: 9router x its models, then OpenRouter x its models (see
- * config.js roleRoutes); inside a model, keys in order. A pair moves aside on 401/402,
- * 408/429/5xx (after AI_RETRIES tries), network error, timeout, empty answer, broken JSON,
- * schema failure, or an image it cannot read. OpenRouter-only body fields (usage, reasoning)
- * and headers go to OpenRouter only. Keys travel only in the Authorization
- * header: never in a URL, error, attempt or log line.
+ * Order of attempts: the role's models on 9router (config.js roleRoutes); inside a model, keys in
+ * order. A pair moves aside on 401/402, 408/429/5xx (after AI_RETRIES tries), network error, timeout,
+ * empty answer, broken JSON or schema failure. Keys travel only in the Authorization header: never in
+ * a URL, error, attempt or log line.
  */
 
 const FORMATS = ['json_schema', 'json_object', 'none'];
@@ -26,7 +23,6 @@ const RETRY_BASE_MS = 500;
 const JSON_INSTRUCTION = 'Answer with a single valid JSON value only: no markdown, no code fences, no commentary.';
 const MODEL_GONE = /not a valid model|no endpoints|model[^.]{0,40}(not found|does not exist|not exist|unknown)|unknown model|not supported|unsupported model/i;
 const PARAMS_REJECTED = /requested parameters|response_format|json_schema|json_object|structured output/i;
-const IMAGE_REJECTED = /image|vision|multimodal|modalit/i;
 
 /** The only error the AI module throws for a failed call. `attempts`: [{ provider, model, reason }]. */
 export class AiError extends Error {
@@ -43,36 +39,22 @@ export class AiError extends Error {
   }
 }
 
-/** Content part for an image: `{ type: 'image_url', image_url: { url: 'data:<mime>;base64,...' } }`. */
-export function imagePart(bytes, mime) {
-  const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-  const type = mime ?? sniffImageType(buffer);
-  if (!type) throw new TypeError('imagePart: unknown image type, pass the MIME type');
-  return { type: 'image_url', image_url: { url: 'data:' + type + ';base64,' + buffer.toString('base64') } };
-}
+const EFFORTS = ['low', 'medium', 'high'];
 
-const hasImages = (messages) => messages.some((m) => Array.isArray(m?.content) && m.content.some((part) => part?.type === 'image_url'));
-
-/** `reasoning` option -> OpenRouter body field. 'off' | 'low' | 'medium' | 'high' | { maxTokens }. */
-function reasoningField(reasoning) {
-  if (reasoning == null) return undefined;
-  if (reasoning === 'off') return { enabled: false };
-  if (['low', 'medium', 'high'].includes(reasoning)) return { effort: reasoning };
-  if (typeof reasoning === 'object' && Number.isFinite(Number(reasoning.maxTokens))) {
-    const n = Math.floor(Number(reasoning.maxTokens));
-    return n > 0 ? { max_tokens: n } : { enabled: false };
-  }
+/** `reasoning` option -> OpenAI-style `reasoning_effort`; 'off' and { maxTokens } have no such field and send none. */
+function reasoningEffort(reasoning) {
+  if (EFFORTS.includes(reasoning)) return reasoning;
+  if (reasoning == null || reasoning === 'off' || Number.isFinite(Number(reasoning.maxTokens))) return undefined;
   throw new TypeError("reasoning must be 'off', 'low', 'medium', 'high' or { maxTokens }");
 }
 
-/** Rough prompt size in tokens from the text parts (images are not counted). */
+/** Rough prompt size in tokens. */
 const estimateTokens = (messages) => Math.ceil(messages.reduce((sum, m) => sum + contentText(m.content).length, 0) / 3) + 300;
 
 /** Transport for AI_FAKE=1 and tests: JSON calls get `{"fake":true}`, text calls echo the last user message. */
 export function fakeTransport() {
   return async (url, init = {}) => {
     const reply = (status, body) => ({ ok: status < 400, status, headers: { get: () => null }, text: async () => JSON.stringify(body) });
-    if (!init.body) return reply(200, { data: [] });
     const body = JSON.parse(init.body);
     const wantsJson = Boolean(body.response_format) || body.messages.some((m) => m.role === 'system' && contentText(m.content).includes(JSON_INSTRUCTION));
     const user = [...body.messages].reverse().find((m) => m.role === 'user');
@@ -81,7 +63,7 @@ export function fakeTransport() {
   };
 }
 
-const FAKE_ROUTE = Object.freeze({ provider: { name: 'fake', baseUrl: 'http://fake.invalid', keys: ['fake'], openrouter: false }, models: [{ id: 'fake', rpm: 0 }] });
+const FAKE_ROUTE = Object.freeze({ provider: { name: 'fake', baseUrl: 'http://fake.invalid', keys: ['fake'] }, models: [{ id: 'fake', rpm: 0 }] });
 
 /**
  * Options: `config` (readAiConfig result) or `env`; `transport` (fetch-like); `ledger`
@@ -97,7 +79,7 @@ export function createAi(options = {}) {
   const retryBaseMs = options.retryBaseMs ?? RETRY_BASE_MS;
   const ledger = options.ledger ?? null;
   const listeners = new Set(options.onCall ? [options.onCall] : []);
-  const state = { keys: new Map(), models: new Map(), pairs: new Map(), formats: new Map(), noVision: new Set(), catalogs: new Map() };
+  const state = { keys: new Map(), models: new Map(), pairs: new Map(), formats: new Map() };
   const keyCache = new Map();
 
   const routesFor = (role) => {
@@ -134,34 +116,17 @@ export function createAi(options = {}) {
   };
   const ledgerId = (key, role) => scopedFingerprint(key.value, role.ledgerScope);
 
-  /** Completion tokens of non-`:free` models today, over every route and key of the role. */
+  /** Completion tokens of the role today, over its models and keys. */
   const paidTokensToday = (roleName, t = now()) => {
     if (!ledger) return 0;
     const role = getRole(roleName);
     let used = 0;
     for (const route of routesFor(role)) {
       for (const key of keysOf(route.provider)) {
-        for (const model of route.models) if (!isFree(model.id)) used += ledger.snapshot(ledgerId(key, role), model.id, t).outputTokens;
+        for (const model of route.models) used += ledger.snapshot(ledgerId(key, role), model.id, t).outputTokens;
       }
     }
     return used;
-  };
-
-  /** OpenRouter's catalog says which models take images; fetched once per provider, a failure is ignored. */
-  const loadCatalog = async (provider) => {
-    if (!provider.openrouter || state.catalogs.has(provider.name)) return;
-    state.catalogs.set(provider.name, true);
-    try {
-      const response = await (transport ?? globalThis.fetch)(provider.baseUrl + '/models', {
-        method: 'GET', headers: { authorization: 'Bearer ' + keysOf(provider)[0].value }, signal: AbortSignal.timeout(15000)
-      });
-      if (!response.ok) return;
-      const json = JSON.parse(await response.text());
-      for (const model of Array.isArray(json?.data) ? json.data : []) {
-        const inputs = model?.architecture?.input_modalities;
-        if (typeof model?.id === 'string' && Array.isArray(inputs) && !inputs.includes('image')) state.noVision.add(provider.name + '|' + model.id);
-      }
-    } catch { /* unknown capability: the model will say so with a 400 */ }
   };
 
   const emit = (record) => {
@@ -170,7 +135,7 @@ export function createAi(options = {}) {
     }
   };
 
-  function requestBody(provider, model, messages, opts, format, schema, maxTokens) {
+  function requestBody(model, messages, opts, format, schema, maxTokens) {
     let msgs = messages;
     if (format) {
       const instruction = JSON_INSTRUCTION + (format === 'none' && schema ? '\nThe JSON must match this JSON schema: ' + JSON.stringify(schema) : '');
@@ -181,32 +146,16 @@ export function createAi(options = {}) {
     const body = { model: model.id, messages: msgs, temperature: opts.temperature ?? 0, max_tokens: maxTokens };
     if (format === 'json_schema') body.response_format = { type: 'json_schema', json_schema: { name: 'answer', schema } };
     if (format === 'json_object') body.response_format = { type: 'json_object' };
-    if (provider.openrouter) {
-      body.usage = { include: true };
-      const reasoning = reasoningField(opts.reasoning);
-      if (reasoning) body.reasoning = reasoning;
-    } else if (['low', 'medium', 'high'].includes(opts.reasoning)) {
-      body.reasoning_effort = opts.reasoning; // OpenAI-style field; providers that do not know it ignore it
-    }
+    const effort = reasoningEffort(opts.reasoning);
+    if (effort) body.reasoning_effort = effort; // a provider that does not know the field ignores it
     return body;
-  }
-
-  function headersFor(provider, key) {
-    const headers = { 'content-type': 'application/json', authorization: 'Bearer ' + key.value };
-    if (provider.openrouter) {
-      headers['http-referer'] = 'https://phim.bluesia.net';
-      headers['x-title'] = 'FilmBluesia';
-    }
-    return headers;
   }
 
   async function run(roleName, messages, opts, mode) {
     const role = getRole(roleName);
     if (!Array.isArray(messages) || !messages.length) throw new TypeError('messages must be a non-empty array');
     opts = { ...opts, reasoning: roleReasoning(cfg, role.name) ?? opts.reasoning };
-    reasoningField(opts.reasoning); // validate up front
-    const images = hasImages(messages);
-    if (images && !role.vision) throw new TypeError('AI role ' + role.name + ' does not take images (registerRole with vision: true)');
+    reasoningEffort(opts.reasoning); // validate up front
     let routes = routesFor(role);
     if (opts.only) {
       routes = routes
@@ -216,7 +165,6 @@ export function createAi(options = {}) {
     }
     if (!routes.length) throw new AiError('ai ' + role.name + ': no provider configured (keys + models)', { kind: 'unavailable', retryAfterMs: cfg.cooldownMs, role: role.name });
     await ledger?.ready();
-    if (images) for (const route of routes) await loadCatalog(route.provider);
 
     const timeoutMs = opts.timeoutMs ?? roleTimeoutMs(cfg, role.name);
     const maxTokens = opts.maxTokens ?? role.maxTokens ?? cfg.maxTokens;
@@ -241,13 +189,13 @@ export function createAi(options = {}) {
       const eligibleAt = [];
       let chosen = null;
       let pause = null;
-      const paidSpent = paidCap != null && paidTokensToday(role.name, t) >= paidCap; // paid models sit out the UTC day; `:free` ones carry on
+      const paidSpent = paidCap != null && paidTokensToday(role.name, t) >= paidCap; // the role sits out the UTC day
       for (const route of routes) {
         const usable = [];
         for (const model of route.models) {
           const mid = route.provider.name + '|' + model.id;
-          if (refused.has(mid) || (images && state.noVision.has(mid))) continue;
-          if (paidSpent && !isFree(model.id)) { eligibleAt.push(nextUtcMidnight(t)); continue; }
+          if (refused.has(mid)) continue;
+          if (paidSpent) { eligibleAt.push(nextUtcMidnight(t)); continue; }
           for (const key of keysOf(route.provider)) {
             const pid = mid + '|' + key.fingerprint;
             if (skipped.has(pid)) continue;
@@ -279,8 +227,7 @@ export function createAi(options = {}) {
       if (model.rpm) pair.nextAt = t + Math.ceil(60000 / model.rpm) + SPACING_MARGIN_MS;
       const formatIndex = mode === 'json' ? Math.max(opts.schema ? 0 : 1, state.formats.get(mid) ?? 0) : -1;
       const format = formatIndex >= 0 ? FORMATS[formatIndex] : null;
-      const chatBody = requestBody(provider, model, messages, opts, format, opts.schema, maxTokens);
-      const body = chatBody;
+      const body = requestBody(model, messages, opts, format, opts.schema, maxTokens);
       const handle = ledger ? await ledger.begin(ledgerId(key, role), model.id, est, t) : null;
       const started = now();
 
@@ -292,7 +239,7 @@ export function createAi(options = {}) {
       let networkReason = null;
       try {
         const signal = opts.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), opts.signal]) : AbortSignal.timeout(timeoutMs);
-        const response = await (transport ?? globalThis.fetch)(provider.baseUrl + '/chat/completions', { method: 'POST', headers: headersFor(provider, key), body: JSON.stringify(body), signal });
+        const response = await (transport ?? globalThis.fetch)(provider.baseUrl + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key.value }, body: JSON.stringify(body), signal });
         status = response.status;
         headers = response.headers;
         raw = await response.text().catch(() => '');
@@ -349,15 +296,11 @@ export function createAi(options = {}) {
       } else if (status === 403) {
         reason = 'refused: http 403'; refused.add(mid); contentSeen = true;
       } else if ([400, 404, 422].includes(status) && body.response_format && PARAMS_REJECTED.test(raw)) {
-        // e.g. OpenRouter 404 "No endpoints found that can handle the requested parameters".
         reason = 'http ' + status + ' (' + format + ' not supported)';
         state.formats.set(mid, formatIndex + 1);
-      } else if ([400, 422].includes(status) && body.response_format && !MODEL_GONE.test(raw) && !(images && IMAGE_REJECTED.test(raw))) {
+      } else if ([400, 422].includes(status) && body.response_format && !MODEL_GONE.test(raw)) {
         reason = 'http ' + status + ' (' + format + ' rejected)';
         state.formats.set(mid, formatIndex + 1);
-      } else if (status === 400 && images && IMAGE_REJECTED.test(raw)) {
-        reason = 'http 400 (cannot read images)';
-        state.noVision.add(mid);
       } else if (status === 404 || (status === 400 && MODEL_GONE.test(raw))) {
         reason = 'http ' + status + ' (model unavailable)';
         announce(modelState(mid), now() + cfg.cooldownMs, provider.name + ' model ' + model.id + ' unavailable (HTTP ' + status + ')');
@@ -368,13 +311,6 @@ export function createAi(options = {}) {
         if (!daily && tries < cfg.retries && (delayMs ?? 0) <= MAX_RETRY_DELAY_MS) {
           retried.set(pid, tries + 1);
           pair.nextAt = Math.max(pair.nextAt, now() + (delayMs ?? retryBaseMs * 2 ** tries));
-        } else if (daily && provider.openrouter && isFree(model.id)) {
-          // OpenRouter's free-tier day belongs to the account: every `:free` model of this key is done.
-          const at = delayMs != null ? now() + delayMs : nextUtcMidnight(now());
-          for (const route of routes) {
-            if (route.provider !== provider) continue;
-            for (const other of route.models) if (isFree(other.id)) announce(pairState(provider.name + '|' + other.id + '|' + key.fingerprint), at, provider.name + ' ' + key.name + ' model ' + other.id + ' free-tier daily limit reached');
-          }
         } else {
           const at = daily && delayMs == null ? nextUtcMidnight(now()) : now() + clamp(delayMs ?? UNKNOWN_429_COOLDOWN_MS);
           announce(pair, at, provider.name + ' ' + key.name + ' model ' + model.id + ' rate limited');
@@ -410,7 +346,7 @@ export function createAi(options = {}) {
 
   return {
     config: cfg,
-    /** Text answer. Options: maxTokens, timeoutMs, temperature (0), reasoning ('off'|'low'|'medium'|'high'|{maxTokens}, OpenRouter only), accept(text) -> value, estTokens, signal, only {provider, model}. */
+    /** Text answer. Options: maxTokens, timeoutMs, temperature (0), reasoning ('off'|'low'|'medium'|'high'|{maxTokens}), accept(text) -> value, estTokens, signal, only {provider, model}. */
     chat: (role, messages, opts = {}) => run(role, messages, opts, 'text'),
     /** Parsed JSON answer in `data` (and `value`). Same options plus `schema` (checked; sent as json_schema where supported). */
     json: (role, messages, opts = {}) => run(role, messages, opts, 'json'),

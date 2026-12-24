@@ -24,6 +24,10 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const VIETNAM_OFFSET_MS = 7 * HOUR_MS;
 const MAX_FAILED_TRIES = 3;
+// Every AI role shares one 9router quota, with no second provider. When it is out the run waits here: a 'partial'
+// run finishes the slot, so the groups left would wait a week.
+const AI_WAIT_MAX_MS = 6 * HOUR_MS; // per run; longer than ChatGPT's 5-hour quota window
+const MAX_PACK_TIMEOUTS = 3; // a pack that keeps timing out is given up, not the run
 
 // ---- schedule ------------------------------------------------------------------------------
 
@@ -235,8 +239,9 @@ export async function runCatalogAudit(deps = {}) {
   const log = deps.log ?? ((message) => console.log(message));
   const warn = deps.warn ?? ((message) => console.warn(message));
   const lock = deps.lock ?? catalogLock;
+  const sleep = deps.sleep ?? waitFor;
   const runId = await startRun(db, mode);
-  const summary = { mode, counts: null, groups: 0, modelGroups: 0, requests: 0, statuses: {}, actions: {}, gates: {}, model: null, stopped: null, refusedPacks: 0, failedPacks: 0,
+  const summary = { mode, counts: null, groups: 0, modelGroups: 0, requests: 0, statuses: {}, actions: {}, gates: {}, model: null, stopped: null, refusedPacks: 0, failedPacks: 0, aiWaitMs: 0,
     memoryMode: 'off', memorySkipped: 0, memoryWouldSkip: 0, memoryWouldSkipApplied: 0, memoryRemembered: 0 };
   const memoryMode = ['dry-run', 'apply'].includes(settings.catalogAuditMemoryMode) ? settings.catalogAuditMemoryMode : 'off';
   const memoryDays = Math.max(1, Math.floor(settings.catalogAuditMemoryDays ?? 28));
@@ -252,6 +257,25 @@ export async function runCatalogAudit(deps = {}) {
   };
   const changed = new Set();
   let applied = 0;
+  // One pack, waiting out an unavailable model.
+  const propose = async (ai, pack) => {
+    for (let timeouts = 0; ;) {
+      try {
+        return await proposeBatch(ai, pack, { signal: deps.signal });
+      } catch (error) {
+        if (!(error instanceof AiError) || error.kind !== 'unavailable' || isStopping()) throw error;
+        if (error.attempts.some((a) => a.reason === 'timeout') && ++timeouts >= MAX_PACK_TIMEOUTS) {
+          throw new AiError(error.message, { kind: 'failed', attempts: error.attempts, role: error.role });
+        }
+        const ms = Math.max(1000, error.retryAfterMs ?? 60000);
+        if (summary.aiWaitMs + ms > AI_WAIT_MAX_MS) throw error;
+        summary.aiWaitMs += ms;
+        log('[worker] catalog audit run=' + runId + ' waiting ' + Math.ceil(ms / 1000) + 's for the model: ' + String(error.message).slice(0, 200));
+        await sleep(ms, deps.signal);
+        if (isStopping()) throw error;
+      }
+    }
+  };
   try {
     const startedAt = Date.now();
     const catalog = await loadCatalog(db, { isStopping });
@@ -287,7 +311,7 @@ export async function runCatalogAudit(deps = {}) {
       for (const pack of packGroups(shaped, { maxGroups: settings.catalogAuditBatch, maxTokens: settings.catalogAuditBatchTokens })) {
         if (isStopping()) { summary.stopped = 'stopping'; break; }
         try {
-          const { proposals: answer, model } = await proposeBatch(ai, pack, { signal: deps.signal });
+          const { proposals: answer, model } = await propose(ai, pack);
           summary.requests += 1;
           summary.model = model;
           failedRun = 0;
@@ -302,7 +326,7 @@ export async function runCatalogAudit(deps = {}) {
           }
         } catch (error) {
           if (error instanceof AiError && error.kind === 'content') { summary.refusedPacks += 1; failedRun = 0; continue; }
-          if (error instanceof AiError && error.kind === 'unavailable') { summary.stopped = 'ai-unavailable'; break; }
+          if (error instanceof AiError && error.kind === 'unavailable') { summary.stopped = isStopping() ? 'stopping' : 'ai-unavailable'; break; }
           if (error instanceof AiError && error.kind === 'failed') {
             summary.failedPacks += 1;
             warn('[worker] catalog audit run=' + runId + ' pack failed: ' + String(error.message).slice(0, 200));
@@ -381,7 +405,7 @@ export async function runCatalogAudit(deps = {}) {
     await db.query('UPDATE catalog_audit_runs SET status=$2, finished_at=now(), groups=$3, summary=$4::jsonb, error=$5 WHERE id=$1',
       [runId, status, summary.groups, JSON.stringify(summary), status === 'failed' ? 'interrupted' : null]);
     log('[worker] catalog audit run=' + runId + ' ' + status + ' statuses=' + JSON.stringify(summary.statuses) +
-      ' requests=' + summary.requests + (summary.refusedPacks || summary.failedPacks ? ' refusedPacks=' + summary.refusedPacks + ' failedPacks=' + summary.failedPacks : '') + (summary.stopped ? ' stopped=' + summary.stopped : '') +
+      ' requests=' + summary.requests + (summary.refusedPacks || summary.failedPacks ? ' refusedPacks=' + summary.refusedPacks + ' failedPacks=' + summary.failedPacks : '') + (summary.aiWaitMs ? ' aiWaitMs=' + summary.aiWaitMs : '') + (summary.stopped ? ' stopped=' + summary.stopped : '') +
       (memoryMode !== 'off' ? ' memory=' + memoryMode + ' memorySkipped=' + summary.memorySkipped + ' memoryWouldSkip=' + summary.memoryWouldSkip +
         ' memoryWouldSkipApplied=' + summary.memoryWouldSkipApplied + ' memoryRemembered=' + summary.memoryRemembered : ''));
     return { runId, status, summary };

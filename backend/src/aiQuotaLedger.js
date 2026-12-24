@@ -1,4 +1,4 @@
-/** Calendar day (YYYY-MM-DD) in UTC: the unit OpenRouter resets its daily limits in. */
+/** Calendar day (YYYY-MM-DD) in UTC: the day every quota and cap here is counted over. */
 export const utcDay = (ts) => new Date(ts).toISOString().slice(0, 10);
 /** Next 00:00 UTC strictly after `ts`. */
 export const nextUtcMidnight = (ts) => Math.floor(ts / 86400000) * 86400000 + 86400000;
@@ -6,7 +6,7 @@ export const nextUtcMidnight = (ts) => Math.floor(ts / 86400000) * 86400000 + 86
 /**
  * Persistent view of the per-day limits per API key + model.
  *
- *  - RPD: requests counted per UTC day (the day OpenRouter resets its limits on). A request counts the
+ *  - RPD: requests counted per UTC day. A request counts the
  *    moment it is started and stays counted when it fails or times out: the provider may have
  *    charged it, and being wrong in that direction only costs a few requests.
  *  - RPM: spacing from the persisted `lastRequestAt`, so a restart does not burst.

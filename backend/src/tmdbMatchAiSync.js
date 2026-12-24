@@ -10,7 +10,7 @@ import {
 } from './tmdbMatchAi.js';
 
 /**
- * Worker pass: rank real TMDB candidates with an OpenRouter model, let the independent gate
+ * Worker pass: rank real TMDB candidates with a model, let the independent gate
  * (decideAiMatch) decide, record every verdict in tmdb_match_ai_runs, and in
  * `apply` mode hand verified picks to assignTmdbIdentity. Never on a request path.
  *

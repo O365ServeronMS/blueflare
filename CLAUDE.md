@@ -126,12 +126,12 @@ an LLM over HTTP, reads AI env or implements fallback ([AI.md](backend/AI.md)).
 
 PostgreSQL is the only irreplaceable state ([every store](backend/ARCHITECTURE.md#data-stores)). The `backup` service and the rebuild
 runbook: [OPERATIONS.md](backend/OPERATIONS.md#backup-and-restore). Third-party keys (`TMDB_API_KEY`,
-`OPENROUTER_API_KEY`, `MDBLIST_API_KEYS`) cannot be regenerated; keep a copy off the machine.
+`MDBLIST_API_KEYS`) cannot be regenerated; keep a copy off the machine.
 
 ## Environment keys
 
 `backend/.env.example` is the only env catalogue. A live `KEY=value` line must exist in the stack
-`.env` (secrets, hosts, `POSTGRES_VOLUME`, `ADMIN_EMAILS`, the MATCH models, four identity `*_MODE`;
+`.env` (secrets, hosts, `POSTGRES_VOLUME`, `ADMIN_EMAILS`, four identity `*_MODE`;
 `infra/scripts/apply-env.sh` fails the deploy otherwise); a `# KEY=value` line is a knob at its code
 default, kept out of `.env` unless changed. A new key is live only when the code has no safe default; a secret
 only a non-default mode needs (`WORKER_CONTROL_TOKEN`, for `WORKER_ORCHESTRATOR=n8n`) stays commented.

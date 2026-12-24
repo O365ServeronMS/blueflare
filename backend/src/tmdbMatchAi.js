@@ -2,7 +2,7 @@ import { castOverlap, actorKeys, seasonOf, tmdbEndpointFor } from './tmdbMatch.j
 import { fetchTmdb } from './tmdb.js';
 
 /**
- * "An LLM (OpenRouter) ranks real TMDB candidates, an independent gate decides".
+ * "An LLM ranks real TMDB candidates, an independent gate decides".
  *
  * The model only chooses among candidates that TMDB itself returned; its choice
  * is never trusted on its own. `decideAiMatch` re-derives the evidence from the
@@ -312,7 +312,7 @@ export async function collectAiCandidates(inputRow, client, options = {}) {
   return { queries, candidates };
 }
 
-// ---- LLM ranking (OpenRouter) ------------------------------------------------------------
+// ---- LLM ranking -------------------------------------------------------------------------
 
 export const RANK_SYSTEM_PROMPT = [
   'You match entries of a Vietnamese streaming catalog to the correct TheMovieDB (TMDB) entry.',
@@ -372,7 +372,7 @@ export function buildRankPrompt(entries) {
 /**
  * Messages and call options of one ranking request. `thinkingBudget` (tokens, > 0) lets the model
  * reason before answering; those tokens count as output, so the ceiling grows with it and with the
- * number of entries. 0 asks the provider to skip reasoning (OpenRouter only; see backend/AI.md).
+ * number of entries. 0 asks for no reasoning. A level set for the role wins over both (backend/AI.md).
  */
 export function rankRequest(entries, options = {}) {
   const thinking = Number(options.thinkingBudget) > 0 ? Math.floor(Number(options.thinkingBudget)) : 0;

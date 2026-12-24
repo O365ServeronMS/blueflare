@@ -120,7 +120,7 @@ test('rankBatch: one MATCH call; fences, <think> and {results} are accepted, a b
   const answers = { 'm/bad': 'nope', 'm/good': '<think>hmm</think>\n```json\n' + JSON.stringify({ results: [{ movieKey: 'b', chosenId: 'tv:3', confidence: 0.9, reasons: [] }] }) + '\n```' };
   const bodies = [];
   const ai = createAi({
-    env: { OPENROUTER_API_KEY: 'k', OPENROUTER_MODEL_MATCH: 'm/bad,m/good' }, warn: () => {}, sleep: async () => {},
+    env: { NINEROUTER_BASE_URL: 'http://r/v1', NINEROUTER_API_KEY: 'k', NINEROUTER_MODEL_MATCH: 'm/bad,m/good' }, warn: () => {}, sleep: async () => {},
     transport: async (url, init) => {
       const body = JSON.parse(init.body);
       bodies.push(body);
@@ -132,13 +132,13 @@ test('rankBatch: one MATCH call; fences, <think> and {results} are accepted, a b
   const out = await rankBatch(ai, entries, meta, { thinkingBudget: 0 });
   assert.equal(out.get('b').chosenId, 'tv:3');
   assert.equal(meta.model, 'm/good');
-  assert.equal(meta.provider, 'openrouter');
+  assert.equal(meta.provider, '9router');
   assert.equal(meta.usage.completionTokens, 20);
   assert.ok(meta.promptChars > 100);
   assert.deepEqual(bodies.map((b) => b.model), ['m/bad', 'm/good']);
   assert.deepEqual(bodies[0].response_format, { type: 'json_object' });
   // The MATCH role's default reasoning (medium) wins over the caller's per-tier budget.
-  assert.deepEqual(bodies[0].reasoning, { effort: 'medium' });
+  assert.equal(bodies[0].reasoning_effort, 'medium');
 });
 
 test('compactCandidate flattens names, translations and the top cast', () => {

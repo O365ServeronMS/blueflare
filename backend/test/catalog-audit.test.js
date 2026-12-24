@@ -321,10 +321,44 @@ test('a refused answer is skipped, an unavailable model makes the run partial', 
   for (const [error, status] of [[new AiError('bad', { kind: 'content' }), 'done'], [new AiError('down', { kind: 'unavailable' }), 'partial']]) {
     const db = fakeDb([s3, s4]);
     const ai = { available: () => true, ready: async () => {}, json: async () => { throw error; } };
-    const result = await runCatalogAudit({ db, ai, tmdb, config: settings, log: () => {} });
+    const result = await runCatalogAudit({ db, ai, tmdb, config: settings, log: () => {}, sleep: async () => {} });
     assert.equal(result.status, status);
     assert.deepEqual(db.actions, []);
   }
+});
+
+test('the run waits out an unavailable model, up to 6 hours', async () => {
+  const { s3, s4 } = diplomat();
+  const HOUR = 60 * 60 * 1000;
+  const run = async (outages, { reason = 'http 429', stopOnSleep = false } = {}) => {
+    const db = fakeDb([s3, s4]);
+    const sleeps = [];
+    let calls = 0;
+    let stopping = false;
+    const ai = {
+      available: () => true, ready: async () => {},
+      json: async (role, messages, options) => {
+        if (calls++ < outages) throw new AiError('down', { kind: 'unavailable', retryAfterMs: HOUR, attempts: [{ provider: '9router', model: 'ChatGPT', reason }] });
+        const sent = JSON.parse(messages[1].content.slice(messages[1].content.indexOf('\n') + 1));
+        return { value: options.accept({ groups: sent.map((g) => ({ key: g.key, actions: [] })) }), model: 'm' };
+      }
+    };
+    const result = await runCatalogAudit({ db, ai, tmdb, config: settings, log: () => {}, warn: () => {}, isStopping: () => stopping,
+      sleep: async (ms) => { sleeps.push(ms); stopping = stopOnSleep; } });
+    return { result, sleeps, calls };
+  };
+  const back = await run(5);
+  assert.equal(back.result.status, 'done');
+  assert.deepEqual(back.sleeps, Array(5).fill(HOUR));
+  assert.deepEqual([back.result.summary.requests, back.result.summary.aiWaitMs], [1, 5 * HOUR]);
+  const gone = await run(Infinity);
+  assert.deepEqual([gone.result.status, gone.result.summary.stopped, gone.sleeps.length], ['partial', 'ai-unavailable', 6]);
+  // A pack that times out three times is given up as failed; the run itself goes on.
+  const slow = await run(Infinity, { reason: 'timeout' });
+  assert.deepEqual([slow.result.status, slow.result.summary.failedPacks, slow.calls], ['done', 1, 3]);
+  // A shutdown during the wait: failed, so the slot runs again after the restart.
+  const stopped = await run(Infinity, { stopOnSleep: true });
+  assert.deepEqual([stopped.result.status, stopped.result.summary.stopped, stopped.calls], ['failed', 'stopping', 1]);
 });
 
 test('a run stopped by shutdown is failed, so the slot runs again', async () => {

@@ -77,7 +77,7 @@ unless asked.
 
 ## 9router stack
 
-The AI module's first provider runs outside this stack, from `/opt/stacks/9router` (pinned image,
+The AI module's only provider runs outside this stack, from `/opt/stacks/9router` (pinned image,
 loopback-only dashboard, provider logins and API keys in volume `9router-data`, own backup timer to
 `/opt/stacks/9router/backups`). `worker` reaches it as `http://9router:20128/v1` over the external
 network `blueflare-ai`, which only they share. On a new host create it once before the first `up`

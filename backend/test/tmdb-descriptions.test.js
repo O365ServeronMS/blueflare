@@ -74,8 +74,8 @@ test('fetchTmdbOverviews: one request with every translation; an incomplete iden
   assert.equal(urls.length, 2);
 });
 
-test('role DESCRIBE: the ChatGPT combo of 9router, never OpenRouter, under its own cap', () => {
-  const cfg = readAiConfig({ NINEROUTER_BASE_URL: 'http://r/v1', NINEROUTER_API_KEY: 'a', OPENROUTER_API_KEY: 'b' }, { warn() {} });
+test('role DESCRIBE: the ChatGPT combo of 9router, under its own cap', () => {
+  const cfg = readAiConfig({ NINEROUTER_BASE_URL: 'http://r/v1', NINEROUTER_API_KEY: 'a' }, { warn() {} });
   assert.deepEqual(roleRoutes(cfg, 'DESCRIBE').map((route) => [route.provider.name, route.models.map((model) => model.id)]), [['9router', ['ChatGPT']]]);
   assert.equal(rolePaidCap(cfg, 'DESCRIBE'), 100000);
 });

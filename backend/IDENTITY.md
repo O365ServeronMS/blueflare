@@ -165,7 +165,9 @@ failed. Retries after 5 min, then doubling up to 1 h; after the third failure th
   skipping rows whose review the AI match settled. Groups of at most 10 rows.
 - **Proposals:** deterministic rules (hide orphans; rename a slug or re-point an alias naming another
   season), then role `DEDUPE` for groups needing judgement (MATCH's models unless
-  `OPENROUTER_MODEL_DEDUPE` is set; [AI.md](AI.md#routing-and-fallback)). Actions: `set_season`,
+  `NINEROUTER_MODEL_DEDUPE` is set; [AI.md](AI.md#routing-and-fallback)). While the model is unavailable
+  (quota, outage) the run waits, 6 h in all, then ends `partial` (`ai-unavailable`), which finishes the
+  slot; a pack that times out 3 times is skipped (`failedPacks`). Actions: `set_season`,
   `move_source`, `merge_rows`, `fix_alias`, `rename_slug`, `clear_tmdb`, `report`.
 - **Gate** (`catalogAuditGate.js`): checks every action against the row's titles, slug, sources and TMDB
   `/tv` facts. A group without enough evidence is `blocked` with a gate reason, never forced. Orphans

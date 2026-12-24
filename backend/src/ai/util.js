@@ -3,16 +3,7 @@ import { utcDay, nextUtcMidnight } from '../aiQuotaLedger.js';
 
 export { utcDay, nextUtcMidnight };
 
-const FREE_RPM = 20; // OpenRouter free tier: ~20 requests/minute per account
 const DAILY_RETRY_DELAY_MS = 10 * 60 * 1000;
-
-/**
- * Free models: `:free` / `-free` variants (OpenRouter), OpenRouter's free router
- * `openrouter/free`. Free models
- * are outside the paid output cap.
- */
-const FREE_IDS = new Set(['openrouter/free']);
-export const isFree = (id) => /[:-]free$/.test(id) || FREE_IDS.has(id);
 
 /** Key list from a comma string (or array): trimmed, empties dropped, deduped, order kept. */
 export function parseKeys(value) {
@@ -26,11 +17,8 @@ export const keyFingerprint = (key) => createHash('sha256').update(String(key)).
 /** Quota-ledger id of a key for one purpose: two roles never share counters even on one key. */
 export const scopedFingerprint = (key, scope) => createHash('sha256').update(String(scope) + ':' + String(key)).digest('hex').slice(0, 12);
 
-/**
- * Ordered model list `id[:rpm[:rpd]]` (the id itself may end in `:free`). rpm 0 = no spacing.
- * `freeRpm` is the spacing a `:free` model gets when the entry names none (OpenRouter only).
- */
-export function parseModels(value, { freeRpm = FREE_RPM } = {}) {
+/** Ordered model list `id[:rpm[:rpd]]` (the id itself may end in `:free`). rpm 0 = no spacing. */
+export function parseModels(value) {
   const seen = new Set();
   const out = [];
   const entries = Array.isArray(value) ? value : String(value ?? '').split(',');
@@ -45,7 +33,7 @@ export function parseModels(value, { freeRpm = FREE_RPM } = {}) {
     if (!modelId || seen.has(modelId)) continue;
     seen.add(modelId);
     const rpm = Number(parts[0]);
-    const entry = { id: modelId, rpm: parts[0] !== undefined && parts[0] !== '' && Number.isFinite(rpm) && rpm >= 0 ? rpm : (isFree(modelId) ? freeRpm : 0) };
+    const entry = { id: modelId, rpm: parts[0] !== undefined && parts[0] !== '' && Number.isFinite(rpm) && rpm >= 0 ? rpm : 0 };
     const rpd = Number(parts[1]);
     if (parts[1] && Number.isFinite(rpd) && rpd > 0) entry.rpd = rpd;
     out.push(entry);
@@ -134,15 +122,5 @@ export function checkSchema(schema, value, path = '$') {
       if (problem) return problem;
     }
   }
-  return null;
-}
-
-/** Image MIME type from magic bytes (png, jpeg, gif, webp); null when unknown. */
-export function sniffImageType(bytes) {
-  const b = bytes;
-  if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
-  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
-  if (b.length >= 6 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return 'image/gif';
-  if (b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
   return null;
 }

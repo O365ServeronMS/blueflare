@@ -124,8 +124,8 @@ test('accept: an unfit answer loses only its own title; none at all throws', () 
   for (const data of [null, {}, { results: 'x' }, []]) assert.throws(() => acceptReviewSummaries(data, entries));
 });
 
-test('role REVIEW: ChatGPT through 9router only, with its own paid cap', () => {
-  const cfg = readAiConfig({ NINEROUTER_API_KEY: 'k', NINEROUTER_BASE_URL: 'http://r/v1', OPENROUTER_API_KEY: 'o' });
+test('role REVIEW: the ChatGPT combo of 9router, with its own paid cap', () => {
+  const cfg = readAiConfig({ NINEROUTER_API_KEY: 'k', NINEROUTER_BASE_URL: 'http://r/v1' });
   assert.deepEqual(roleRoutes(cfg, 'REVIEW').map((route) => [route.provider.name, route.models[0].id]), [['9router', 'ChatGPT']]);
   assert.equal(rolePaidCap(cfg, 'REVIEW'), 200_000);
 });

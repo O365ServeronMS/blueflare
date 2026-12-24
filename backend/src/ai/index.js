@@ -1,4 +1,4 @@
-import { createAi, AiError, imagePart, fakeTransport } from './client.js';
+import { createAi, AiError, fakeTransport } from './client.js';
 import { AiConfigError, AI_DEFAULTS, readAiConfig, registerRole, roleNames } from './config.js';
 import { createQuotaLedger } from '../aiQuotaLedger.js';
 import { createPgQuotaStore } from '../aiQuotaStore.js';
@@ -9,7 +9,7 @@ import { createPgQuotaStore } from '../aiQuotaStore.js';
  * and learned response_format levels are shared too.
  */
 
-export { createAi, AiError, AiConfigError, AI_DEFAULTS, imagePart, fakeTransport, readAiConfig, registerRole, roleNames };
+export { createAi, AiError, AiConfigError, AI_DEFAULTS, fakeTransport, readAiConfig, registerRole, roleNames };
 
 /** One log line for a failed attempt (never the key value or the prompt); null for a success. */
 export function attemptLine(record) {

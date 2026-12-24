@@ -181,7 +181,8 @@ Each needs `TMDB_API_KEY` (and `TMDB_ENABLED`) or MDBList keys and is skipped wh
     under 300 characters left get no summary. Output is limited in the prompt and checked again (`SUMMARY_LIMITS`).
   - Table `movie_review_summaries` (044), keyed by identity. After `REVIEW_SUMMARY_REFRESH_MS` a summary is redone
     only if the level changed or the reviews at least doubled; a failure waits `REVIEW_SUMMARY_RETRY_MS`,
-    doubling, and keeps the stored text. To redo rows, set `review_count=0, next_retry_at=now()` (as 045 did).
+    doubling, and keeps the stored text. An answer needs `why` and a reason to watch; when no review rates
+    the title above 5/10, a reason to skip is enough. To redo rows, set `review_count=0, next_retry_at=now()` (as 045 did).
 - Cast-verified match, AI match, promotion, season inference: [IDENTITY.md](IDENTITY.md).
 
 ## Invalidation

@@ -106,6 +106,17 @@ test('accept: one review only allows one reason to skip and nothing to know firs
   assert.deepEqual(acceptReviewSummaries([result], [entry(2)]).get(0).skipIf, ['cần nhịp nhanh', 'ngại phim dài'], 'a bare array is taken');
 });
 
+test('accept: when no review praises the title, "why" and a reason to skip are enough', () => {
+  const rated = (...ratings) => entry(1, { level: 1, reviews: ratings.map((rating) => ({ rating, text: 'x' })) });
+  const accept = (target, extra) => acceptReviewSummaries([answer(1, { yes: [], ...extra }), answer(2)], [target, entry()]).get(0);
+  for (const target of [rated(5), rated(1, 3), rated(null), rated(2, null), { ...rated(1), level: null }]) {
+    assert.deepEqual([accept(target).watchIf, accept(target).skipIf], [[], ['cần nhịp nhanh']]);
+  }
+  assert.equal(accept(rated(2), { no: [] }), undefined, 'a bare sentence is not a summary');
+  assert.equal(accept(rated(2), { why: '' }), undefined);
+  assert.equal(accept({ ...rated(6), level: 3 }), undefined, 'someone liked it: the model left something out');
+});
+
 test('accept: an unfit answer loses only its own title; none at all throws', () => {
   const bad = [
     answer(1, { why: 'A sharp and funny film about family and money.' }),

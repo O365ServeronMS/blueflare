@@ -144,6 +144,9 @@ function reason(value, lead) {
 
 const lowerFirst = (text) => text.charAt(0).toLocaleLowerCase('vi') + text.slice(1);
 
+/** No review rates the title above 5/10: there may be nothing in them to recommend it for. */
+const noPraise = ({ reviews }) => reviews.every(({ rating }) => rating === null || rating <= 5);
+
 /** The phrases of one list, ready to follow "… nếu bạn", without the ones already said. */
 function phrases(list, max, seen) {
   const out = [];
@@ -174,12 +177,13 @@ export function acceptReviewSummaries(data, entries) {
     const lead = opposingLead(entries[index]);
     const why = reason(result.why, lead);
     const watchIf = phrases(result.yes, 2, seen);
-    // A viewer who only disliked it leaves nothing to recommend.
-    if (!why || (!watchIf.length && !lead)) continue;
+    const skipIf = phrases(result.no, thin ? 1 : 2, seen);
+    // Viewers who only disliked it leave nothing to recommend: "why" and a reason to skip are the whole answer.
+    if (!why || (!watchIf.length && !lead && !(skipIf.length && noPraise(entries[index])))) continue;
     summaries.set(index, {
       why,
       watchIf,
-      skipIf: phrases(result.no, thin ? 1 : 2, seen),
+      skipIf,
       knowBefore: thin ? null : cleanText(result.know, SUMMARY_LIMITS.know, 0)
     });
   }

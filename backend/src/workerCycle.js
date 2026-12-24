@@ -4,7 +4,7 @@
 // with an outcome, and the driver decides what a failure means.
 import { randomUUID } from 'node:crypto';
 import { isTransientDependencyError, WorkerCycleTimeoutError } from './workerLoop.js';
-import { bucketSlugs } from './workerPhases.js';
+import { bucketSlugs, phaseFailure } from './workerPhases.js';
 
 const SAMPLE_SLUGS = 20;
 
@@ -26,7 +26,10 @@ export class CycleAbortedError extends Error {
   }
 }
 
-/** The JSON form of an outcome (control server, /status). */
+/**
+ * The JSON form of an outcome (control server, /status). `failedPhases` did not stop the cycle: `outcome`
+ * is still `ok`, and the n8n workflow turns its execution red when the list is not empty.
+ */
 export function summarizeOutcome(outcome) {
   const { cycle, kind, phase, error, endedAt, flushed } = outcome;
   const count = (bucket) => cycle.results.reduce((sum, result) => sum + (result.bucket === bucket ? result.slugCount : 0), 0);
@@ -40,13 +43,15 @@ export function summarizeOutcome(outcome) {
     durationMs: endedAt - cycle.startedAt,
     phasesRun: cycle.results.filter((result) => !result.skipped).length,
     phasesSkipped: cycle.results.filter((result) => result.skipped).length,
+    failedPhases: cycle.results.filter((result) => result.failure).map(({ name, failure }) => ({ name, error: failure })),
     changed: { catalog: count('catalog'), enrichment: count('enrichment') }
   };
 }
 
 /**
  * `phases` from createWorkerPhases; `lock` is catalogLock; `invalidate(slugs)`; `buildSnapshot()`
- * never rejects; `onLocked()` runs once per cycle right after the lock is acquired.
+ * never rejects; `onLocked()` runs once per cycle right after the lock is acquired; `onSettled(outcome)`
+ * once per cycle at its end, whoever drove it, and must not throw.
  */
 export function createWorkerCycles({
   phases,
@@ -54,6 +59,7 @@ export function createWorkerCycles({
   invalidate,
   buildSnapshot,
   onLocked = () => {},
+  onSettled = () => {},
   isStopping = () => false,
   isTransient = isTransientDependencyError,
   deadlineMs,
@@ -75,6 +81,7 @@ export function createWorkerCycles({
     const unlock = () => cycle.release?.();
     if (cycle.running) cycle.running.work.then(unlock, unlock);
     else unlock();
+    onSettled(cycle.outcome);
     cycle.resolveDone(cycle.outcome);
   }
 
@@ -195,7 +202,8 @@ export function createWorkerCycles({
     const { slugs, stats } = await phase.run(cycle.ctx);
     cycle.ctx.slugs.set(phase.name, slugs);
     const named = [...new Set(slugs)].filter(Boolean);
-    return result({ stats, slugCount: named.length, sampleSlugs: named.slice(0, SAMPLE_SLUGS) });
+    const failure = phaseFailure(stats);
+    return result({ stats, ...(failure ? { failure } : {}), slugCount: named.length, sampleSlugs: named.slice(0, SAMPLE_SLUGS) });
   }
 
   /** Run the next phase; any other name is refused. Rejects with CycleAbortedError when the cycle ends early. */

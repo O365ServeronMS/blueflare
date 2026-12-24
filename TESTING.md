@@ -37,7 +37,7 @@ Other commands:
 | `cd frontend && npx vitest run <file>` | one frontend file |
 | `cd backend && node --test --test-concurrency=1 test/http-catalog.test.js` | one backend DB file; the kit starts its own `bf-test-*` containers when `TEST_DATABASE_URL`/`TEST_REDIS_URL` are unset (if MemAvailable allows); worker-cycle files also need `TEST_WORKER_CYCLE=1` |
 | `node scripts/latency-bench.mjs [--compare old.json] [--skip-next]` | API latency (cold = `x-blueflare-cache: POSTGRES`, warm = `VALKEY-HIT`) and Next pages against production: read-only sequential GETs, ≤ 1000 requests, ≤ 3 min; report in `~/.claude/reports/blueflare/`. Not part of `verify.sh` |
-| `scripts/n8n-smoke.sh` | the committed workflow on the pinned n8n image against a stand-in worker (real control server, empty passes): import, publish, a 409 tick, a full cycle, a wrong token, memory. ~6 min, ≥ 2 GiB available; run it after a workflow or n8n version change. Not in CI |
+| `scripts/n8n-smoke.sh` | the committed workflow on the pinned n8n image against a stand-in worker (real control server, empty passes): import, publish, a 409 tick, a full cycle, one with a failed phase (red), a wrong token, memory. ~7 min, ≥ 2 GiB available; run it after a workflow or n8n version change. Not in CI |
 | `node scripts/worker-cycle-stats.mjs [--hours 48] [--compare old.json]` | sync cycles in production from the worker log: count, gaps, p50/p95 per pass, warnings, n8n executions. Read-only; take the "before" just before the deploy, which discards the log. Not in CI |
 
 ## Layers

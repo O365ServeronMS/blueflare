@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bucketSlugs, createWorkerPhases, describePhases } from '../src/workerPhases.js';
+import { bucketSlugs, createWorkerPhases, describePhases, phaseFailure } from '../src/workerPhases.js';
 
 // src/workerPhases.js: the order, guards and error handling of the sync cycle, passes stubbed.
 
@@ -189,6 +189,24 @@ test('run: results carry the slugs plus plain stats, never lists', async () => {
   assert.deepEqual(await phase('tmdb-lookups').run(context()), { slugs: [], stats: {} });
   assert.deepEqual(await phase('tmdb-credits').run(context()), { slugs: ['a'], stats: {} });
   assert.deepEqual(await phase('mdblist-ratings').run(context()), { slugs: ['b'], stats: { matched: 1, errors: { http: 2 } } });
+});
+
+test('run: a backfill names the provider that failed and keeps the slugs of the other', async () => {
+  const { phase } = build({ passes: { backfill: async () => [
+    { imported: 0, failed: 0, changedSlugs: [], error: new Error('nguonc: HTTP 502') }, { imported: 1, failed: 0, changedSlugs: ['b'] }
+  ] } });
+  assert.deepEqual(await phase('backfill').run(context()), { slugs: ['b'], stats: { providers: 2, imported: 1, failed: 0, error: 'nguonc: HTTP 502' } });
+});
+
+test('phaseFailure: a failed pass, a failed model call, or every item failing; not a few failed items', () => {
+  const failures = [
+    [{ error: 'boom' }, 'boom'], [{ imported: 3, error: 'nguonc: HTTP 502' }, 'nguonc: HTTP 502'], [{ error: '' }, 'failed'],
+    [{ checked: 8, ok: 0, error: 8, aiError: 'bad JSON' }, 'bad JSON'], [{ checked: 2, tmdb: 1, error: 1, aiError: 'quota' }, 'quota'],
+    [{ checked: 200, ok: 0, error: 200 }, 'all 200 items failed'], [{ checked: 3, errors: 3 }, 'all 3 items failed']
+  ];
+  for (const [stats, expected] of failures) assert.equal(phaseFailure(stats), expected, JSON.stringify(stats));
+  for (const stats of [undefined, {}, { checked: 0, error: 0 }, { checked: 8, error: 7 }, { checked: 2, error: 2 },
+    { spent: 4, errors: { http: 4 } }, { imported: 0, failed: 5 }]) assert.equal(phaseFailure(stats), null, JSON.stringify(stats));
 });
 
 test('invalidation: one call per bucket with its unique slugs, in the order the cycle always sent them', async () => {

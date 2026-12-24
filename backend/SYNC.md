@@ -57,8 +57,13 @@ n8n's workflow lists the same phases (`scripts/n8n-workflow.test.mjs` compares t
   `Authorization: Bearer $WORKER_CONTROL_TOKEN`, JSON. `GET /phases`, `GET /status`; `POST /cycle`
   `{executionId}` (201 with `cycleId` and the phase names; 200 for a retry with the same id; 409 `busy`);
   `POST /cycle/<id>/phase/<name>` (answers when the pass is done: counts and up to 20 slugs, or `skipped`);
-  `POST /cycle/<id>/end`. 409 = refused, the cycle is untouched (`out-of-order`, `unknown-cycle`,
+  `POST /cycle/<id>/end` (its summary; `failedPhases` as below). 409 = refused, the cycle is untouched (`out-of-order`, `unknown-cycle`,
   `stopping`); 503 = the cycle was aborted (`kind` `transient` or `n8n-idle`); 500 `fatal` = the worker exits.
+- **Failed phases**: most passes catch their own error so the rest of the cycle still runs. Such a phase
+  answers 200 with `failure`, and `end` lists it in `failedPhases` (`outcome` stays `ok`); the workflow then
+  ends in **failed phases**, so the execution is red in n8n although every phase ran. Failed = the pass threw,
+  a provider, page read or model call failed, or all items (3 or more) did; a few failed items are only
+  counted in `stats` (`phaseFailure` in `src/workerPhases.js`).
 - **Deadline**: two sync intervals + 5 minutes from the start, hero and the lock wait included; exceeding
   it is fatal in both modes.
 - **Fallback**: 2 x `SYNC_INTERVAL_MS` after the last n8n cycle that completed (or the worker's start), and

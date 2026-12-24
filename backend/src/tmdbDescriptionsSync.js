@@ -87,12 +87,13 @@ export async function syncTmdbDescriptions(deps = {}) {
       // Stopping is not the titles' fault: they stay due for the next cycle.
       if (!deps.signal?.aborted) {
         console.warn('[worker] tmdb descriptions ai failed titles=' + pending.length, error.message);
+        stats.aiError = error.message;
         for (const entry of pending) await fail(entry, error);
       }
     }
   }
 
-  console.log('[worker] tmdb descriptions ' + Object.entries(stats).map(([key, value]) => key + '=' + value).join(' ') +
+  console.log('[worker] tmdb descriptions ' + Object.entries(stats).filter(([key]) => key !== 'aiError').map(([key, value]) => key + '=' + value).join(' ') +
     ' changed=' + slugs.length);
   return { slugs, stats };
 }

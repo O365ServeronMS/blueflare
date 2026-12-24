@@ -94,6 +94,9 @@ calls stay in `src/ai`: no n8n AI nodes.
   owner account. Do that right after the first deploy: until then anyone on the tunnel or the host can.
 - **Workflows** (`infra/n8n/workflows/`, file name = workflow id): git is the source. After a UI edit,
   download the workflow and commit it over the file, or the next import discards the edit.
+- **Red execution**: open its last node. **failed phases** names the phases that failed and why; the others ran
+  ([SYNC.md](SYNC.md#who-drives-the-cycle)). Any other node: the cycle stopped there. A deploy that recreates the
+  worker during a cycle also leaves one.
 - **On deploy**: `deploy.sh` pulls a changed image before it syncs the stack (a failed pull changes nothing).
   As its last step, once the new worker is healthy, it runs `compose up n8n` when `compose.yml` changed
   (`.n8n-reconcile` in the stack = still to do), then imports and publishes when a file differs from the

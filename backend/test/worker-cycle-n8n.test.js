@@ -8,6 +8,7 @@ import {
   loadScenario,
   logLines,
   movieBySlug,
+  serveCatalog,
   startCycleStack,
   waitForCycle
 } from '../testkit/worker-cycle-helpers.js';
@@ -149,6 +150,10 @@ cycleTest('case 10a: a cycle driven phase by phase leaves exactly what an intern
   assert.equal(head.slugCount, ctx.catalog.nguonc.length);
   assert.ok(head.sampleSlugs.length > 0 && head.sampleSlugs.length <= 20);
   assert.equal(results.end.outcome, 'ok');
+  // Every TMDB address answers 404 in the fake: no hero list, and not one title search works. Both passes
+  // catch that; both must be reported.
+  assert.deepEqual(results.end.failedPhases.map((phase) => phase.name), ['hero-trending', 'tmdb-lookups']);
+  assert.match(results.end.failedPhases[1].error, /^all \d+ items failed$/);
   assert.deepEqual(await ctx.worker.stop(), { code: 0, signal: null });
 });
 
@@ -226,6 +231,25 @@ cycleTest('case 10d: SIGTERM mid-cycle invalidates what was collected and exits 
   assert.deepEqual(ctx.fake.calls({ prefix: '/kkphim/' }), [], 'no further phase ran');
   assert.equal(logLines(ctx.worker, /n8n cycle aborted kind=stopping phase=kkphim-head/).length, 1);
   assert.deepEqual(logLines(ctx.worker, /fatal worker failure/), []);
+});
+
+cycleTest('case 10f: a phase that keeps failing is named by every end, alerted once, and once more when it is over', async () => {
+  const ctx = await start('worker-cycle-n8n-failing', { env: { REQUEST_TIMEOUT_MS: 1000 } });
+  ctx.fake.setRoute('GET', '/nguonc/api/films/phim-moi-cap-nhat', ctx.upstream.respond.status(404));
+  for (const id of ['one', 'two', 'three', 'four']) {
+    const results = await drive(ctx, await begin(ctx, id));
+    assert.match(results['nguonc-head'].failure, /HTTP 404/);
+    assert.equal(results['kkphim-head'].failure, undefined);
+    assert.equal(results.end.outcome, 'ok');
+    assert.deepEqual(results.end.failedPhases, [{ name: 'nguonc-head', error: results['nguonc-head'].failure }]);
+  }
+  await ctx.kit.waitFor(() => logLines(ctx.worker, /ALERT/).length, { what: 'the alert' });
+  assert.equal(logLines(ctx.worker, /\[worker\] ALERT ⚠️ Bước nguonc-head lỗi 3 chu kỳ liền, từ .*HTTP 404/).length, 1);
+  serveCatalog(ctx.fake, ctx.catalog);
+  assert.deepEqual((await drive(ctx, await begin(ctx, 'five'))).end.failedPhases, []);
+  await ctx.kit.waitFor(() => logLines(ctx.worker, /ALERT ✅ Bước nguonc-head/).length, { what: 'the all-clear' });
+  assert.equal(logLines(ctx.worker, /ALERT/).length, 2);
+  assert.deepEqual(await ctx.worker.stop(), { code: 0, signal: null });
 });
 
 cycleTest('case 10e: a bad orchestrator setting stops the worker at startup without printing the token', async () => {

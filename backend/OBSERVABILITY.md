@@ -16,7 +16,7 @@ below is read-only. Never print the stack `.env`; give `docker inspect` a `--for
 | a list or search page misses a new title, or got slow | snapshot age: `docker exec blueflare-valkey valkey-cli GET catalog:snapshot:meta` (`builtAt` in ms since epoch) | `list snapshot` lines in the worker log; rebuild by hand below ([ARCHITECTURE.md](ARCHITECTURE.md#cache)) |
 | a title vanished | stale-source hard delete or audit hide: grep worker logs for the slug | `catalog_state`, `catalog_audit_actions`, `movie_slug_aliases` via `db-query` |
 | wrong TMDB identity / poster / cast | `tmdb_identity_changes` for the row | [IDENTITY.md](IDENTITY.md#scripts) report/undo |
-| a sync step fails every cycle | the warn line below and its first occurrence | agent `bug-hunter` with the excerpt (it pins a failing test) |
+| a sync step fails every cycle (red n8n execution, a Telegram [alert](#alerts)) | the warn line below and its first occurrence | agent `bug-hunter` with the excerpt (it pins a failing test) |
 | images missing / 404 | prewarm and sweep lines; `image_host_health` | [SYNC.md](SYNC.md#images) |
 | Valkey down, API slower or `/api/health` 503 | `/api/health` (`valkey`), `docker logs --since 15m blueflare-api \| grep '\[valkey\]'` | the API keeps answering from PostgreSQL (`x-blueflare-cache: POSTGRES`); restart Valkey only on request |
 | AI match or audit idle | `tmdb ai match loop: blocked`, `[ai] attempt` lines | [AI.md](AI.md#routing-and-fallback), `ai_quota_ledger` |
@@ -93,6 +93,8 @@ violation in an upsert repeating every cycle.
 | `[worker] n8n cycle aborted kind=… phase=… flushed=N <error>` (warn) | the n8n cycle ended early before/in `phase`; N slugs invalidated on the way out. `transient`, `n8n-idle` (n8n stopped calling), `stopping` (SIGTERM), `fatal` (the worker exits) | `n8n-idle` or `transient` repeated: the n8n execution, then the dependency |
 | `[worker] invalidation after an aborted cycle failed` (warn) | those slugs expire on TTL | repeated |
 | `[worker] WARN no completed n8n cycle for <m> min; running internal cycles` (warn), `[worker] n8n resumed` | fallback on / off (off = n8n began a cycle) | on: n8n is down or its workflow is unpublished; on and off at every tick, with `n8n cycle aborted` between: the workflow does not match the worker's phases |
+| `[worker] ALERT ⚠️ …` / `ALERT ✅ …` (warn) | an [alert](#alerts) started, still lasts / is over | any |
+| `[worker] alert not sent <reason>`, `alerts are only logged: …` (warn) | Telegram refused or is unreachable (tried again next cycle) / one of its two keys is missing | repeated: bot token, chat id |
 | `[worker] control request failed` (error) | a bug in the control server | any |
 | `[worker] … failed` (any other warn ending in `failed`) | that step failed this cycle | repeated |
 
@@ -159,7 +161,32 @@ Run `EXPLAIN (ANALYZE, BUFFERS)` on representative home/list/search queries befo
 change (migration 004 holds the read-path indexes and `pg_trgm`); keep an index only when it pays for
 its write cost.
 
+## Alerts
+
+`src/alerts.js`, in the worker, at the end of every cycle in both modes. Sent to a Telegram chat when
+`ALERT_TELEGRAM_BOT_TOKEN` and `ALERT_TELEGRAM_CHAT_ID` are set, otherwise only logged (`[worker] ALERT`). One
+message when it starts, one a day while it lasts, one when it is over; what was sent is kept in Valkey
+(`worker:alerts`, 7 days), so a restart does not repeat it.
+
+| Alert | Sent |
+| --- | --- |
+| a phase failed ([rule](SYNC.md#who-drives-the-cycle)) | at the 3rd cycle in a row (a skipped or idle phase does not count) |
+| the cycle ended early: `transient`, `n8n-idle` | at the 3rd in a row |
+| the cycle ended early: `fatal` (the worker exits) | at once |
+| the worker drives itself in n8n mode (n8n down or unpublished) | at once, about 30 minutes after n8n's last cycle |
+
+Not covered: a worker that cannot start, a dead host, the site or the api being down. Those need a check from
+outside the VPS on `https://phim.bluesia.net`.
+
+Setup: create a bot with @BotFather, send it any message, read `chat.id` from
+`https://api.telegram.org/bot<token>/getUpdates`, put both keys in the stack `.env`, `deploy/apply-env.sh`. Test:
+`docker exec blueflare-worker node --input-type=module -e "const { telegramSender } = await
+import('./src/alerts.js'); const { config } = await import('./src/config.js'); await
+telegramSender(config)('test')"`.
+
 ## Suggested alerts
+
+Thresholds for a monitor that does not exist yet:
 
 - health not `ok` for 2 consecutive checks; worker `degraded` > 5 min, or reason `missing`, `failed`,
   `stale`, `invalid` once.

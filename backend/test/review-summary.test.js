@@ -186,7 +186,7 @@ test('sync: a missing answer and a failed write back off only their own title', 
 
 test('sync: a failed call backs every title off; stopping leaves them due; nothing due makes no call', async () => {
   const down = harness([candidate(1), candidate(2)], async () => { throw new Error('quota'); });
-  assert.deepEqual(await syncReviewSummaries(down.deps), { slugs: [], stats: { checked: 2, ok: 0, error: 2 } });
+  assert.deepEqual(await syncReviewSummaries(down.deps), { slugs: [], stats: { checked: 2, ok: 0, error: 2, aiError: 'quota' } });
   assert.deepEqual(down.failed.map(([id, message]) => [id, message]), [[1, 'quota'], [2, 'quota']]);
 
   const stop = new AbortController();

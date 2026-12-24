@@ -63,8 +63,8 @@ test('the chain calls every phase once, in registry order, then end', () => {
   const begin = workflow.nodes.find((entry) => entry.parameters.url === BASE + '/cycle').name;
   const cycle = `=${BASE}/cycle/{{ $('${begin}').first().json.body.cycleId }}`;
   const chain = [];
-  for (let name = only(next(only(next(begin)), 0)); name; [name] = next(name)) {
-    assert.ok(next(name).length <= 1 && !chain.includes(name), 'linear');
+  for (let name = only(next(only(next(begin)), 0)); chain.at(-1) !== 'end'; [name] = next(name)) {
+    assert.ok(next(name).length === 1 && !chain.includes(name), 'linear');
     chain.push(name);
   }
   assert.deepEqual(chain.map((name) => node(name).parameters.url), [...phases.map((name) => cycle + '/phase/' + name), cycle + '/end']);
@@ -75,6 +75,23 @@ test('the chain calls every phase once, in registry order, then end', () => {
     assert.equal(parameters.options.response?.response?.neverError ?? false, false, name);
     if (name !== 'end') assert.equal(parameters.options.timeout, 2100000, name + ': longer than any cycle (35 min deadline)');
   }
+});
+
+test('after end: a phase that failed turns the execution red, with its name and error; nothing else does', () => {
+  const check = node(only(next('end')));
+  assert.equal(check.type, 'n8n-nodes-base.if');
+  const [condition, ...others] = check.parameters.conditions.conditions;
+  assert.deepEqual([condition.operator, condition.rightValue, others], [{ type: 'number', operation: 'gt' }, 0, []]);
+  assert.deepEqual(next(check.name, 1), [], 'no failed phase: the execution ends here, green');
+  const red = node(only(next(check.name, 0)));
+  assert.equal(red.type, 'n8n-nodes-base.stopAndError');
+  // The expressions as n8n evaluates them, on answers of the worker's `end`.
+  const evaluate = (expression, $json) => new Function('$json', 'return ' + expression.match(/^=\{\{(.*)\}\}$/s)[1])($json);
+  const failedPhases = [{ name: 'a', error: 'boom' }, { name: 'b', error: 'all 8 items failed' }];
+  assert.equal(evaluate(condition.leftValue, { failedPhases }), 2);
+  assert.equal(evaluate(condition.leftValue, { failedPhases: [] }), 0);
+  assert.equal(evaluate(condition.leftValue, {}), 0, 'an older worker does not list them');
+  assert.equal(evaluate(red.parameters.errorMessage, { failedPhases }), 'a: boom | b: all 8 items failed');
 });
 
 test('only the worker is called, with the token from the environment; no credentials, code or model nodes', () => {

@@ -974,6 +974,52 @@
       "onError": "stopWorkflow"
     },
     {
+      "id": "phase-failed",
+      "name": "phase failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        780,
+        1260
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "failed-phases",
+              "leftValue": "={{ ($json.failedPhases ?? []).length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "failed-phases",
+      "name": "failed phases",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1000,
+        1260
+      ],
+      "parameters": {
+        "errorMessage": "={{ $json.failedPhases.map((phase) => phase.name + ': ' + phase.error).join(' | ') }}"
+      }
+    },
+    {
       "id": "note-begin",
       "name": "note begin",
       "type": "n8n-nodes-base.stickyNote",
@@ -986,7 +1032,7 @@
         "width": 1080,
         "height": 640,
         "color": 7,
-        "content": "## Sync cycle\nThe worker owns the order, the lock, the deadline and every error; this workflow only calls the next phase (backend/SYNC.md, \"Who drives the cycle\"). A tick that meets an open cycle ends in **skipped**.\n\nGit is the source: infra/n8n/workflows/blueflare-sync-cycle.json. Export UI edits back to it, or the next import overwrites them."
+        "content": "## Sync cycle\nThe worker owns the order, the lock, the deadline and every error; this workflow only calls the next phase (backend/SYNC.md, \"Who drives the cycle\"). A tick that meets an open cycle ends in **skipped**. A cycle whose phases all ran but some failed ends in **failed phases**: the execution is red, the work of the others is done.\n\nGit is the source: infra/n8n/workflows/blueflare-sync-cycle.json. Export UI edits back to it, or the next import overwrites them."
       }
     },
     {
@@ -1559,6 +1605,28 @@
         [
           {
             "node": "end",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "end": {
+      "main": [
+        [
+          {
+            "node": "phase failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "phase failed?": {
+      "main": [
+        [
+          {
+            "node": "failed phases",
             "type": "main",
             "index": 0
           }

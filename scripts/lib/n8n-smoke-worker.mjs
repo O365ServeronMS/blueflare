@@ -1,6 +1,7 @@
 // Stand-in worker for scripts/n8n-smoke.sh: the real phase list, cycle session and control server
 // (backend/src, mounted at /backend/src) around passes that do nothing, so no database, cache or
-// provider is involved. Prints one JSON line per answered request.
+// provider is involved. Every third cycle one pass fails, as a caught error does. Prints one JSON line per
+// answered request.
 import diagnostics from 'node:diagnostics_channel';
 import { createWorkerCycles } from '/backend/src/workerCycle.js';
 import { runN8nOrchestrator } from '/backend/src/workerControl.js';
@@ -14,7 +15,9 @@ const on = new Proxy({}, { get: (_, key) => (/Mode$/.test(key) ? 'apply' : /Ms$/
 const config = new Proxy({ syncProviders: ['nguonc', 'kkphim'], mdblistApiKeys: ['none'] }, { get: (own, key) => own[key] ?? on[key] });
 const slow = Number(process.env.SMOKE_PASS_MS || 200);
 const pass = async () => { await new Promise((resolve) => setTimeout(resolve, slow)); return { slugs: ['smoke'], stats: { checked: 1 } }; };
+let summaries = 0;
 const passes = new Proxy({
+  'review-summaries': async () => { await pass(); return (summaries += 1) % 3 ? {} : { stats: { checked: 8, error: 8, aiError: 'smoke failure' } }; },
   head: async () => ({ imported: 1, failed: 0, skipped: 0, changedSlugs: ['smoke-head'] }),
   backfill: async () => []
 }, { get: (own, key) => own[key] ?? pass });

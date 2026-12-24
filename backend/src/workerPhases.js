@@ -33,6 +33,22 @@ function plainStats(stats = {}) {
 
 const errorText = (error) => String(error?.message || error).slice(0, 500);
 
+// Fewer failed items than this may be one flaky title, not a broken dependency.
+const ALL_FAILED_MIN = 3;
+
+/**
+ * Why a phase that answered did not do its work, or null: the pass failed (`error` is its message; its
+ * catch kept the cycle going), its model call failed (`aiError`), or every one of its items did (`error` or
+ * `errors` is a count). A few failed items are normal: they back off on their own.
+ */
+export function phaseFailure(stats = {}) {
+  for (const reason of [stats.error, stats.aiError]) {
+    if (typeof reason === 'string') return reason.slice(0, 500) || 'failed';
+  }
+  const failed = Number(stats.error ?? stats.errors);
+  return failed >= ALL_FAILED_MIN && failed >= stats.checked ? 'all ' + stats.checked + ' items failed' : null;
+}
+
 /** A pass returns nothing, its changed slugs, or { slugs, stats }. */
 function toResult(value) {
   if (Array.isArray(value)) return { slugs: value, stats: {} };
@@ -121,9 +137,13 @@ export function createWorkerPhases({
         lastBackfillRunAt = now();
         const results = await passes.backfill();
         const sum = (key) => results.reduce((total, result) => total + result[key], 0);
+        const errors = results.filter((result) => result.error).map((result) => errorText(result.error));
         return {
           slugs: results.flatMap((result) => result.changedSlugs),
-          stats: { providers: results.length, imported: sum('imported'), failed: sum('failed') }
+          stats: {
+            providers: results.length, imported: sum('imported'), failed: sum('failed'),
+            ...(errors.length ? { error: errors.join('; ') } : {})
+          }
         };
       }
     },

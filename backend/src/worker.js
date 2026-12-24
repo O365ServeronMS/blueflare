@@ -3,8 +3,11 @@ import {
   closeCache,
   getOrBuild,
   invalidateResponseKeys,
+  readAlertState,
+  writeAlertState,
   writeWorkerHeartbeat
 } from './cache.js';
+import { createAlerts, telegramSender } from './alerts.js';
 import { config } from './config.js';
 import { mapLimit } from './concurrency.js';
 import { syncTmdbReviews } from './tmdbReviewsSync.js';
@@ -345,6 +348,7 @@ async function runBackfillPass() {
       );
     } catch (error) {
       console.error('[worker] ' + provider.name + ' backfill failed', error);
+      results.push({ imported: 0, failed: 0, changedSlugs: [], error: new Error(provider.name + ': ' + error.message) });
     }
   }
   return results;
@@ -419,6 +423,7 @@ async function refreshHeroTrendingIfDue() {
     if (!refreshed) console.log('[worker] hero trending refresh skipped; lock held by another worker');
   } catch (error) {
     console.warn('[worker] hero trending refresh failed', error.message);
+    return { stats: { error: error.message } };
   }
 }
 
@@ -471,6 +476,7 @@ async function healImageSources() {
   const changed = [];
   let checkpoint = await getCrawlCheckpoint(provider.name, 'image-heal', 1);
   let pages = 0;
+  let pageError = null;
   if (!checkpoint.completed_at) {
     let page = checkpoint.next_page;
     try {
@@ -495,6 +501,7 @@ async function healImageSources() {
     } catch (error) {
       await recordCrawlCheckpointFailure(provider.name, 'image-heal', error).catch(() => {});
       console.warn('[worker] image heal page ' + page + ' failed', error.message);
+      pageError = error;
     }
   }
 
@@ -507,7 +514,7 @@ async function healImageSources() {
   if (pages || alternate) {
     console.log('[worker] image heal pages=' + pages + ' changed=' + changed.length + ' fromAlternate=' + alternate);
   }
-  return { slugs: [...new Set(changed)], stats: { pages, fromAlternate: alternate } };
+  return { slugs: [...new Set(changed)], stats: { pages, fromAlternate: alternate, ...(pageError ? { error: pageError.message } : {}) } };
 }
 
 /**
@@ -523,6 +530,7 @@ async function providerIdentityPass() {
 
 async function refreshTmdbImages() {
   const candidates = await listTmdbImageCandidates();
+  let error = 0;
   const results = await mapLimit(candidates, config.tmdbImageSyncConcurrency, async (movie) => {
     try {
       const images = await fetchVerifiedTmdbImages({
@@ -531,13 +539,14 @@ async function refreshTmdbImages() {
         seasonNumber: movie.tmdb_season_number
       });
       return await recordTmdbImages(movie.id, images);
-    } catch (error) {
-      console.warn('[worker] TMDB image verification failed for ' + movie.canonical_slug, error.message);
-      await recordTmdbImageFailure(movie.id, error);
+    } catch (failure) {
+      error += 1;
+      console.warn('[worker] TMDB image verification failed for ' + movie.canonical_slug, failure.message);
+      await recordTmdbImageFailure(movie.id, failure);
       return null;
     }
   });
-  return { slugs: results.filter(Boolean).map((movie) => movie.canonical_slug), stats: { checked: candidates.length } };
+  return { slugs: results.filter(Boolean).map((movie) => movie.canonical_slug), stats: { checked: candidates.length, error } };
 }
 
 /**
@@ -549,9 +558,10 @@ async function refreshTmdbImages() {
  */
 async function refreshTmdbImageFallbacks() {
   const candidates = await listTmdbImageFallbackCandidates();
-  if (!candidates.length) return [];
+  if (!candidates.length) return { stats: { checked: 0 } };
 
   let matched = 0;
+  let error = 0;
   const results = await mapLimit(candidates, config.tmdbImageFallbackConcurrency, async (movie) => {
     try {
       const { match, status } = await searchTmdbImagesByTitle({
@@ -564,14 +574,15 @@ async function refreshTmdbImageFallbacks() {
       }
       matched += 1;
       return await recordTmdbImageFallback(movie.id, match);
-    } catch (error) {
-      console.warn('[worker] TMDB image fallback failed for ' + movie.canonical_slug, error.message);
+    } catch (failure) {
+      error += 1;
+      console.warn('[worker] TMDB image fallback failed for ' + movie.canonical_slug, failure.message);
       await recordTmdbImageFallbackMiss(movie.id, 'error').catch(() => {});
       return null;
     }
   });
   console.log('[worker] tmdb image fallback checked=' + candidates.length + ' matched=' + matched);
-  return { slugs: results.filter(Boolean).map((movie) => movie.canonical_slug), stats: { checked: candidates.length, matched } };
+  return { slugs: results.filter(Boolean).map((movie) => movie.canonical_slug), stats: { checked: candidates.length, matched, error } };
 }
 
 /**
@@ -586,7 +597,7 @@ async function refreshTmdbImageFallbacks() {
  */
 async function refreshTmdbLookups() {
   const candidates = await listTmdbLookupCandidates();
-  if (!candidates.length) return;
+  if (!candidates.length) return { stats: { checked: 0 } };
 
   const counts = { matched: 0, unmatched: 0, ambiguous: 0, error: 0 };
   await mapLimit(candidates, config.tmdbLookupConcurrency, async (movie) => {
@@ -620,7 +631,7 @@ async function refreshTmdbLookups() {
  */
 async function refreshTmdbRecommendations() {
   const candidates = await listTmdbRecommendationCandidates();
-  if (!candidates.length) return;
+  if (!candidates.length) return { stats: { checked: 0 } };
 
   const counts = { ok: 0, empty: 0, not_found: 0, error: 0 };
   await mapLimit(candidates, config.tmdbRecommendationsConcurrency, async (candidate) => {
@@ -655,7 +666,7 @@ async function refreshTmdbRecommendations() {
  */
 async function refreshTmdbMatches() {
   const candidates = await listTmdbMatchCandidates();
-  if (!candidates.length) return [];
+  if (!candidates.length) return { stats: { checked: 0 } };
 
   const counts = { verified: 0, none: 0, unverifiable: 0, error: 0 };
   const changed = [];
@@ -706,7 +717,7 @@ async function prewarmHotImages() {
     payloads = await warmCatalog(config.imagePrewarmPageDepth);
   } catch (error) {
     console.warn('[worker] image prewarm could not read catalog payloads', error.message);
-    return;
+    return { stats: { error: error.message } };
   }
 
   const stats = await prewarmImages(payloads);
@@ -796,7 +807,7 @@ async function refreshMdblistRatings() {
     }
   } catch (error) {
     console.warn('[worker] mdblist ratings could not read catalog payloads', error.message);
-    return [];
+    return { stats: { error: error.message } };
   }
 
   let stats;
@@ -804,7 +815,7 @@ async function refreshMdblistRatings() {
     stats = await syncMdblistRatings(sources);
   } catch (error) {
     console.error('[worker] mdblist ratings pass failed', error);
-    return [];
+    return { stats: { error: error.message } };
   }
 
   const line = '[worker] mdblist ratings ' + formatMdblistStats(stats);
@@ -832,14 +843,14 @@ async function refreshMdblistBackfill() {
     checkpoint = await getMdblistBackfillCursor();
   } catch (error) {
     console.warn('[worker] mdblist backfill checkpoint unavailable', error.message);
-    return [];
+    return { stats: { error: error.message } };
   }
   let stats;
   try {
     stats = await backfillMdblistRatings({ cursor: checkpoint.cursor });
   } catch (error) {
     console.error('[worker] mdblist backfill pass failed', error);
-    return [];
+    return { stats: { error: error.message } };
   }
 
   if (stats.cursor) {
@@ -921,8 +932,16 @@ const phases = createWorkerPhases({
   }
 });
 
+const alerts = createAlerts({
+  send: telegramSender(config),
+  load: readAlertState,
+  save: writeAlertState,
+  orchestrator: config.workerOrchestrator
+});
+
 const cycles = createWorkerCycles({
   phases,
+  onSettled: alerts.cycleEnded,
   lock: catalogLock,
   invalidate: invalidateForSlugs,
   buildSnapshot: buildCycleSnapshot,
@@ -1013,6 +1032,8 @@ try {
   // The loop stops after its current request (the signal aborts an in-flight AI call); bound the wait.
   const loops = [aiLoop, auditLoop].filter(Boolean);
   if (loops.length) await Promise.race([Promise.allSettled(loops), new Promise((resolve) => setTimeout(resolve, 5000).unref())]);
+  // A fatal cycle's alert may still be on its way, and its state needs Valkey.
+  await Promise.race([alerts.flush(), new Promise((resolve) => setTimeout(resolve, 5000).unref())]);
   await Promise.race([
     Promise.allSettled([closeCache(), closeDatabase()]),
     new Promise((resolve) => setTimeout(resolve, 5000).unref())

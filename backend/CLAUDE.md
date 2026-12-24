@@ -14,6 +14,7 @@ what must not break.
 | `server.js`, `keepAlive.js` | API, hourly sweep; `keepAliveTimeout` 65 s (> Caddy upstream idle) |
 | `worker.js`, `workerLoop.js`, `workerHealth.js` | the cycle's passes and the process, loops, heartbeat, transient-vs-fatal error rule |
 | `workerPhases.js`, `workerCycle.js`, `workerControl.js` | ordered phase list of the sync cycle; cycle session (lock, deadline, lease, abort); n8n mode: control server, fallback ([SYNC.md](SYNC.md#who-drives-the-cycle)) |
+| `alerts.js` | worker alerts to Telegram ([OBSERVABILITY.md](OBSERVABILITY.md#alerts)) |
 | `repository.js`, `viewmodels.js`, `cache.js`, `db.js` | data access and `upsertCanonical`, API view models, Valkey `getOrBuild`, pool + `migrate()` |
 | `listSnapshot.js`, `invalidation.js` | list order snapshot in Valkey + the api's search index, SQL fallback; `invalidateForSlugs` order (movie keys, snapshot, page keys, rebuild, revalidate) |
 | `providers/`, `http.js`, `normalize.js`, `syncSkip.js`, `seasonSplit.js`, `staleSources.js` | NguonC/KKPhim clients, provider HTTP with retries, normalising, summary-fallback rule, season split, stale-source pass |

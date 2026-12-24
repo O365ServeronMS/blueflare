@@ -302,6 +302,9 @@ export const config = Object.freeze({
   workerControlToken: String(process.env.WORKER_CONTROL_TOKEN || ''),
   workerControlHost: String(process.env.WORKER_CONTROL_HOST || '127.0.0.1'),
   workerControlPort: integer('WORKER_CONTROL_PORT', 3300, 1),
+  // Worker alerts (alerts.js) go to this Telegram chat; without both they are only logged.
+  alertTelegramBotToken: String(process.env.ALERT_TELEGRAM_BOT_TOKEN || ''),
+  alertTelegramChatId: String(process.env.ALERT_TELEGRAM_CHAT_ID || ''),
   // An n8n-driven cycle is aborted when n8n makes no call for this long between two phases.
   workerN8nPhaseIdleMs: integer('WORKER_N8N_PHASE_IDLE_MS', 5 * 60 * 1000, 1000),
   // Backfill: walks older pages behind a persisted checkpoint. Runs on its own

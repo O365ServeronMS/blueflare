@@ -17,22 +17,22 @@ export function reviewRefreshMs(year, settings, now = Date.now()) {
 /**
  * Fetch and store TMDB reviews for catalog rows with a verified TMDB identity.
  *
- * Worker-only (never on a request path). Returns the canonical slugs whose
- * visible review set changed, for the caller's existing cache invalidation.
+ * Worker-only (never on a request path). Returns the counts and the canonical
+ * slugs whose stored review set changed.
  * A 404 and an empty list both stamp the checked mark with zero reviews; any
  * other failure keeps the stored reviews and only backs the row off.
  * Dependencies are injectable so the pass can be tested without a database.
  */
 export async function syncTmdbReviews(deps = {}) {
   const settings = deps.config ?? config;
-  if (!settings.tmdbEnabled || !settings.tmdbReviewsEnabled || !settings.tmdbApiKey) return [];
+  if (!settings.tmdbEnabled || !settings.tmdbReviewsEnabled || !settings.tmdbApiKey) return { slugs: [], stats: {} };
   const list = deps.listCandidates ?? listTmdbReviewCandidates;
   const fetchReviews = deps.fetchReviews ?? fetchTmdbReviews;
   const record = deps.record ?? recordTmdbReviews;
   const recordFailure = deps.recordFailure ?? recordTmdbReviewsFailure;
 
   const candidates = await list(settings.tmdbReviewsLimit);
-  if (!candidates.length) return [];
+  if (!candidates.length) return { slugs: [], stats: { checked: 0 } };
 
   const changed = [];
   const counts = { ok: 0, empty: 0, not_found: 0, error: 0 };
@@ -65,5 +65,5 @@ export async function syncTmdbReviews(deps = {}) {
     ' ok=' + counts.ok + ' empty=' + counts.empty +
     ' not_found=' + counts.not_found + ' error=' + counts.error +
     ' changed=' + changed.length);
-  return changed;
+  return { slugs: changed, stats: { checked: candidates.length, ...counts } };
 }

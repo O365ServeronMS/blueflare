@@ -193,7 +193,7 @@ test('syncTmdbReviews: 404 and empty stamp checked, other errors only back off, 
   ];
   const recorded = [];
   const failed = [];
-  const changed = await syncTmdbReviews({
+  const { slugs: changed, stats } = await syncTmdbReviews({
     config: syncConfig,
     now: NOW,
     listCandidates: async () => candidates,
@@ -210,6 +210,7 @@ test('syncTmdbReviews: 404 and empty stamp checked, other errors only back off, 
     recordFailure: async (id, options) => { failed.push({ id, retryMs: options.retryMs }); }
   });
   assert.deepEqual(changed, ['ok']);
+  assert.deepEqual(stats, { checked: 4, ok: 1, empty: 1, not_found: 1, error: 1 });
   assert.deepEqual(recorded.sort((a, b) => a.id.localeCompare(b.id)), [
     { id: 'em', n: 0, refreshMs: 111 }, { id: 'nf', n: 0, refreshMs: 111 }, { id: 'ok', n: 1, refreshMs: 999 }
   ]);
@@ -218,6 +219,7 @@ test('syncTmdbReviews: 404 and empty stamp checked, other errors only back off, 
 
 test('syncTmdbReviews: disabled flags skip without touching TMDB', async () => {
   const list = async () => { throw new Error('must not run'); };
-  assert.deepEqual(await syncTmdbReviews({ config: { ...syncConfig, tmdbReviewsEnabled: false }, listCandidates: list }), []);
-  assert.deepEqual(await syncTmdbReviews({ config: { ...syncConfig, tmdbEnabled: false }, listCandidates: list }), []);
+  assert.deepEqual(await syncTmdbReviews({ config: { ...syncConfig, tmdbReviewsEnabled: false }, listCandidates: list }), { slugs: [], stats: {} });
+  assert.deepEqual(await syncTmdbReviews({ config: { ...syncConfig, tmdbEnabled: false }, listCandidates: list }), { slugs: [], stats: {} });
+  assert.deepEqual(await syncTmdbReviews({ config: syncConfig, listCandidates: async () => [] }), { slugs: [], stats: { checked: 0 } });
 });

@@ -3,11 +3,11 @@
 # publish as scripts/deploy.sh does, then let it drive a cycle on a stand-in worker (the real phase
 # list, session and control server around empty passes: scripts/lib/n8n-smoke-worker.mjs).
 #
-#   scripts/n8n-smoke.sh        about 6 minutes; needs 2 GiB of MemAvailable
+#   scripts/n8n-smoke.sh        about 7 minutes; needs 2 GiB of MemAvailable
 #
 # Checks: the import and publish commands and their exit codes; a tick that meets an open cycle (409)
-# ends as "skipped"; the next one calls every phase in order; a wrong token fails the execution; the
-# token is not stored in n8n's database; n8n's memory. The n8n container takes its image, environment,
+# ends as "skipped"; the next one calls every phase in order; one whose cycle had a failed phase still
+# calls them all and ends red; a wrong token fails the execution; the token is not stored in n8n's database; n8n's memory. The n8n container takes its image, environment,
 # limits, healthcheck and network layout (internal network with static addresses, second network for the
 # published port) from infra/compose.yml, on another subnet. Only bf-test-n8n-* containers, networks and
 # volumes, on a random loopback port, removed on exit; it never touches the live stack.
@@ -139,12 +139,20 @@ last=$(control GET /status | jq -c '.last | {driver, outcome, phasesRun, phasesS
 [[ $(jq -r '.driver + " " + .outcome' <<<"$last") == "n8n ok" ]] || fail "last cycle: $last"
 say "PASS n8n drove $(($(jq length "$WORK/driven") - 2)) phases in order: $last"
 
-# 4. A worker with another token: begin answers 401, which must be an error, not a silent skip.
+# 4. The tick after that: a pass fails (n8n-smoke-worker.mjs), the cycle goes on.
+[[ $(control GET /status | jq -c .last.failedPhases) == '[]' ]] || fail "the good cycle lists failed phases"
+wait_calls "[.[$own:][] | select(.call | endswith(\"/end\"))] | length == 2" "a cycle with a failed phase"
+last=$(control GET /status | jq -c '.last | {outcome, phasesRun, failedPhases}')
+[[ $(jq -c '[.outcome, .failedPhases]' <<<"$last") == '["ok",[{"name":"review-summaries","error":"smoke failure"}]]' ]] || fail "last cycle: $last"
+say "PASS a failed phase does not end the cycle: $last"
+sleep 2
+
+# 5. A worker with another token: begin answers 401, which must be an error, not a silent skip.
 start_worker "$(tr 0-9a-f a-f0-9 <<<"$TOKEN")"
 wait_calls 'any(.[]; .status == 401)' "a refused begin"
 sleep 5
 
-# 5. What n8n stored: one row per execution with the last of the three end nodes it names.
+# 6. What n8n stored: one row per execution with the last of the four end nodes it names.
 docker exec -i "$N8N" node --input-type=module - "$TOKEN" >"$WORK/executions.json" 2>"$WORK/cli.log" <<'JS' || { cat "$WORK/cli.log"; fail "reading n8n's database"; }
 import { DatabaseSync } from 'node:sqlite';
 const db = new DatabaseSync('/home/node/.n8n/database.sqlite', { readOnly: true });
@@ -153,15 +161,16 @@ const holds = (value) => value !== null && (typeof value === 'string' ? value : 
 const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name);
 const leaks = tables.filter((name) => db.prepare('SELECT * FROM "' + name + '"').all().some((row) => Object.values(row).some(holds)));
 const executions = db.prepare('SELECT e.id, e.status, d.data FROM execution_entity e JOIN execution_data d ON d."executionId"=e.id ORDER BY e.id').all()
-  .map(({ id, status, data }) => ({ id, status, reached: ['skipped', 'refused', 'end'].filter((node) => data.includes('"' + node + '":')).slice(-1) }));
+  .map(({ id, status, data }) => ({ id, status, reached: ['skipped', 'refused', 'end', 'failed phases'].filter((node) => data.includes('"' + node + '":')).slice(-1) }));
 console.log(JSON.stringify({ leaks, executions }));
 JS
 jq -c '.executions[]' "$WORK/executions.json" | sed 's/^/        /'
 stored() { jq -e "[.executions[] | select(.status == \"$1\" and .reached[-1:] == [\"$2\"])] | length > 0" "$WORK/executions.json" >/dev/null; }
 stored success skipped || fail "no successful execution ended in 'skipped'"
 stored success end || fail "no successful execution reached 'end'"
+stored error 'failed phases' || fail "the cycle with a failed phase did not end red"
 stored error refused || fail "the refused begin did not fail its execution"
-say "PASS executions: skipped = success, full cycle = success, wrong token = error"
+say "PASS executions: skipped = success, full cycle = success, failed phase = error, wrong token = error"
 [[ $(jq -c .leaks "$WORK/executions.json") == '[]' ]] || fail "the control token is stored in $(jq -c .leaks "$WORK/executions.json")"
 say "PASS the token is not in n8n's database"
 

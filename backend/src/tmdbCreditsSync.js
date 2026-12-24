@@ -12,13 +12,13 @@ import {
  * Fetch TMDB cast/director credits (and TMDB's own vote score, carried by the
  * same request) for the detail-page cast strip and the person pages.
  *
- * Worker-only. Returns the canonical slugs whose cast strip or tmdb score
- * really changed, for the caller's cache invalidation. Dependencies are
- * injectable so the pass can be tested without a database.
+ * Worker-only. Returns the counts and the canonical slugs whose cast strip or
+ * tmdb score really changed, for the caller's cache invalidation. Dependencies
+ * are injectable so the pass can be tested without a database.
  */
 export async function refreshTmdbCredits(deps = {}) {
   const settings = deps.config ?? config;
-  if (!settings.tmdbEnabled || !settings.tmdbCreditsEnabled || !settings.tmdbApiKey) return [];
+  if (!settings.tmdbEnabled || !settings.tmdbCreditsEnabled || !settings.tmdbApiKey) return { slugs: [], stats: {} };
   const list = deps.listCandidates ?? listTmdbCreditCandidates;
   const fetchCredits = deps.fetchCredits ?? fetchTmdbCredits;
   const record = deps.record ?? recordTmdbCredits;
@@ -26,7 +26,7 @@ export async function refreshTmdbCredits(deps = {}) {
   const recordVote = deps.recordVote ?? recordTmdbVote;
 
   const candidates = await list(settings.tmdbCreditsLimit);
-  if (!candidates.length) return [];
+  if (!candidates.length) return { slugs: [], stats: { checked: 0 } };
 
   const changed = new Set();
   const counts = { ok: 0, empty: 0, not_found: 0, error: 0 };
@@ -54,5 +54,5 @@ export async function refreshTmdbCredits(deps = {}) {
   console.log('[worker] tmdb credits checked=' + candidates.length +
     ' ok=' + counts.ok + ' empty=' + counts.empty +
     ' not_found=' + counts.not_found + ' error=' + counts.error + ' changed=' + changed.size);
-  return [...changed];
+  return { slugs: [...changed], stats: { checked: candidates.length, ...counts } };
 }

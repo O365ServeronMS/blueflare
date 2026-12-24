@@ -45,6 +45,7 @@ function harness({ passes = {}, ...options } = {}) {
     invalidate: async (slugs) => { calls.push('flush ' + slugs.join(',')); await options.onFlush?.(); },
     buildSnapshot: async () => { calls.push('abort-snapshot'); await options.onSnapshot?.(); },
     onLocked: () => calls.push('locked'),
+    onSettled: options.onSettled,
     isStopping: () => state.stopping,
     deadlineMs: options.deadlineMs ?? 10000,
     idleMs: options.idleMs ?? 10000,
@@ -88,6 +89,21 @@ test('a full n8n cycle: strict order, hero before the lock, counts and samples, 
   await assertReleased();
   assert.notEqual(begin('e2').id, cycle.id);
   await cycles.stop();
+});
+
+test('a failed phase does not end the cycle: its answer and the summary name it, later phases run', async () => {
+  const settled = [];
+  const { cycles, begin, run } = harness({
+    onSettled: (outcome) => settled.push(summarizeOutcome(outcome)),
+    passes: { rate: async () => ({ stats: { checked: 8, error: 8, aiError: 'bad JSON' } }), head: async () => ({ stats: { checked: 8, error: 1 } }) }
+  });
+  const cycle = begin();
+  await run(cycle, ...ALL.slice(0, 3));
+  assert.equal((await cycles.runPhase(cycle.id, 'rate')).failure, 'bad JSON');
+  await run(cycle, ...ALL.slice(4));
+  const summary = summarizeOutcome(await cycles.end(cycle.id));
+  assert.deepEqual([summary.outcome, summary.phasesRun, summary.failedPhases], ['ok', 6, [{ name: 'rate', error: 'bad JSON' }]]);
+  assert.deepEqual(settled, [summary], 'once per cycle');
 });
 
 test('begin: busy while a cycle is open, idempotent for the same execution id only', async () => {

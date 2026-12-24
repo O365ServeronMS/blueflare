@@ -232,6 +232,16 @@ export async function readWorkerHeartbeat() {
   }
 }
 
+const alertStateKey = 'worker:alerts';
+
+/** What alerts.js already reported, so that a restarted worker neither repeats nor forgets it. Both reject when Valkey is down. */
+export async function readAlertState() {
+  return JSON.parse(await (await redis()).get(alertStateKey) || 'null');
+}
+export async function writeAlertState(state) {
+  await (await redis()).set(alertStateKey, JSON.stringify(state), { EX: 7 * 24 * 60 * 60 });
+}
+
 export async function redisHealth() {
   const started = Date.now();
   const result = await (await redis()).ping();

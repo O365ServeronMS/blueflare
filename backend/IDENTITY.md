@@ -208,7 +208,7 @@ A script without relative imports can be piped: `docker exec -i -w /app blueflar
 | `tmdb-identity-undo.mjs <changeId>` | reverses one assign/merge (refuses if the identity changed since), pins the row |
 | `provider-identity-report.mjs <out.csv> [--status planned] [--tier overwrite] [--reason R]` | read-only counts + CSV of `provider_identity_reviews` |
 | `catalog-audit-report.mjs <out.csv> [--run <id>] [--status dry-run]` | read-only run summary (detectors, statuses, gate reasons) + actions CSV |
-| `catalog-audit-undo.mjs <actionId>` | reverses one applied action: season fix and merge via `tmdb_identity_changes`, alias/slug/hidden row/moved source from the action's `before` |
+| `catalog-audit-undo.mjs <actionId>` | reverses one applied action: season fix and merge via `tmdb_identity_changes`, alias/slug/hidden row/moved source from the action's `before`; a moved source also takes back the TMDB tuple it filled on the row it landed on (`after.fill`, kept since 2026-12-24), unless that row was pinned or changed since |
 | `catalog-audit-apply.mjs <groupKey>` | applies one group's recorded, unapplied actions now (e.g. over the cap), re-gated, outside `catalogLock` (a handful of groups only); invalidates |
 | `tmdb-match-det-backtest.mjs [--limit 1000] [--status applied\|none]` | replays `gatePassers` on past runs (TMDB only, no model, no write); CSV `movie_id,slug,ai_key,passers,det_key,same`, totals on stderr |
 | `tmdb-ai-backtest.mjs`, `tmdb-ai-classify.mjs`, `tmdb-ai-dryrun.mjs` | development, read-only (call TMDB and the AI module): precision against provider ids, breakdown of rows without identity, dry run on real rows |

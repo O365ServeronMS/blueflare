@@ -93,9 +93,9 @@ dbTest('an apply run fixes the mixed seasons under the lock, logs each write and
   assert.deepEqual([run.status, run.groups, run.finished_at !== null], ['done', 1, true]);
 });
 
-// BUG: undo of set_season throws 23505 (movies_tmdb_tv_season_identity_idx). The moved record filled TMDB season 3
-// on the row it landed on, undoing move_source leaves that fill, and season 3 cannot go back to its old row.
-dbTest('undoing a run newest action first gives the rows back their seasons and sources', { todo: 'undo of set_season hits the season index' }, async () => {
+// The moved record fills TMDB season 3 on the row it lands on. Unless undoing the move takes that back too, season 3
+// is held twice when set_season is undone (movies_tmdb_tv_season_identity_idx).
+dbTest('undoing a run newest action first gives the rows back their seasons and sources', async () => {
   await runCatalogAudit(harness(fixes(await diplomat())).deps);
   for (const { id } of (await logged()).reverse()) assert.equal((await undoAuditAction(id)).action, 'undone');
   assert.deepEqual(await picture(), BROKEN);

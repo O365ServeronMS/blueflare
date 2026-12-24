@@ -593,7 +593,10 @@ export async function upsertCanonical(incoming, { relocate = false } = {}) {
     movie = movie
       ? await updateMovie(client, movie, lookup)
       : await insertMovie(client, await withoutTakenImdb(client, lookup));
+    const beforeFill = movie;
     movie = (await fillTmdbIdentity(client, movie, lookup)) || movie;
+    // The fill is not logged: a caller that may have to take it back needs the row as it was.
+    const filledFrom = movie === beforeFill ? null : beforeFill;
 
     await client.query(
       'INSERT INTO movie_provider_sources (' +
@@ -623,7 +626,7 @@ export async function upsertCanonical(incoming, { relocate = false } = {}) {
     const changed = !previousFingerprint || previousFingerprint !== movieFingerprint(movie) ||
       sourceFingerprint(previousSource) !== sourceFingerprint(currentSourceResult.rows[0]);
     await client.query('COMMIT');
-    return { movie, changed, hiddenSlugs };
+    return { movie, changed, hiddenSlugs, filledFrom };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

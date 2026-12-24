@@ -8,7 +8,7 @@
  */
 import { pool } from './db.js';
 import { rowSeason, seasonInSlug } from './identity.js';
-import { assignTmdbIdentity, rewriteTmdbIdentity, undoTmdbIdentity } from './tmdbIdentity.js';
+import { assignTmdbIdentity, revertTmdbFill, rewriteTmdbIdentity, tmdbFillSnapshot, undoTmdbIdentity } from './tmdbIdentity.js';
 import { sourceSeason } from './catalogAuditExtract.js';
 import { preferredSlug } from './catalogAuditGate.js';
 
@@ -147,15 +147,16 @@ async function moveSource(action, detail, deps) {
   const others = (await pool.query('SELECT * FROM movie_provider_sources WHERE movie_id=$1 AND id<>$2 AND availability', [source.movie_id, source.id])).rows;
   if (!others.length) return blocked('last-source');
   const startedAt = (await pool.query('SELECT now() AS at')).rows[0].at;
-  const { movie } = await reingest(deps, source, true);
+  const { movie, filledFrom } = await reingest(deps, source, true);
   const described = sourceSeason(source).season;
   const before = { sourceId: Number(source.id), movieId: source.movie_id, slug: source.canonical_slug };
   if (movie.id === source.movie_id) return { ...blocked('landed-on-same-row'), rollback: false, before };
   const created = new Date(movie.created_at) >= new Date(startedAt);
+  const fill = filledFrom ? tmdbFillSnapshot(movie, filledFrom) : null;
   const landedSeason = rowSeason(movie);
   const wrong = detail.basis === 'season' && landedSeason !== null && landedSeason !== described;
   if (wrong || (detail.expect && movie.id !== detail.expect && !created)) {
-    await putSourceBack(before, movie.id, created);
+    await putSourceBack(before, { movieId: movie.id, created, fill });
     return { status: 'failed', gate: 'landed-wrong-row', before, after: { movieId: movie.id }, slugs: [] };
   }
   // The row it left still carries fields that record wrote: re-ingest what stays on it.
@@ -164,14 +165,16 @@ async function moveSource(action, detail, deps) {
     try { await reingest(deps, other, false); refreshed.push(Number(other.id)); } catch { /* the next sync retries */ }
   }
   return {
-    status: 'applied', before, after: { movieId: movie.id, slug: movie.canonical_slug, created, refreshed },
+    status: 'applied', before, after: { movieId: movie.id, slug: movie.canonical_slug, created, refreshed, fill },
     slugs: [source.canonical_slug, movie.canonical_slug]
   };
 }
 
-async function putSourceBack(before, landedId, created) {
+/** `fill` (the TMDB tuple the record brought to the row it landed on) is missing on actions logged before it was kept. */
+async function putSourceBack(before, { movieId: landedId, created, fill }) {
   await inTransaction(async (client) => {
     await client.query('UPDATE movie_provider_sources SET movie_id=$2, updated_at=now() WHERE id=$1', [before.sourceId, before.movieId]);
+    if (fill) await revertTmdbFill(client, landedId, fill, { reason: 'catalog-audit:undo_move_source', evidence: { pass: 'catalog-audit', sourceId: before.sourceId } });
     if (created) {
       const left = await client.query('SELECT 1 FROM movie_provider_sources WHERE movie_id=$1 LIMIT 1', [landedId]);
       if (!left.rowCount) await client.query("UPDATE movies SET catalog_state='unavailable', updated_at=now() WHERE id=$1", [landedId]);
@@ -233,7 +236,7 @@ export async function undoAuditAction(actionId) {
   } else if (row.action === 'hide_row') {
     await pool.query("UPDATE movies SET catalog_state=$2, updated_at=now() WHERE id=$1 AND catalog_state='unavailable'", [row.params.movieId, before.catalog_state]);
   } else if (row.action === 'move_source') {
-    await putSourceBack(before, after.movieId, after.created);
+    await putSourceBack(before, after);
   } else {
     return { action: 'noop', reason: 'not-undoable', slugs: [] };
   }

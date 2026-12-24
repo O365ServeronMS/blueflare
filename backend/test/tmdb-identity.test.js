@@ -133,6 +133,19 @@ dbTest('assign writes the identity as pending and logs it; dry-run writes nothin
   assert.equal((await identity.undoTmdbIdentity(result.changeId)).reason, 'already-undone');
 });
 
+dbTest('undo refuses an identity that changed since it was written: another id, type or season', async () => {
+  const m = await movie({ media_type: 'tv', display_type: 'phim-bo', title: 'Film (Phần 2)' });
+  const { changeId } = await identity.assignTmdbIdentity(m.id, { tmdbId: 100, mediaType: 'tv' });
+  const held = await one('SELECT tmdb_id, tmdb_media_type, tmdb_season_number FROM movies WHERE id=$1', [m.id]);
+  assert.deepEqual([Number(held.tmdb_id), held.tmdb_media_type, held.tmdb_season_number], [100, 'tv', 2]);
+  for (const change of ['tmdb_id=101', "tmdb_media_type='movie'", 'tmdb_season_number=3']) {
+    await pool.query('UPDATE movies SET ' + change + ' WHERE id=$1', [m.id]);
+    assert.deepEqual(await identity.undoTmdbIdentity(changeId), { action: 'noop', reason: 'identity-changed-since' }, change);
+    await pool.query('UPDATE movies SET tmdb_id=100, tmdb_media_type=$2, tmdb_season_number=2 WHERE id=$1', [m.id, 'tv']);
+  }
+  assert.equal((await identity.undoTmdbIdentity(changeId)).action, 'undone', 'with the identity it wrote, undo works');
+});
+
 dbTest('undoing two seasons that share an imdb id does not hit the imdb unique index', async () => {
   const one1 = await movie({ media_type: 'series', title: 'Show 1', tmdb_identity_status: 'ineligible' });
   const two = await movie({ media_type: 'series', title: 'Show 2', tmdb_identity_status: 'ineligible' });

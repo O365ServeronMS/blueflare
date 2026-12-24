@@ -503,6 +503,33 @@ export async function rewriteTmdbIdentity(client, movieId, identity, { reason, e
   return { action: 'assigned', changeId, row: written, before };
 }
 
+const holdsTuple = (row, { tmdbId, mediaType, season }) => Number(row.tmdb_id) === Number(tmdbId) &&
+  row.tmdb_media_type === mediaType && (row.tmdb_season_number ?? null) === (season ?? null);
+
+/** What revertTmdbFill needs of an upsert's fill: the tuple on `movie` and the columns of `filledFrom` it replaced. */
+export function tmdbFillSnapshot(movie, filledFrom) {
+  return {
+    tmdbId: Number(movie.tmdb_id), mediaType: movie.tmdb_media_type, season: movie.tmdb_season_number ?? null,
+    before: pickColumns(filledFrom, IDENTITY_COLUMNS)
+  };
+}
+
+/**
+ * Take back a tuple the upsert filled, on a caller-owned transaction, once the record that brought it
+ * leaves the row: a row keeping it blocks the row the record goes back to (unique per show and season,
+ * hidden rows included). A row whose identity changed or was pinned since is left alone.
+ */
+export async function revertTmdbFill(client, movieId, fill, { reason, evidence = null } = {}) {
+  const row = (await client.query('SELECT * FROM movies WHERE id=$1 FOR UPDATE', [movieId])).rows[0];
+  if (!row || row.tmdb_identity_pinned === true || !holdsTuple(row, fill)) return null;
+  const { tmdb_id: tmdbId, tmdb_media_type: mediaType, tmdb_season_number: season } = fill.before;
+  // A score fetched for the tuple goes with it.
+  await restoreIdentity(client, row, { ...fill.before, ratings: mergeRatings(row.ratings, null, { tmdbType: mediaType, tmdbId }) });
+  return logChange(client, {
+    movieId, kind: 'assign', source: 'inferred', tmdbId, mediaType, season, reason, evidence, before: pickColumns(row, IDENTITY_COLUMNS)
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Promotion of verified tmdb_match_* rows
 // ---------------------------------------------------------------------------------------------
@@ -575,6 +602,27 @@ export async function promoteVerifiedMatches({
 // ---------------------------------------------------------------------------------------------
 
 /**
+ * Put the `before` columns back on `row`. movies_imdb_identity_idx allows one season-less row per
+ * (imdb_id, media_type) and seasons of a series share the imdb id, so putting a season back to null can
+ * collide with its sibling: the imdb id of the row being restored is then dropped (it only duplicated
+ * the sibling's) and returned.
+ */
+async function restoreIdentity(client, row, before) {
+  const values = { ...(await withExistingAssets(client, before || {})) };
+  const imdb = 'tmdb_season_number' in values && values.tmdb_season_number == null ? values.imdb_id ?? row.imdb_id : null;
+  const clash = imdb && (await client.query(
+    'SELECT 1 FROM movies WHERE imdb_id=$1 AND media_type=$2 AND tmdb_season_number IS NULL AND id<>$3 LIMIT 1',
+    [imdb, row.media_type, row.id]
+  )).rowCount > 0;
+  if (clash) {
+    await client.query('UPDATE movies SET imdb_id=NULL, updated_at=now() WHERE id=$1', [row.id]);
+    delete values.imdb_id;
+  }
+  await setColumns(client, row.id, values);
+  return clash ? imdb : null;
+}
+
+/**
  * Reverses one tmdb_identity_changes row (kind 'assign' or 'merge'). Refuses when the identity
  * has changed since. Restores the dropped row, its sources, favorites and history, and the
  * survivor's overwritten fields; hero_trending_entries is a derived snapshot and is only moved
@@ -592,37 +640,16 @@ export async function undoTmdbIdentity(changeId) {
     if (change.undone_at) { await client.query('ROLLBACK'); return { action: 'noop', reason: 'already-undone' }; }
     const row = (await client.query('SELECT * FROM movies WHERE id=$1 FOR UPDATE', [change.movie_id])).rows[0];
     if (!row) { await client.query('ROLLBACK'); return { action: 'noop', reason: 'row-missing' }; }
-    const holdsIdentity = Number(row.tmdb_id) === Number(change.tmdb_id) && row.tmdb_media_type === change.media_type &&
-      (row.tmdb_season_number ?? null) === (change.season ?? null);
-    if (!holdsIdentity) { await client.query('ROLLBACK'); return { action: 'noop', reason: 'identity-changed-since' }; }
+    if (!holdsTuple(row, { tmdbId: change.tmdb_id, mediaType: change.media_type, season: change.season })) {
+      await client.query('ROLLBACK');
+      return { action: 'noop', reason: 'identity-changed-since' };
+    }
 
-    // movies_imdb_identity_idx allows one season-less row per (imdb_id, media_type). Seasons of a series
-    // share the imdb id, so putting a season back to null can collide with its sibling: the imdb id of the
-    // row being restored is then dropped (it only duplicated the sibling's), and reported to the caller.
-    let imdbCleared = null;
-    const clearConflictingImdb = async () => {
-      const restored = change.before || {};
-      if (!('tmdb_season_number' in restored) || restored.tmdb_season_number != null) return;
-      const imdb = restored.imdb_id ?? row.imdb_id;
-      if (!imdb) return;
-      const clash = await client.query(
-        'SELECT 1 FROM movies WHERE imdb_id=$1 AND media_type=$2 AND tmdb_season_number IS NULL AND id<>$3 LIMIT 1',
-        [imdb, row.media_type, row.id]
-      );
-      if (!clash.rowCount) return;
-      await client.query('UPDATE movies SET imdb_id=NULL, updated_at=now() WHERE id=$1', [row.id]);
-      imdbCleared = imdb;
-    };
-    const restoreIdentity = async () => {
-      await clearConflictingImdb();
-      const values = { ...(await withExistingAssets(client, change.before || {})) };
-      if (imdbCleared) delete values.imdb_id;
-      await setColumns(client, row.id, values);
-    };
     const slugs = [row.canonical_slug];
     let restoredId = row.id;
+    let imdbCleared = null;
     if (change.kind === 'assign') {
-      await restoreIdentity();
+      imdbCleared = await restoreIdentity(client, row, change.before);
     } else {
       const meta = change.meta || {};
       const merge = (await client.query('SELECT * FROM movie_merges WHERE id=$1', [change.merge_id])).rows[0];
@@ -632,7 +659,7 @@ export async function undoTmdbIdentity(changeId) {
       restoredId = merge.dropped_movie_id;
       slugs.push(merge.dropped_slug);
       // Survivor first (frees the identity if it took it from the holder), then the dropped row.
-      await restoreIdentity();
+      imdbCleared = await restoreIdentity(client, row, change.before);
       await setColumns(client, row.id, await withExistingAssets(client, meta.changedBefore || {}));
       await client.query('DELETE FROM movie_slug_aliases WHERE slug=$1', [merge.dropped_slug]);
       await client.query('INSERT INTO movies SELECT (jsonb_populate_record(null::movies, $1::jsonb)).*', [JSON.stringify(await withExistingAssets(client, merge.dropped_row))]);

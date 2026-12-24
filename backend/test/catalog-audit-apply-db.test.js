@@ -228,7 +228,7 @@ dbTest('catalog audit apply: move_source re-ingests the record onto the row of i
   const { row, source, move, asked } = await mixedSeasons();
   const applied = await move({ basis: 'season', expect: third.id });
   assert.equal(applied.status, 'applied', JSON.stringify(applied));
-  assert.deepEqual([applied.after.movieId, applied.after.created, applied.after.refreshed.length], [third.id, false, 1]);
+  assert.deepEqual([applied.after.movieId, applied.after.created, applied.after.refreshed.length, applied.after.fill], [third.id, false, 1, null]);
   assert.deepEqual(await sourcesOf(third.id), ['auditapply-move-kk3', 'auditapply-move-phan-3']);
   assert.deepEqual(await sourcesOf(row.id), ['auditapply-move-phan-2']);
   assert.deepEqual(asked, ['kkphim:auditapply-move-kk3', 'nguonc:auditapply-move-phan-2'], 'the record, then what stays on the row');
@@ -260,6 +260,73 @@ dbTest('catalog audit apply: move_source puts the record back when it lands on a
   assert.deepEqual([failed.status, failed.gate, failed.slugs], ['failed', 'landed-wrong-row', []]);
   assert.deepEqual(await sourcesOf(row.id), ['auditapply-move-kk3', 'auditapply-move-phan-2']);
   assert.equal((await movie(failed.after.movieId)).catalog_state, 'unavailable', 'the page made on the way is hidden');
+});
+
+const SHOW = 970040;
+const withTmdb = (season) => seasonRecord('kkphim', 'auditapply-move-kk3', season, { tmdbId: SHOW, tmdbMediaType: 'tv', tmdbSeasonNumber: season });
+const tuple = async (id) => (await identityOf(id)).slice(0, 3);
+const undoMove = async (source, applied) => {
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal((await audit.undoAuditAction(await store('move_source', { sourceId: Number(source.id) }, applied))).action, 'undone');
+};
+
+dbTest('catalog audit apply: a page move_source made gives up its TMDB season when the move is undone or lands wrong', async () => {
+  const { source, move } = await mixedSeasons({ answer: withTmdb(3) });
+  const applied = await move();
+  assert.deepEqual(await tuple(applied.after.movieId), [SHOW, 'tv', 3]);
+  await undoMove(source, applied);
+  assert.deepEqual(await tuple(applied.after.movieId), [null, null, null], 'a hidden row would still block the season');
+  const { rows: [change] } = await pool.query('SELECT kind, reason, tmdb_id, before FROM tmdb_identity_changes WHERE movie_id=$1', [applied.after.movieId]);
+  assert.deepEqual([change.kind, change.reason, change.tmdb_id, change.before.tmdb_season_number], ['assign', 'catalog-audit:undo_move_source', null, 3]);
+
+  await pool.query('DELETE FROM movies');
+  const wrong = await (await mixedSeasons({ answer: withTmdb(5) })).move();
+  assert.equal(wrong.gate, 'landed-wrong-row');
+  assert.deepEqual([await tuple(wrong.after.movieId), (await movie(wrong.after.movieId)).catalog_state], [[null, null, null], 'unavailable']);
+});
+
+dbTest('catalog audit apply: undoing move_source gives an existing row the exact identity it had', async () => {
+  const { movie: third } = await repo.upsertCanonical(seasonRecord('nguonc', 'auditapply-move-phan-3', 3));
+  const { movie: sibling } = await repo.upsertCanonical(seasonRecord('nguonc', 'auditapply-move-other', 9));
+  await pool.query("UPDATE movies SET tmdb_id=$2, tmdb_media_type='tv', tmdb_id_source='inferred', tmdb_identity_status='verified', imdb_id='tt9700401', " +
+    "ratings='{\"imdb\":7}' WHERE id=$1", [third.id, SHOW]);
+  const identity = async () => (await pool.query(
+    'SELECT tmdb_id::int AS id, tmdb_season_number AS season, tmdb_id_source AS source, tmdb_identity_status AS status, tmdb_identity_pinned AS pinned, ratings, imdb_id AS imdb ' +
+    'FROM movies WHERE id=$1', [third.id])).rows[0];
+  const original = await identity();
+  const { source, move } = await mixedSeasons({ answer: withTmdb(3) });
+  const applied = await move({ basis: 'season', expect: third.id });
+  assert.deepEqual([(await identity()).season, (await identity()).status], [3, 'pending'], 'the record filled the empty season');
+  // While this row was season 3, a season-less row could take the shared imdb id (movies_imdb_identity_idx).
+  await pool.query("UPDATE movies SET imdb_id='tt9700401' WHERE id=$1", [sibling.id]);
+  await pool.query("UPDATE movies SET ratings=ratings || $2::jsonb WHERE id=$1", [third.id, { tmdb: 8, tmdb_count: 10, tmdb_src: 'movie:1' }]);
+  await undoMove(source, applied);
+  assert.deepEqual(await identity(), { ...original, imdb: null }, 'back to what it was, without the imdb id now held elsewhere or a score of another title');
+});
+
+dbTest('catalog audit apply: undoing move_source leaves an identity that was pinned or changed since', async () => {
+  for (const [slug, change, expected] of [
+    ['pinned', 'tmdb_identity_pinned=true', [SHOW, 'tv', 3, true]],
+    ['changed', 'tmdb_season_number=4', [SHOW, 'tv', 4, false]]
+  ]) {
+    await pool.query('DELETE FROM movies');
+    const { row, source, move } = await mixedSeasons({ answer: withTmdb(3) });
+    const applied = await move();
+    await pool.query('UPDATE movies SET ' + change + ' WHERE id=$1', [applied.after.movieId]);
+    await undoMove(source, applied);
+    assert.deepEqual(await sourcesOf(row.id), ['auditapply-move-kk3', 'auditapply-move-phan-2'], slug + ': the source still goes back');
+    const now = await identityOf(applied.after.movieId);
+    assert.deepEqual([...now.slice(0, 3), Boolean(now[3])], expected, slug);
+  }
+});
+
+dbTest('catalog audit apply: a move logged before the fill was kept can still be undone', async () => {
+  const { row, source, move } = await mixedSeasons({ answer: withTmdb(3) });
+  const applied = await move();
+  delete applied.after.fill;
+  await undoMove(source, applied);
+  assert.deepEqual(await sourcesOf(row.id), ['auditapply-move-kk3', 'auditapply-move-phan-2']);
+  assert.deepEqual(await tuple(applied.after.movieId), [SHOW, 'tv', 3], 'what the row held before is not known: left alone');
 });
 
 dbTest('catalog audit apply: move_source refuses a gone source, a last source and a provider that is off', async () => {

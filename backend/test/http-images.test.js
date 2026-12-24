@@ -80,7 +80,9 @@ dbTest('/i/m and /i/d: 200 image/webp in the two fixed sizes, immutable, built o
     assert.equal(Number(first.headers.get('content-length')), first.buffer.length);
     const meta = await sharp(first.buffer).metadata();
     assert.deepEqual([meta.format, meta.width, meta.height], ['webp', width, height]);
-    assert.equal(ctx.fake.calls({ prefix: '/img/' }).length, 1);
+    const [source, ...more] = ctx.fake.calls({ prefix: '/img/' });
+    assert.deepEqual([source.listener, source.path, source.headers.host, more.length],
+      ['https', '/img/poster-03.png', 'localhost:' + ctx.fake.httpsPort, 0]);
 
     const second = await get('/i/' + variant + '/' + assetId + '.webp');
     assert.equal(second.status, 200);

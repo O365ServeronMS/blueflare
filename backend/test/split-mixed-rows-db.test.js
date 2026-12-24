@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { openDb } from '../testkit/db.js';
+import { providerRecord } from '../testkit/records.js';
 
-// The database tests run only against a throwaway database (TEST_DATABASE_URL, name must contain "test").
-const TEST_DB = process.env.TEST_DATABASE_URL || '';
-if (TEST_DB) process.env.DATABASE_URL = TEST_DB;
-const dbTest = TEST_DB && /test/i.test(new URL(TEST_DB).pathname) ? test : test.skip;
-test.after(async () => { if (TEST_DB) await (await import('../src/db.js')).pool.end(); });
+// Gate: TEST_DATABASE_URL (testkit/db.js): a database of its own, emptied before each dbTest.
+const { dbTest, pool } = await openDb('split-mixed-rows');
 
 const { applySplitStep, loadSplitState, ownContent, plannedPlaces, resolveSplitPlan, undoSplitEntry } = await import('../tools/split-mixed-rows.mjs');
 
@@ -68,13 +67,9 @@ test('ownContent: NguonC wins except for a year one early, KKPhim fills its gaps
 
 const PREFIX = 'splitmix-';
 const TMDB = 92000001;
-const record = (slug, title, originalTitle, year, overrides = {}) => ({
-  provider: 'kkphim', providerMovieId: 'kk-' + PREFIX + slug, providerSlug: PREFIX + slug, priority: 20,
-  title, originalTitle, normalizedTitle: title.toLowerCase(), normalizedOriginalTitle: originalTitle.toLowerCase(),
-  mediaType: 'movie', displayType: 'single', year, tmdbId: null, tmdbMediaType: null, tmdbSeasonNumber: null, imdbId: null,
-  overview: 'Nội dung ' + title, thumbSourceUrl: null, posterSourceUrl: null, quality: 'HD', language: null, status: null,
-  episodeCurrent: 'Full', episodeTotal: '1', duration: null, actors: ['Diễn viên ' + title], directors: [], genres: [], countries: [],
-  ratings: {}, metadata: {}, streams: [], providerUpdatedAt: null, ...overrides
+const record = (slug, title, originalTitle, year, overrides = {}) => providerRecord(PREFIX + slug, {
+  title, originalTitle, year, overview: 'Nội dung ' + title, quality: 'HD', episodeCurrent: 'Full', episodeTotal: '1',
+  actors: ['Diễn viên ' + title], ...overrides
 });
 const ids = { tmdbId: TMDB, tmdbMediaType: 'movie', imdbId: 'tt92000001' };
 const DETAILS = {
@@ -86,43 +81,36 @@ const kk = (slug) => 'kkphim:' + PREFIX + slug;
 
 /** One row holding three films (the state the first import left), and the page the third one already has elsewhere. */
 async function withMixedRow(run) {
-  const { pool, migrate } = await import('../src/db.js');
   const { upsertCanonical } = await import('../src/repository.js');
   const { rewriteTmdbIdentity } = await import('../src/tmdbIdentity.js');
-  await migrate();
-  const cleanup = () => pool.query(
-    "DELETE FROM movies WHERE canonical_slug LIKE $1 OR canonical_slug LIKE 'undone-%' OR canonical_slug LIKE 'undoing-%'", [PREFIX + '%']);
-  await cleanup();
-  try {
-    const row = (await upsertCanonical(DETAILS.risk)).movie;
-    const page = (await upsertCanonical(record('moon-page', 'Hai Nguyệt', 'Moon', 1998, { provider: 'nguonc', providerMovieId: 'nc-moon' }))).movie;
-    await pool.query("UPDATE movies SET canonical_slug=$2, title='Cánh Đồng Hoang', year=1979, overview='của phim khác' WHERE id=$1", [row.id, PREFIX + 'field']);
-    for (const slug of ['field', 'moon']) {
-      await pool.query(
-        "INSERT INTO movie_provider_sources (movie_id, provider, provider_movie_id, provider_slug, priority, metadata) VALUES ($1,'kkphim',$2,$3,20,'{}')",
-        [row.id, DETAILS[slug].providerMovieId, DETAILS[slug].providerSlug]);
-    }
-    const plan = [{
-      row: PREFIX + 'field', rename: PREFIX + 'risk', keep: [kk('risk')],
-      out: [{ sources: [kk('field')], slug: PREFIX + 'field' }, { sources: [kk('moon')], into: PREFIX + 'moon-page', pin: true }]
-    }];
-    const recorded = [];
-    const deps = {
-      pool, upsert: upsertCanonical, record: (entry) => recorded.push(entry), forget: (entry) => recorded.splice(recorded.indexOf(entry), 1),
-      detail: async (key) => DETAILS[key.slice(('kkphim:' + PREFIX).length)],
-      clearIdentity: (client, movieId) => rewriteTmdbIdentity(client, movieId, null, { reason: 'split-mixed-rows' })
-    };
-    const picture = async () => (await pool.query(
-      'SELECT m.canonical_slug AS slug, m.title, m.year, m.overview, m.tmdb_id::text AS tmdb, m.imdb_id AS imdb, m.catalog_state AS state, ' +
-      'm.tmdb_identity_pinned AS pin, (SELECT array_agg(s.provider_slug ORDER BY s.provider_slug) FROM movie_provider_sources s WHERE s.movie_id=m.id) AS sources ' +
-      "FROM movies m WHERE m.canonical_slug LIKE $1 ORDER BY m.canonical_slug", [PREFIX + '%'])).rows;
-    const steps = async (entries) => {
-      const { steps: resolved, errors } = resolveSplitPlan(entries, await loadSplitState(pool, entries));
-      assert.deepEqual(errors, []);
-      return resolved;
-    };
-    await run({ pool, row, page, plan, deps, recorded, picture, steps });
-  } finally { await cleanup(); }
+  const row = (await upsertCanonical(DETAILS.risk)).movie;
+  const page = (await upsertCanonical(record('moon-page', 'Hai Nguyệt', 'Moon', 1998, { provider: 'nguonc', providerMovieId: 'nc-moon' }))).movie;
+  await pool.query("UPDATE movies SET canonical_slug=$2, title='Cánh Đồng Hoang', year=1979, overview='của phim khác' WHERE id=$1", [row.id, PREFIX + 'field']);
+  for (const slug of ['field', 'moon']) {
+    await pool.query(
+      "INSERT INTO movie_provider_sources (movie_id, provider, provider_movie_id, provider_slug, priority, metadata) VALUES ($1,'kkphim',$2,$3,20,'{}')",
+      [row.id, DETAILS[slug].providerMovieId, DETAILS[slug].providerSlug]);
+  }
+  const plan = [{
+    row: PREFIX + 'field', rename: PREFIX + 'risk', keep: [kk('risk')],
+    out: [{ sources: [kk('field')], slug: PREFIX + 'field' }, { sources: [kk('moon')], into: PREFIX + 'moon-page', pin: true }]
+  }];
+  const recorded = [];
+  const deps = {
+    pool, upsert: upsertCanonical, record: (entry) => recorded.push(entry), forget: (entry) => recorded.splice(recorded.indexOf(entry), 1),
+    detail: async (key) => DETAILS[key.slice(('kkphim:' + PREFIX).length)],
+    clearIdentity: (client, movieId) => rewriteTmdbIdentity(client, movieId, null, { reason: 'split-mixed-rows' })
+  };
+  const picture = async () => (await pool.query(
+    'SELECT m.canonical_slug AS slug, m.title, m.year, m.overview, m.tmdb_id::text AS tmdb, m.imdb_id AS imdb, m.catalog_state AS state, ' +
+    'm.tmdb_identity_pinned AS pin, (SELECT array_agg(s.provider_slug ORDER BY s.provider_slug) FROM movie_provider_sources s WHERE s.movie_id=m.id) AS sources ' +
+    "FROM movies m WHERE m.canonical_slug LIKE $1 ORDER BY m.canonical_slug", [PREFIX + '%'])).rows;
+  const steps = async (entries) => {
+    const { steps: resolved, errors } = resolveSplitPlan(entries, await loadSplitState(pool, entries));
+    assert.deepEqual(errors, []);
+    return resolved;
+  };
+  await run({ pool, row, page, plan, deps, recorded, picture, steps });
 }
 
 dbTest('apply: each film ends on its own page with its own content, undo puts the row back', async () => {

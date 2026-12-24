@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { openDb } from '../testkit/db.js';
 
-// The database tests run only against a throwaway database (TEST_DATABASE_URL, name must contain
-// "test"); db.js reads DATABASE_URL at import time, so it is set before anything is imported.
-const TEST_DB = process.env.TEST_DATABASE_URL || '';
-if (TEST_DB) process.env.DATABASE_URL = TEST_DB;
-const dbTest = TEST_DB && /test/i.test(new URL(TEST_DB).pathname) ? test : test.skip;
+// Gate: TEST_DATABASE_URL (testkit/db.js): a database of its own, emptied before each dbTest.
+const { dbTest, pool } = await openDb('tmdb-identity');
 
 const identity = await import('../src/tmdbIdentity.js');
 const { chooseSurvivor, mergeGuard, needsSeasonCount, resolveSeason, validateIdentity } = identity;
@@ -81,8 +79,6 @@ test('promoteVerifiedMatches: off does nothing; dry-run counts plans and pages b
 
 // ---- database (throwaway DB) -----------------------------------------------------------------
 
-let pool;
-let migrate;
 let seq = 0;
 
 async function movie(over = {}) {
@@ -112,20 +108,7 @@ async function user() {
 const one = async (sql, params) => (await pool.query(sql, params)).rows[0];
 const count = async (sql, params) => Number((await one(sql, params)).n);
 
-async function reset() {
-  await pool.query('TRUNCATE movies, users, movie_merges, tmdb_identity_changes, image_assets CASCADE');
-}
-
-test.before(async () => {
-  if (!TEST_DB) return;
-  ({ pool } = await import('../src/db.js'));
-  ({ migrate } = await import('../src/db.js'));
-  await migrate();
-});
-test.after(async () => { if (pool) await pool.end(); });
-
 dbTest('assign writes the identity as pending and logs it; dry-run writes nothing', async () => {
-  await reset();
   const m = await movie({ tmdb_identity_status: 'ineligible' });
   const dry = await identity.assignTmdbIdentity(m.id, { tmdbId: 100, mediaType: 'movie' }, { mode: 'dry-run' });
   assert.equal(dry.action, 'planned');
@@ -151,7 +134,6 @@ dbTest('assign writes the identity as pending and logs it; dry-run writes nothin
 });
 
 dbTest('undoing two seasons that share an imdb id does not hit the imdb unique index', async () => {
-  await reset();
   const one1 = await movie({ media_type: 'series', title: 'Show 1', tmdb_identity_status: 'ineligible' });
   const two = await movie({ media_type: 'series', title: 'Show 2', tmdb_identity_status: 'ineligible' });
   const first = await identity.assignTmdbIdentity(one1.id, { tmdbId: 300, mediaType: 'tv', season: 1 });
@@ -169,7 +151,6 @@ dbTest('undoing two seasons that share an imdb id does not hit the imdb unique i
 });
 
 dbTest('a series with no evident season is blocked, logged once and left alone', async () => {
-  await reset();
   const m = await movie({ media_type: 'series', title: 'Archer' });
   const input = { tmdbId: 200, mediaType: 'tv', numberOfSeasons: 5 };
   const first = await identity.assignTmdbIdentity(m.id, input);
@@ -183,7 +164,6 @@ dbTest('a series with no evident season is blocked, logged once and left alone',
 });
 
 dbTest('two rows of one page merge: sources, favorites, history, aliases, reviews move; undo restores', async () => {
-  await reset();
   const holder = await movie({ slug: 'dune', tmdb_id: 300, tmdb_media_type: 'movie', tmdb_id_source: 'provider', tmdb_identity_status: 'verified', created_at: '2024-02-01' });
   const target = await movie({ slug: 'dune-nguonc', overview: 'only on target', created_at: '2024-01-01' });
   const holderSource = await source(holder.id, 'kkphim', 'dune');
@@ -241,7 +221,6 @@ dbTest('two rows of one page merge: sources, favorites, history, aliases, review
 });
 
 dbTest('the row that lacks the id survives when it has more providers; the identity moves to it', async () => {
-  await reset();
   const holder = await movie({ slug: 'solo', tmdb_id: 400, tmdb_media_type: 'movie', tmdb_id_source: 'provider', tmdb_identity_status: 'verified', created_at: '2024-02-01' });
   const target = await movie({ slug: 'both', created_at: '2024-01-01' });
   await source(holder.id, 'nguonc', 'solo');
@@ -257,7 +236,6 @@ dbTest('the row that lacks the id survives when it has more providers; the ident
 });
 
 dbTest('undo restores a merged row whose image asset was purged since: the asset id goes null, the source url stays', async () => {
-  await reset();
   const asset = async (url) => (await one('INSERT INTO image_assets (source_url) VALUES ($1) RETURNING id', [url])).id;
   const keptAsset = await asset('https://img.test/kept.jpg');
   const goneAsset = await asset('https://img.test/gone.jpg');
@@ -279,7 +257,6 @@ dbTest('undo restores a merged row whose image asset was purged since: the asset
 });
 
 dbTest('undo of an assign whose snapshotted tmdb asset was purged since restores the identity with that asset null', async () => {
-  await reset();
   const oldAsset = (await one('INSERT INTO image_assets (source_url) VALUES ($1) RETURNING id', ['https://img.test/old-tmdb.jpg'])).id;
   const m = await movie({ slug: 'purged-before', tmdb_identity_status: 'ineligible', tmdb_thumb_asset_id: oldAsset });
   const result = await identity.assignTmdbIdentity(m.id, { tmdbId: 600, mediaType: 'movie' });
@@ -294,7 +271,6 @@ dbTest('undo of an assign whose snapshotted tmdb asset was purged since restores
 });
 
 dbTest('three rows converge on one page one call at a time, and the second tv season stays separate', async () => {
-  await reset();
   const a = await movie({ slug: 'a', media_type: 'series', title: 'Show (Phần 1)', created_at: '2024-01-01' });
   const b = await movie({ slug: 'b', media_type: 'series', title: 'Show (Phần 1) b', created_at: '2024-01-02', tmdb_season_number: 1 });
   const c = await movie({ slug: 'c-phan-1', media_type: 'series', title: 'Show c', created_at: '2024-01-03' });
@@ -316,7 +292,6 @@ dbTest('three rows converge on one page one call at a time, and the second tv se
 });
 
 dbTest('inferred identity is not folded into a row with a different imdb id', async () => {
-  await reset();
   await movie({ slug: 'h', tmdb_id: 600, tmdb_media_type: 'movie', imdb_id: 'tt1', tmdb_id_source: 'provider' });
   const t = await movie({ slug: 't', imdb_id: 'tt2' });
   const result = await identity.assignTmdbIdentity(t.id, { tmdbId: 600, mediaType: 'movie' });
@@ -325,7 +300,6 @@ dbTest('inferred identity is not folded into a row with a different imdb id', as
 });
 
 dbTest('a unique-index race returns conflict and leaves the data untouched', async () => {
-  await reset();
   const t = await movie({ slug: 'race' });
   // Simulate a sync inserting the holder between the plan and the write: make the first plan
   // see no holder by hiding the row from it, then let the real index refuse the write.
@@ -360,7 +334,6 @@ dbTest('a unique-index race returns conflict and leaves the data untouched', asy
 });
 
 dbTest('promoteVerifiedMatches applies a small batch, skips blocked titles on the next call', async () => {
-  await reset();
   const ok = await movie({ slug: 'ok', tmdb_match_status: 'verified', tmdb_match_id: 800, tmdb_match_media_type: 'movie' });
   const bad = await movie({ slug: 'bad', media_type: 'series', title: 'Bad', tmdb_match_status: 'verified', tmdb_match_id: 801, tmdb_match_media_type: 'tv' });
   const dry = await identity.promoteVerifiedMatches({ mode: 'dry-run', seasonsFor: async () => 3 });
@@ -376,7 +349,6 @@ dbTest('promoteVerifiedMatches applies a small batch, skips blocked titles on th
 });
 
 dbTest('merge keeps the dropped row score when the survivor has none, and a self-fetched tmdb score wins', async () => {
-  await reset();
   const holder = await movie({ slug: 'rt-holder', tmdb_id: 410, tmdb_media_type: 'movie', tmdb_id_source: 'provider', tmdb_identity_status: 'verified',
     ratings: JSON.stringify({ tmdb: 3.1, tmdb_count: 2, imdb: null }) });
   const target = await movie({ slug: 'rt-target',
@@ -390,7 +362,6 @@ dbTest('merge keeps the dropped row score when the survivor has none, and a self
 });
 
 dbTest('merge drops a stale self-fetched score on the survivor instead of re-writing it', async () => {
-  await reset();
   const holder = await movie({ slug: 'st-holder', tmdb_id: 411, tmdb_media_type: 'movie', tmdb_id_source: 'provider', tmdb_identity_status: 'verified',
     ratings: JSON.stringify({ tmdb: 9.9, tmdb_count: 500, tmdb_src: 'tv:999' }) });
   const target = await movie({ slug: 'st-target', ratings: JSON.stringify({ imdb: 7.0, imdb_count: 10 }) });
@@ -405,7 +376,6 @@ dbTest('merge drops a stale self-fetched score on the survivor instead of re-wri
 });
 
 dbTest('provider options: replace ignores the stored season, respectPin, holder-pinned before merge-disabled, pin on apply and undo', async () => {
-  await reset();
   const opts = { source: 'provider', mode: 'dry-run', replace: true, guard: true, respectPin: true };
   // replace: a stored season 3 is ignored; the title marker (Phần 2) decides.
   const series = await movie({ media_type: 'series', title: 'Show (Phần 2)', slug: 'show-phan-2', tmdb_id: 500, tmdb_media_type: 'tv', tmdb_season_number: 3 });
@@ -446,7 +416,6 @@ dbTest('provider options: replace ignores the stored season, respectPin, holder-
 });
 
 dbTest('migration 040 pins rows settled by the catalog audit or an undo, and nothing else', async () => {
-  await reset();
   const { readFile } = await import('node:fs/promises');
   const sql = await readFile(new URL('../migrations/040_backfill_identity_pins.sql', import.meta.url), 'utf8');
   const audited = await movie({ slug: 'audited' });

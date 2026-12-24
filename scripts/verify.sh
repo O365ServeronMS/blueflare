@@ -169,9 +169,9 @@ check_backend() {
 
 # The tests gated on TEST_DATABASE_URL skip in check_backend. Here they run against throwaway
 # PostgreSQL and Valkey containers (TEST_DATABASE_URL, TEST_REDIS_URL), removed afterwards;
-# production is never touched. The files share one database and some TRUNCATE it, so they run
-# one at a time (--test-concurrency=1); the http/testkit files copy their own database from a
-# template. Coverage merges into check_backend's (--clean=false), so the summary covers both.
+# production is never touched. Every file that writes copies its own database from a template; the files
+# still run one at a time (--test-concurrency=1) because production shares this host. Coverage merges
+# into check_backend's (--clean=false), so the summary covers both.
 # VERIFY_DB=0 skips this check.
 check_backend_db() {
   backend_ready || return 1
@@ -185,14 +185,19 @@ check_backend_db() {
   return 1
 }
 
-# --full: backend files gated on TEST_WORKER_CYCLE spawn the real worker; outside the coverage
-# summary so the fast tier and the full tier compare against the same baseline.
+# --full: backend files gated on TEST_WORKER_CYCLE spawn the real worker, whose c8 numbers go to their
+# own summary (the ratchet's `worker-cycle` side): the fast tier's summary must not depend on this one
+# having run. Only src/worker*.js: the fast tier measures the modules the cycle calls.
 check_worker_cycle() {
   backend_ready || return 1
   start_test_services cycle || return 1
   cd backend || return 1
   # shellcheck disable=SC2046
-  TEST_WORKER_CYCLE=1 node --test --test-concurrency=1 $(sed 's#^backend/##' <<<"$1")
+  TEST_WORKER_CYCLE=1 node_modules/.bin/c8 --all --src src --include 'src/worker*.js' --reporter=json-summary \
+    --reporter=text-summary --reports-dir coverage/worker-cycle --temp-directory coverage/worker-cycle/tmp \
+    node --test --test-concurrency=1 $(sed 's#^backend/##' <<<"$1") && return 0
+  rm -f coverage/worker-cycle/coverage-summary.json
+  return 1
 }
 
 check_vitest() {
@@ -206,9 +211,10 @@ check_vitest() {
   npx vitest run
 }
 
-# This run's summaries against coverage-baseline.json (the ratchet's own unit test runs in `scripts`).
+# check_coverage <sides>: this run's summaries against coverage-baseline.json (the ratchet's own unit
+# test runs in `scripts`).
 check_coverage() {
-  node scripts/coverage-ratchet.mjs check --since "$RUN_START_MS"
+  node scripts/coverage-ratchet.mjs check --sides "$1" --since "$RUN_START_MS"
 }
 
 # vitest only runs what vitest.config.ts includes; a test file outside those
@@ -336,7 +342,7 @@ write_summary() {
       printf '| `%s` | **RUNNING** | | the step ended here (timeout or kill); its log is in the artifact |\n' "$running"
       return 0
     fi
-    cov=$(grep -E '^(backend|frontend): total |DROP > |^notice: (backend|frontend)' "$LOG_DIR/coverage.log" 2>/dev/null)
+    cov=$(grep -hE '^(backend|frontend|worker-cycle): total |DROP > |^notice: ' "$LOG_DIR/coverage.log" "$LOG_DIR/cycle-cov.log" 2>/dev/null)
     if [[ -n "$cov" ]]; then
       printf '\n**Coverage (lines)**\n\n'
       while IFS= read -r r; do printf -- '- %s\n' "$(md_cell "$r")"; done <<<"$cov"
@@ -387,7 +393,7 @@ else
   fi
 
   # After backend-db and vitest: compares only the summaries this run wrote.
-  run coverage check_coverage
+  run coverage check_coverage backend,frontend
 
   if touches '^infra/|^backend/\.env\.example$'; then
     run compose check_compose
@@ -446,6 +452,7 @@ if ((full)); then
     skip worker-cycle "no TEST_WORKER_CYCLE test files yet"
   else
     run worker-cycle heavy check_worker_cycle "$cycle_files"
+    run cycle-cov check_coverage worker-cycle
   fi
   # e2e.sh checks memory and takes $HEAVY_LOCK itself; holding it here would deadlock.
   if [[ -x scripts/e2e.sh ]]; then

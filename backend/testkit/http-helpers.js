@@ -41,9 +41,13 @@ export async function stopProcess(handle, { graceMs = 10000 } = {}) {
   return handle.stop();
 }
 
+/** What a request path must never call (root CLAUDE.md, "Background jobs"); source images are the API's to fetch. */
+const WORKER_ONLY = ['/nguonc', '/kkphim', '/tmdb/', '/mdblist', '/revalidate'];
+
 /**
  * Open the stack, seed it and spawn the API. Returns a context whose `close()` tears everything
- * down step by step (each step runs even when an earlier one failed).
+ * down step by step (each step runs even when an earlier one failed). It fails the file when the API
+ * did not exit cleanly on SIGTERM or called a provider, TMDB or MDBList (since the last fake.reset()).
  * `prepare(ctx)` runs after the seed and before the API starts (extra rows for this file).
  */
 export async function openHttpContext(label, { env = {}, prepare } = {}) {
@@ -59,7 +63,10 @@ export async function openHttpContext(label, { env = {}, prepare } = {}) {
       const exit = await stopProcess(ctx.api);
       if (exit && (exit.code !== 0 || exit.signal)) throw new Error('api exited ' + JSON.stringify(exit) + ' on SIGTERM:\n' + ctx.api.tail());
     };
-    for (const step of [stopApi, () => ctx.fake?.close(), () => ctx.stack?.close()]) {
+    const noWorkerCalls = () => assert.deepEqual(
+      WORKER_ONLY.flatMap((prefix) => ctx.fake?.calls({ prefix }) ?? []).map((made) => made.method + ' ' + made.path), [],
+      'the API called something only the worker may call');
+    for (const step of [stopApi, noWorkerCalls, () => ctx.fake?.close(), () => ctx.stack?.close()]) {
       try { await step(); } catch (error) { errors.push(error); }
     }
     if (errors.length) throw errors[0];

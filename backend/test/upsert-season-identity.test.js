@@ -3,6 +3,7 @@ import test from 'node:test';
 import { pool } from '../src/db.js';
 import { upsertCanonical } from '../src/repository.js';
 import { identityConflict, incomingSeason, rowSeason } from '../src/identity.js';
+import { providerRecord } from '../testkit/records.js';
 
 // Production state 2026-10-15 for The Diplomat (TMDB tv 203857, IMDb tt17491088, an id
 // every season shares): one canonical row per season 1-3, each holding the series imdb id.
@@ -78,15 +79,10 @@ async function withFakePool(client, run) {
   }
 }
 
-const season4 = {
-  provider: 'kkphim', providerMovieId: 'kk-diplomat-4', providerSlug: 'nha-ngoai-giao-phan-4', priority: 20,
-  title: 'Nhà Ngoại Giao (Phần 4)', originalTitle: 'The Diplomat (Season 4)', normalizedTitle: 'nha ngoai giao phan 4',
-  normalizedOriginalTitle: 'the diplomat season 4', mediaType: 'tv', displayType: 'series', year: 2026,
-  tmdbId: 203857, tmdbMediaType: 'tv', tmdbSeasonNumber: 4, imdbId: 'tt17491088',
-  overview: null, thumbSourceUrl: null, posterSourceUrl: null, quality: null, language: null, status: null,
-  episodeCurrent: null, episodeTotal: '8', duration: null, actors: [], directors: [], genres: [], countries: [],
-  ratings: {}, metadata: {}, streams: [], providerUpdatedAt: null
-};
+const season4 = providerRecord('nha-ngoai-giao-phan-4', {
+  providerMovieId: 'kk-diplomat-4', title: 'Nhà Ngoại Giao (Phần 4)', originalTitle: 'The Diplomat (Season 4)', mediaType: 'tv',
+  year: 2026, tmdbId: 203857, tmdbMediaType: 'tv', tmdbSeasonNumber: 4, imdbId: 'tt17491088', episodeTotal: '8'
+});
 
 test('a new KKPhim season sharing the series imdb id gets its own row instead of rewriting another season', async () => {
   const movies = [

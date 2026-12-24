@@ -19,13 +19,13 @@ agent runs it and reports only failures.
 | `backend` | non-gated `node --test` files under c8 | `backend/` changed |
 | `backend-db` | `TEST_DATABASE_URL`-gated files (DB, Valkey, HTTP contract on a spawned `server.js`) against throwaway `bf-test-*` containers; `VERIFY_DB=0` skips | `backend/` changed |
 | `vitest-scope` / `vitest` / `build` | test files inside the include globs; `vitest --coverage`; `npm run build` | `frontend/` changed |
-| `coverage` | `scripts/coverage-ratchet.mjs check` against `coverage-baseline.json` | always (skips a side with no fresh summary) |
+| `coverage` | [ratchet](#coverage-ratchet) on `backend` and `frontend` | always (skips a side with no fresh summary) |
 | `compose` | `docker compose … -f infra/compose.yml config --quiet` with `backend/.env.example` | `infra/` or `.env.example` changed |
 | `shell` | `bash -n` on `scripts/`, `scripts/lib/`, `infra/scripts/`, `infra/backup/` | a shell script changed |
 | `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, rollback rev helpers, n8n import on deploy/rollback and `apply-env.sh` (fake docker), n8n workflow = phase list, verify summary, coverage ratchet | `scripts/`, `infra/scripts/`, the n8n workflows, `compose.yml`, `.env.example` or `workerPhases.js` changed |
 | `env-keys` / `env-stray` | live `.env.example` keys exist in the stack `.env` / warning for undocumented stack keys | `.env.example` changed / always; not `--ci` |
 | `docs` | warning: broken links/anchors, CLAUDE.md over budget, doc missing from the map | a `.md` changed |
-| `worker-cycle` / `e2e` | real `worker.js` against fake providers / `scripts/e2e.sh` | `--full`/`--full-only`, CI |
+| `worker-cycle` / `cycle-cov` / `e2e` | real `worker.js` against fake providers, under c8 / ratchet on `worker-cycle` / `scripts/e2e.sh` | `--full`/`--full-only`, CI |
 | `smoke` / `revalidate` / `api-health` | live `/healthz`, list, movie pages 200; an invented `/person` slug below 500, a real one 200 once credits exist; unauthenticated revalidate rejected (a 200 is a security finding); `/api/health` (warning) | always, not `--ci` |
 
 Other commands:
@@ -33,7 +33,7 @@ Other commands:
 | Command | What |
 | --- | --- |
 | `scripts/e2e.sh [--update-snapshots] [--grep X] [--no-build]` | the E2E layer alone |
-| `node scripts/coverage-ratchet.mjs check\|update` | compare with / raise `coverage-baseline.json` |
+| `node scripts/coverage-ratchet.mjs check\|update [--sides a,b]` | compare with / raise `coverage-baseline.json` |
 | `cd frontend && npx vitest run <file>` | one frontend file |
 | `cd backend && node --test --test-concurrency=1 test/http-catalog.test.js` | one backend DB file; the kit starts its own `bf-test-*` containers when `TEST_DATABASE_URL`/`TEST_REDIS_URL` are unset (if MemAvailable allows); worker-cycle files also need `TEST_WORKER_CYCLE=1` |
 | `node scripts/latency-bench.mjs [--compare old.json] [--skip-next]` | API latency (cold = `x-blueflare-cache: POSTGRES`, warm = `VALKEY-HIT`) and Next pages against production: read-only sequential GETs, ≤ 1000 requests, ≤ 3 min; report in `~/.claude/reports/blueflare/`. Not part of `verify.sh` |
@@ -48,7 +48,7 @@ Other commands:
 | Backend DB/Valkey | files gated on `TEST_DATABASE_URL` (+ `TEST_REDIS_URL`) | fast tier, CI | SQL that only fails when run (42P18-class), upsert/merge/identity writes, cache semantics, accounts |
 | API HTTP contract | `backend/test/http-*.test.js` | fast tier, CI | the real `node src/server.js`: status, headers, cache headers on 404s, accounts, images, Valkey outage |
 | Worker cycle | `backend/test/worker-cycle-*.test.js` | `--full`, CI | the real `node src/worker.js` against fake NguonC/KKPhim: import, skip-unchanged, invalidation, provider failures, stale sources, SIGTERM, prewarm, identity collisions, a cycle driven over the control server (n8n mode) |
-| Frontend unit/component | `frontend/{lib,src,components}/**/*.test.{ts,tsx}` | fast tier, CI | store/sync, balancer (`cluster.mjs` run for real), route handlers, error retry, image fallback, interactive components (jsdom) |
+| Frontend unit/component | `frontend/{lib,src,components}/**/*.test.{ts,tsx}` | fast tier, CI | store/sync, balancer (`cluster.mjs` run for real), route handlers, page props, error retry, image fallback, interactive components (jsdom) |
 | Browser E2E + UI | `frontend/e2e/*.spec.ts`, `scripts/e2e.sh` | `--full`, CI | full journeys in Chrome against a local stack, layout geometry, screenshots, critical a11y |
 | Production | `prod-tester` agent, `verify.sh` smoke; `prod-stress-tester` (`scripts/stress/stress-run.sh`) only on request | after deploy / always | the live stack, read-only |
 
@@ -62,13 +62,14 @@ Other commands:
   points at the fake upstream; Playwright re-routes `img.bluesia.net` to the local API and aborts every
   other external host; `frontend/test/setup.ts` rejects unstubbed non-loopback `fetch`.
 - **Deterministic.** Fixed seed and timestamps; poll with deadlines, never fixed sleeps.
-- **Isolated.** Each DB-backed file gets its own database copied from `bf_template` (migrated once) and
-  flushes its Valkey db, because other files TRUNCATE shared tables.
+- **Isolated.** Each DB-backed file gets its own database copied from `bf_template` (migrated once);
+  `openDb` also empties it before every test, so a test neither cleans up nor depends on the order.
+  `openTestStack` flushes the file's Valkey db.
 - **Gate strings.** `verify.sh` finds DB files by the literal `TEST_DATABASE_URL` and worker-cycle files
   by `TEST_WORKER_CYCLE` in the file text; a file gating through a helper must still mention the string
   in a comment, or verify skips it silently.
 - **Bugs.** A test exposing a production bug asserts the correct behaviour and is marked
-  `test.todo`/`test.skip` with a `// BUG:` comment until the fix lands in its own commit, which removes
+  `todo`/`skip` with a `// BUG:` comment until the fix lands in its own commit, which removes
   the marker.
 
 ## Backend test kit (`backend/testkit/`)
@@ -78,19 +79,21 @@ Outside `backend/test/` on purpose: `node --test` runs every `.js` under a `test
 | File | Provides |
 | --- | --- |
 | `stack.js` | `openTestStack(label)` (Postgres/Valkey, per-file DB from the template), `spawnApi`/`spawnWorker` (real entry points, explicit env, readiness, log tail on failure, SIGTERM `stop()`), heartbeat helpers |
+| `db.js` | `openDb(label)` → `{ dbTest, pool }`: the repository layer in-process, one call per file, before any import that loads `src/db.js`; every `dbTest` starts on empty tables and is skipped without `TEST_DATABASE_URL` |
+| `records.js` | `providerRecord(slug, overrides)`: a full normalized provider record for `upsertCanonical` |
 | `fakeUpstream.js` | one HTTP + HTTPS server: `/nguonc`, `/kkphim`, `/tmdb/3`, `/tmdb-img`, `/mdblist`, `/revalidate`, `/img`; `setRoute` with status/delay/hang/malformed; `calls()`, `unexpectedCalls()`, `revalidations()` |
 | `certs/` | test-only CA + `localhost` server cert (`NODE_EXTRA_CA_CERTS`); `generate.sh` re-creates them, the CA key is never committed |
 | `seed.js` | `seedCatalog()` and `SEED` constants: a multi-page phim-le list, multi-season series, hidden, alias, odd titles, scores, people/credits, reviews, hero |
 | `images/` | small synthetic source images + their generator |
-| `http-helpers.js`, `worker-cycle-helpers.js` | per-layer helpers (`openHttpContext`, `uniqueIp`, `serveCatalog`, `waitForCycle`, ...) |
+| `http-helpers.js`, `worker-cycle-helpers.js` | per-layer helpers (`openHttpContext`, `uniqueIp`, `serveCatalog`, `waitForCycle`, ...); closing the HTTP context fails the file if the API called a provider, TMDB, MDBList or revalidate, or did not exit cleanly |
 
 Account tests: rate limits are keyed by `X-Forwarded-For`; give every test its own (`uniqueIp()`).
 
 ## Adding a test
 
 - **Backend logic:** a plain `backend/test/<module>.test.js`.
-- **SQL / cache:** gate on `TEST_DATABASE_URL` (+ `TEST_REDIS_URL`), use `openTestStack`, insert extra rows
-  into your own database.
+- **SQL:** `openDb` + `providerRecord`, in a file whose text names `TEST_DATABASE_URL`. With Valkey, the seed
+  or a spawned process: `openTestStack`.
 - **Endpoint:** extend the matching `http-*.test.js` (one spawned API per file).
 - **Sync behaviour:** a `worker-cycle-*.test.js` case with a fixture under `backend/test/fixtures/worker-cycle/`.
 - **Frontend logic/component:** next to the code; DOM tests start with `// @vitest-environment jsdom`.
@@ -98,12 +101,18 @@ Account tests: rate limits are keyed by `X-Forwarded-For`; give every test its o
 
 ## Coverage ratchet
 
-`verify.sh` collects backend coverage with c8 (including spawned `server.js`/`worker.js`, through
-`NODE_V8_COVERAGE`) and frontend coverage with `@vitest/coverage-v8`, then `coverage-ratchet.mjs check`
-fails if the total or any file drops more than 0.5 point below `coverage-baseline.json`. After raising
-coverage, run `verify.sh` twice, confirm identical summaries, then `node scripts/coverage-ratchet.mjs update`
-and commit the baseline. Never lower it to make a change pass; `--allow-drop` is for deleted code.
-Worker-cycle runs are not under c8, so both tiers compare against the same baseline.
+`coverage-ratchet.mjs check` fails if a side's total or any of its files drops more than 0.5 point (lines)
+below `coverage-baseline.json`. A file missing from the baseline is only listed.
+
+| Side | Measured by | Tier |
+| --- | --- | --- |
+| `backend` | c8 over the unit, DB and HTTP files, spawned `server.js` included (`NODE_V8_COVERAGE`) | fast |
+| `frontend` | `@vitest/coverage-v8` | fast |
+| `worker-cycle` | c8 over the spawned `worker.js`, `src/worker*.js` only: the fast tier never runs `worker.js` and measures the modules it calls | full |
+
+After raising coverage or adding a file, run the tier twice, confirm identical summaries, then
+`node scripts/coverage-ratchet.mjs update --sides …` and commit the baseline. Never lower it to make a
+change pass; `--allow-drop` is for deleted code.
 
 ## E2E and screenshots
 
@@ -122,7 +131,7 @@ Docker for the throwaway services and the Playwright container.
 | Job | Runs |
 | --- | --- |
 | `fast-tier` | `scripts/verify.sh --ci` |
-| `full-tier` | `scripts/verify.sh --ci --full-only`: worker-cycle and E2E |
+| `full-tier` | `scripts/verify.sh --ci --full-only`: worker-cycle (with its coverage side) and E2E |
 
 - It is the deploy gate: `scripts/deploy.sh` waits for the run of the exact commit it ships
   ([OPERATIONS.md](backend/OPERATIONS.md#deploy-and-rollback)). So each `main` commit is its own

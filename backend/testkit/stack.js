@@ -287,12 +287,18 @@ function baseProcessEnv(extra) {
   return env;
 }
 
+const CLOSED_PORT = 'http://127.0.0.1:9';
+/** fake.env() for a process started without a fake upstream: every external call is refused at once. */
+const CLOSED_UPSTREAM = Object.freeze(Object.fromEntries(
+  ['NGUONC_BASE_URL', 'KKPHIM_BASE_URL', 'TMDB_BASE_URL', 'TMDB_IMAGE_BASE_URL', 'MDBLIST_BASE_URL', 'FRONTEND_REVALIDATE_URL']
+    .map((key) => [key, CLOSED_PORT])));
+
 /**
  * Env shared by the API and the worker. `fake` is a started fakeUpstream (or null when a test
  * wants no upstream at all; the URLs then point at a closed port).
  */
 export function apiEnv({ databaseUrl, redisUrl, port, imageCacheDir, fake = null }) {
-  const upstream = fake ? fake.env() : {};
+  const upstream = fake ? fake.env() : CLOSED_UPSTREAM;
   return {
     DATABASE_URL: databaseUrl,
     REDIS_URL: redisUrl,
@@ -304,6 +310,10 @@ export function apiEnv({ databaseUrl, redisUrl, port, imageCacheDir, fake = null
     IMAGE_ALLOWED_HOSTS: 'localhost',
     IMAGE_DEAD_HOSTS: '',
     NODE_EXTRA_CA_CERTS: upstream.NODE_EXTRA_CA_CERTS,
+    // The API must never call these three; unset, a regression would reach the real hosts (config.js defaults).
+    NGUONC_BASE_URL: upstream.NGUONC_BASE_URL,
+    KKPHIM_BASE_URL: upstream.KKPHIM_BASE_URL,
+    FRONTEND_REVALIDATE_URL: upstream.FRONTEND_REVALIDATE_URL,
     TMDB_ENABLED: 'false',
     TMDB_API_KEY: '',
     TMDB_BASE_URL: upstream.TMDB_BASE_URL,
@@ -323,15 +333,11 @@ export function apiEnv({ databaseUrl, redisUrl, port, imageCacheDir, fake = null
 
 /** Worker env on top of apiEnv: every loop that would call out is off; tests opt back in. */
 export function workerEnv(options) {
-  const { fake = null, apiUrl = null } = options;
-  const upstream = fake ? fake.env() : {};
+  const { apiUrl = null } = options;
   return {
     ...apiEnv(options),
-    NGUONC_BASE_URL: upstream.NGUONC_BASE_URL,
-    KKPHIM_BASE_URL: upstream.KKPHIM_BASE_URL,
-    FRONTEND_REVALIDATE_URL: upstream.FRONTEND_REVALIDATE_URL,
     FRONTEND_REVALIDATE_SECRET: REVALIDATE_SECRET,
-    IMAGE_ORIGIN_URL: apiUrl || 'http://127.0.0.1:9',
+    IMAGE_ORIGIN_URL: apiUrl || CLOSED_PORT,
     SYNC_INTERVAL_MS: 60000,
     SYNC_PAGES_PER_RUN: 1,
     SYNC_CONCURRENCY: 2,

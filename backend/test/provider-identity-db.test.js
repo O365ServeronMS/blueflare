@@ -1,18 +1,11 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { openDb } from '../testkit/db.js';
 
-// Runs only against a throwaway database (TEST_DATABASE_URL, name must contain "test").
-const TEST_DB = process.env.TEST_DATABASE_URL || '';
-if (TEST_DB) process.env.DATABASE_URL = TEST_DB;
-const dbTest = TEST_DB && /test/i.test(new URL(TEST_DB).pathname) ? test : test.skip;
-test.after(async () => { if (TEST_DB) await (await import('../src/db.js')).pool.end(); });
+// Gate: TEST_DATABASE_URL (testkit/db.js): a database of its own, emptied before each dbTest.
+const { dbTest, pool } = await openDb('provider-identity');
 
 dbTest('provider identity SQL: claims refresh, row listing, review upsert, imdb fill, overwrite count', async () => {
-  const { pool, migrate } = await import('../src/db.js');
   const sync = await import('../src/providerIdentitySync.js');
-  await migrate();
-  const clean = () => pool.query("DELETE FROM movies WHERE canonical_slug LIKE 'pid-%'");
-  await clean();
   const movie = async (slug, extra = '') => (await pool.query(
     "INSERT INTO movies (canonical_slug, title, normalized_title, year, media_type, display_type, catalog_state" + (extra ? ', imdb_id' : '') + ') ' +
     "VALUES ($1, $1, $1, 2020, 'movie', 'single', 'ready'" + (extra ? ', $2' : '') + ') RETURNING id', extra ? [slug, extra] : [slug]
@@ -82,17 +75,10 @@ dbTest('provider identity SQL: claims refresh, row listing, review upsert, imdb 
     [b, JSON.stringify({ pass: 'provider-ids', tier: 'fill' })]
   );
   assert.equal(await sync.countProviderOverwritesToday(), before + 3, 'a merge counts whatever its tier');
-
-  await pool.query('DELETE FROM tmdb_identity_changes WHERE movie_id=$1', [b]);
-  await clean();
 });
 
 dbTest('AI match review listing and resolution on a real database', async () => {
-  const { pool, migrate } = await import('../src/db.js');
   const ai = await import('../src/tmdbMatchAiSync.js');
-  await migrate();
-  const clean = () => pool.query("DELETE FROM movies WHERE canonical_slug LIKE 'pidr-%'");
-  await clean();
   const movie = async (slug) => (await pool.query(
     "INSERT INTO movies (canonical_slug, title, normalized_title, year, media_type, display_type, catalog_state) " +
     "VALUES ($1, $1, $1, 2020, 'movie', 'single', 'ready') RETURNING id", [slug])).rows[0].id;
@@ -129,5 +115,4 @@ dbTest('AI match review listing and resolution on a real database', async () => 
   assert.deepEqual([row.status, row.outcome, row.resolved_at !== null], ['done', 'ai-confirmed', true]);
   assert.deepEqual(await ours('apply'), []);
 
-  await clean();
 });

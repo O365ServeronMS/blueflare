@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { openDb } from '../testkit/db.js';
+import { providerRecord } from '../testkit/records.js';
 
-// Runs only against a throwaway database (TEST_DATABASE_URL, name must contain "test").
-const TEST_DB = process.env.TEST_DATABASE_URL || '';
-if (TEST_DB) process.env.DATABASE_URL = TEST_DB;
-const dbTest = TEST_DB && /test/i.test(new URL(TEST_DB).pathname) ? test : test.skip;
-test.after(async () => { if (TEST_DB) await (await import('../src/db.js')).pool.end(); });
+// Gate: TEST_DATABASE_URL (testkit/db.js): a database of its own, emptied before each dbTest.
+const { dbTest, pool } = await openDb('upsert-different-work');
 
 // Production state 2026-12-23. KKPhim sends Flight Risk's ids (movie 1126166 + its imdb id) for 22 unrelated
 // Vietnamese films. The first import attached them all to one row, so 22 films had no page of their own.
@@ -13,25 +11,15 @@ test.after(async () => { if (TEST_DB) await (await import('../src/db.js')).pool.
 // the record to the same row through findByImdb.
 const PREFIX = 'diffwork-';
 const IMDB = 'tt90126166';
-const record = (slug, title, originalTitle, year, overrides = {}) => ({
-  provider: 'kkphim', providerMovieId: 'kk-' + PREFIX + slug, providerSlug: PREFIX + slug, priority: 20,
-  title, originalTitle, normalizedTitle: title.toLowerCase(), normalizedOriginalTitle: originalTitle.toLowerCase(),
-  mediaType: 'movie', displayType: 'single', year,
-  tmdbId: 91126166, tmdbMediaType: 'movie', tmdbSeasonNumber: null, imdbId: IMDB,
-  overview: null, thumbSourceUrl: null, posterSourceUrl: null, quality: null, language: null, status: null,
-  episodeCurrent: 'Full', episodeTotal: '1', duration: null, actors: [], directors: [], genres: [], countries: [],
-  ratings: {}, metadata: { tmdb_id: 91126166, tmdb_type: 'movie', imdb_id: IMDB }, streams: [], providerUpdatedAt: null,
-  ...overrides
+const record = (slug, title, originalTitle, year, overrides = {}) => providerRecord(PREFIX + slug, {
+  title, originalTitle, year, tmdbId: 91126166, tmdbMediaType: 'movie', imdbId: IMDB, episodeCurrent: 'Full', episodeTotal: '1',
+  metadata: { tmdb_id: 91126166, tmdb_type: 'movie', imdb_id: IMDB }, ...overrides
 });
 const stripped = { tmdbId: null, tmdbMediaType: null, tmdbSeasonNumber: null };
 
 async function withRows(run) {
-  const { pool, migrate } = await import('../src/db.js');
   const { upsertCanonical } = await import('../src/repository.js');
-  await migrate();
-  const cleanup = () => pool.query('DELETE FROM movies WHERE canonical_slug LIKE $1', [PREFIX + '%']);
-  await cleanup();
-  try { await run({ pool, upsertCanonical }); } finally { await cleanup(); }
+  await run({ pool, upsertCanonical });
 }
 
 const holder = () => record('flight-risk', 'Cuộc Đào Tẩu Trên Không', 'Flight Risk', 2025);

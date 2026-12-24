@@ -1,5 +1,5 @@
-import { describe, test, expect } from "vitest";
-import { normalizeCard, toCardView, toCardViews } from "./catalog";
+import { afterEach, beforeEach, describe, test, expect, vi } from "vitest";
+import { normalizeCard, searchMovies, toCardView, toCardViews } from "./catalog";
 
 describe("normalizeCard", () => {
   test("maps standard fields", () => {
@@ -220,5 +220,44 @@ describe("toCardView", () => {
     expect(toCardViews(cards, 2).map((card) => card.slug)).toEqual(["a", "b"]);
     expect(toCardViews(cards).map((card) => card.slug)).toEqual(["a", "b", "c"]);
     expect(cards).toHaveLength(3);
+  });
+});
+
+describe("searchMovies", () => {
+  const fetchMock = vi.fn();
+  const reply = (body: unknown, status = 200) => fetchMock.mockImplementation(async () => new Response(JSON.stringify(body), { status }));
+  const items = [{ name: "A", slug: "a" }, { name: "không có slug" }];
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  test("asks the API for the trimmed keyword, fresh every time", async () => {
+    reply({ data: { titlePage: "tiêu đề của API", items, params: { pagination: { currentPage: 2, totalItems: 49, totalItemsPerPage: 24 } } } });
+    const result = await searchMovies("  a&b ", 2);
+    await searchMovies("a&b", 2);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(Array(2).fill("https://img.bluesia.net/api/search?keyword=a%26b&page=2"));
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ cache: "no-store" });
+    expect(result).toMatchObject({ title: "Tìm kiếm: a&b", page: 2, totalPages: 3 });
+    expect(result.items.map((card) => card.slug)).toEqual(["a"]);
+  });
+
+  test("a blank keyword never reaches the API", async () => {
+    expect(await searchMovies("   ", 3)).toEqual({ title: "Tìm kiếm", items: [], page: 3 });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("an answer without paging or items is an empty first page", async () => {
+    reply({ status: false, data: null });
+    expect(await searchMovies("x")).toEqual({ title: "Tìm kiếm: x", items: [], page: 1, totalPages: undefined });
+  });
+
+  test("an HTTP error is thrown, not shown as no result", async () => {
+    reply({}, 503);
+    await expect(searchMovies("x")).rejects.toThrow("Catalog API 503");
   });
 });

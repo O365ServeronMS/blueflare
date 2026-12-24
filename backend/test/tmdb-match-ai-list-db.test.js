@@ -1,17 +1,11 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { openDb } from '../testkit/db.js';
 
-// Runs only against a throwaway database (TEST_DATABASE_URL, name must contain "test").
-const TEST_DB = process.env.TEST_DATABASE_URL || '';
-if (TEST_DB) process.env.DATABASE_URL = TEST_DB;
-const dbTest = TEST_DB && /test/i.test(new URL(TEST_DB).pathname) ? test : test.skip;
+// Gate: TEST_DATABASE_URL (testkit/db.js): a database of its own, emptied before each dbTest.
+const { dbTest, pool } = await openDb('tmdb-match-ai-list');
+const { listAiMatchCandidates, META_KEY_SQL } = await import('../src/tmdbMatchAiSync.js');
 
 dbTest('listAiMatchCandidates: priority keeps new films and retries, all keeps the backlog, cast first', async () => {
-  const { pool, migrate } = await import('../src/db.js');
-  const { listAiMatchCandidates, META_KEY_SQL } = await import('../src/tmdbMatchAiSync.js');
-  await migrate();
-  await pool.query('DELETE FROM tmdb_match_ai_runs');
-  await pool.query("DELETE FROM movies WHERE canonical_slug LIKE 'ailist-%'");
   const insert = (slug, { created = 'now()', actors = '[]', run = null } = {}) => pool.query(
     "INSERT INTO movies (canonical_slug, title, normalized_title, original_title, year, media_type, catalog_state, actors, created_at) " +
     "VALUES ($1, $1, $1, 'Orig ' || $1, 2020, 'tv', 'ready', $2::jsonb, " + created + ') RETURNING id', [slug, actors]
@@ -43,16 +37,9 @@ dbTest('listAiMatchCandidates: priority keeps new films and retries, all keeps t
   assert.deepEqual(all.sort(), ['ailist-err-then-none', 'ailist-new', 'ailist-none-then-err', 'ailist-old', 'ailist-old-cast', 'ailist-renamed', 'ailist-retry']);
   const priority = (await listAiMatchCandidates({ ...base, scope: 'priority' })).map((r) => r.canonical_slug).filter((s) => s.startsWith('ailist-'));
   assert.deepEqual(priority.sort(), ['ailist-new', 'ailist-none-then-err', 'ailist-retry']);
-  await pool.query('DELETE FROM tmdb_match_ai_runs');
-  await pool.query("DELETE FROM movies WHERE canonical_slug LIKE 'ailist-%'");
 });
 
 dbTest('listAiMatchCandidates: title stands in for a missing original_title; verified-but-skipped runs count toward the give-up limit', async () => {
-  const { pool, migrate } = await import('../src/db.js');
-  const { listAiMatchCandidates, META_KEY_SQL } = await import('../src/tmdbMatchAiSync.js');
-  await migrate();
-  await pool.query('DELETE FROM tmdb_match_ai_runs');
-  await pool.query("DELETE FROM movies WHERE canonical_slug LIKE 'ailist2-%'");
   const insert = (slug, original, title = slug) => pool.query(
     "INSERT INTO movies (canonical_slug, title, normalized_title, original_title, year, media_type, catalog_state, actors, created_at) " +
     "VALUES ($1, $2, $1, $3, 2020, 'tv', 'ready', '[]'::jsonb, now() - interval '30 days') RETURNING id", [slug, title, original]
@@ -68,7 +55,4 @@ dbTest('listAiMatchCandidates: title stands in for a missing original_title; ver
   const rows = await listAiMatchCandidates({ mode: 'apply', limit: 50, retryMs: 3600000, errorRetryMs: 3600000, scope: 'all' });
   const slugs = rows.map((r) => r.canonical_slug).filter((s) => s.startsWith('ailist2-')).sort();
   assert.deepEqual(slugs, ['ailist2-notitle-orig', 'ailist2-skip-two']);
-  await pool.query('DELETE FROM tmdb_match_ai_runs');
-  await pool.query("DELETE FROM movies WHERE canonical_slug LIKE 'ailist2-%'");
-  await pool.end();
 });

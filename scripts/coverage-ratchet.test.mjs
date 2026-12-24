@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { compareSide, main, normalizeSummary, raiseSide } from './coverage-ratchet.mjs';
+import { REPORTS, compareSide, main, normalizeSummary, raiseSide } from './coverage-ratchet.mjs';
 
 const summary = (total, files) => ({
   total: { lines: { total: 100, covered: total, pct: total } },
@@ -13,7 +13,7 @@ const summary = (total, files) => ({
 function repo() {
   const root = mkdtempSync(path.join(os.tmpdir(), 'ratchet-'));
   const write = (side, data, mtime) => {
-    const dir = path.join(root, side, 'coverage');
+    const dir = path.join(root, REPORTS[side].reports);
     mkdirSync(dir, { recursive: true });
     const file = path.join(dir, 'coverage-summary.json');
     writeFileSync(file, JSON.stringify(data));
@@ -103,6 +103,35 @@ test('update writes a baseline; check fails on a drop and skips a stale summary'
     assert.equal(r.run('update').code, 1);
     assert.equal(r.run('update', '--allow-drop').code, 0);
     assert.equal(JSON.parse(readFileSync(path.join(r.root, 'coverage-baseline.json'), 'utf8')).backend.total, 58);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('worker-cycle is a side of its own: each tier checks and updates only what it measured', () => {
+  const r = repo();
+  try {
+    const file = path.join(r.root, 'backend/src/worker.js');
+    const baseline = () => JSON.parse(readFileSync(path.join(r.root, 'coverage-baseline.json'), 'utf8'));
+    r.write('backend', summary(60, { [file]: 0 }));
+    r.write('worker-cycle', summary(84, { [file]: 84 }));
+    assert.equal(r.run('update').code, 0);
+    assert.deepEqual(baseline()['worker-cycle'], { total: 84, files: { 'backend/src/worker.js': 84 } });
+    assert.equal(baseline().backend.files['backend/src/worker.js'], 0);
+
+    r.write('worker-cycle', summary(70, { [file]: 70 }));
+    const fast = r.run('check', '--sides', 'backend,frontend');
+    assert.equal(fast.code, 0, fast.out);
+    assert.doesNotMatch(fast.out, /worker-cycle/);
+    const full = r.run('check', '--sides', 'worker-cycle');
+    assert.equal(full.code, 1);
+    assert.match(full.out, /worker-cycle total 84% -> 70%/);
+    assert.doesNotMatch(full.out, /frontend/);
+
+    r.write('backend', summary(65, { [file]: 0 }));
+    assert.equal(r.run('update', '--sides', 'backend').code, 0);
+    assert.deepEqual([baseline().backend.total, baseline()['worker-cycle'].total], [65, 84]);
+    assert.throws(() => r.run('check', '--sides', 'worker'), /unknown side "worker"/);
   } finally {
     r.cleanup();
   }

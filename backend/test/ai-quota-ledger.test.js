@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { openDb } from '../testkit/db.js';
 
-// DB tests need a throwaway database: TEST_DATABASE_URL (name must contain "test"). db.js reads
-// DATABASE_URL at import time, so it is set before anything is imported.
-const TEST_DB = process.env.TEST_DATABASE_URL || '';
-if (TEST_DB) process.env.DATABASE_URL = TEST_DB;
-const dbTest = TEST_DB && /test/i.test(new URL(TEST_DB).pathname) ? test : test.skip;
+// Gate: TEST_DATABASE_URL (testkit/db.js): a database of its own, emptied before each dbTest.
+const { dbTest, pool } = await openDb('ai-quota-ledger');
 
 const { createMemoryQuotaStore, createQuotaLedger } = await import('../src/aiQuotaLedger.js');
 const { createPgQuotaStore } = await import('../src/aiQuotaStore.js');
@@ -147,9 +145,6 @@ test('PG store: statements carry the fingerprint, day and window only; no key ma
 });
 
 dbTest('PG store round trip survives a restart (real database)', async () => {
-  const { pool, migrate } = await import('../src/db.js');
-  await migrate();
-  await pool.query('DELETE FROM ai_quota_ledger');
   const c = clock();
   const store = createPgQuotaStore();
   const first = createQuotaLedger({ store, now: c.now });
@@ -163,8 +158,6 @@ dbTest('PG store round trip survives a restart (real database)', async () => {
   assert.deepEqual(second.snapshot('fp0123456789', 'model-x', c.t), { requests: 2, successes: 1, failures: 0, tokens: 1200, outputTokens: 0, lastRequestAt: c.t + 5 });
   const limited = second.availability('fp0123456789', 'model-x', { rpm: 5, rpd: 2, tpm: 100000 }, c.t + 10);
   assert.equal(limited.reason, 'rpd');
-  await pool.query('DELETE FROM ai_quota_ledger');
-  await pool.end();
 });
 
 test('ledger tracks output tokens separately from the total', async () => {

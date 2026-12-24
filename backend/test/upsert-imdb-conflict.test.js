@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { pool } from '../src/db.js';
 import { upsertCanonical } from '../src/repository.js';
+import { providerRecord } from '../testkit/records.js';
 
 // Production state 2026-10-05 for tt9100018: canonical row `coi-nguon-toi-ac` is verified
 // as TMDB 901121 ("Cú Máy Ăn Tiền") and holds imdb tt9100018. The KKPhim source
@@ -72,15 +73,10 @@ test('stale KKPhim refresh whose imdb id belongs to another canonical row does n
   const originalConnect = pool.connect;
   pool.connect = async () => client;
   try {
-    const incoming = {
-      provider: 'kkphim', providerMovieId: '6a53717d46743ebe6e083a24', providerSlug: 'coi-nguon-toi-ac',
-      priority: 20, title: 'Cội Nguồn Tội Ác', originalTitle: null, normalizedTitle: 'coi nguon toi ac',
-      normalizedOriginalTitle: null, mediaType: 'movie', displayType: 'single', year: 2023,
-      tmdbId: 709631, tmdbMediaType: 'movie', tmdbSeasonNumber: null, imdbId: 'tt9100018',
-      overview: null, thumbSourceUrl: null, posterSourceUrl: null, quality: null, language: null,
-      status: null, episodeCurrent: null, episodeTotal: null, duration: null, actors: [], directors: [],
-      genres: [], countries: [], ratings: {}, metadata: {}, streams: [], providerUpdatedAt: null
-    };
+    const incoming = providerRecord('coi-nguon-toi-ac', {
+      providerMovieId: '6a53717d46743ebe6e083a24', title: 'Cội Nguồn Tội Ác', year: 2023,
+      tmdbId: 709631, tmdbMediaType: 'movie', imdbId: 'tt9100018'
+    });
     await assert.doesNotReject(() => upsertCanonical(incoming));
     const inserts = statements.filter((s) => s.sql.startsWith('INSERT INTO movies'));
     assert.deepEqual(inserts.map((s) => s.params[9]).filter((imdb) => imdb === 'tt9100018'), [],

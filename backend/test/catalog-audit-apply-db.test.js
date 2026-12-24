@@ -1,173 +1,274 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { normalizeTitle } from '../src/identity.js';
+import { openDb } from '../testkit/db.js';
+import { providerRecord } from '../testkit/records.js';
 
-// Runs only against a throwaway database (TEST_DATABASE_URL, name must contain "test").
-const TEST_DB = process.env.TEST_DATABASE_URL || '';
-if (TEST_DB) process.env.DATABASE_URL = TEST_DB;
-const dbTest = TEST_DB && /test/i.test(new URL(TEST_DB).pathname) ? test : test.skip;
+// Gate: TEST_DATABASE_URL (testkit/db.js): a database of its own, emptied before each dbTest.
+const { dbTest, pool } = await openDb('catalog-audit-apply');
 
-const incoming = (slug, title = 'Auditapply ' + slug) => ({
-  provider: 'kkphim', providerMovieId: 'id-' + slug, providerSlug: slug,
-  priority: 20, title, originalTitle: null, normalizedTitle: title.toLowerCase(),
-  normalizedOriginalTitle: null, mediaType: 'movie', displayType: 'single', year: 2020,
-  tmdbId: null, tmdbMediaType: null, tmdbSeasonNumber: null, imdbId: null,
-  overview: null, thumbSourceUrl: null, posterSourceUrl: null, quality: null, language: null,
-  status: null, episodeCurrent: null, episodeTotal: null, duration: null, actors: [], directors: [],
-  genres: [], countries: [], ratings: {}, metadata: {}, streams: [], providerUpdatedAt: null
-});
+const incoming = (slug, title = 'Auditapply ' + slug) => providerRecord(slug, { title });
 
-async function setup() {
-  const { pool, migrate } = await import('../src/db.js');
-  const repo = await import('../src/repository.js');
-  const audit = await import('../src/catalogAuditApply.js');
-  await migrate();
-  const cleanup = async () => {
-    await pool.query("DELETE FROM movie_slug_aliases WHERE slug LIKE 'auditapply-%'");
-    await pool.query("DELETE FROM movies WHERE canonical_slug LIKE 'auditapply-%'");
-    await pool.query("DELETE FROM catalog_audit_runs WHERE mode='test-auditapply'");
-  };
-  // Stores an apply result the way catalogAudit.js does, so undoAuditAction can read it back.
-  const store = async (type, params, result) => {
-    const { rows: [run] } = await pool.query("INSERT INTO catalog_audit_runs (mode) VALUES ('test-auditapply') RETURNING id");
-    const { rows: [row] } = await pool.query(
-      'INSERT INTO catalog_audit_actions (run_id, group_key, action, params, status, gate, before, after, slugs, identity_change_id) ' +
-      "VALUES ($1,'g',$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id",
-      [run.id, type, params, result.status, result.gate ?? null, result.before ?? null, result.after ?? null,
-        result.slugs ?? [], result.identityChangeId ?? null]);
-    return row.id;
-  };
-  const movie = async (id) => (await pool.query('SELECT canonical_slug, catalog_state FROM movies WHERE id=$1', [id])).rows[0];
-  const aliasOf = async (slug) => (await pool.query('SELECT movie_id FROM movie_slug_aliases WHERE slug=$1', [slug])).rows[0]?.movie_id ?? null;
-  await cleanup();
-  return { pool, repo, audit, cleanup, store, movie, aliasOf };
-}
+const repo = await import('../src/repository.js');
+const audit = await import('../src/catalogAuditApply.js');
+// Stores an apply result the way catalogAudit.js does, so undoAuditAction can read it back.
+const store = async (type, params, result) => {
+  const { rows: [run] } = await pool.query("INSERT INTO catalog_audit_runs (mode) VALUES ('test-auditapply') RETURNING id");
+  const { rows: [row] } = await pool.query(
+    'INSERT INTO catalog_audit_actions (run_id, group_key, action, params, status, gate, before, after, slugs, identity_change_id) ' +
+    "VALUES ($1,'g',$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id",
+    [run.id, type, params, result.status, result.gate ?? null, result.before ?? null, result.after ?? null,
+      result.slugs ?? [], result.identityChangeId ?? null]);
+  return row.id;
+};
+const movie = async (id) => (await pool.query('SELECT canonical_slug, catalog_state FROM movies WHERE id=$1', [id])).rows[0];
+const sourcesOf = async (id) => (await pool.query('SELECT provider_slug FROM movie_provider_sources WHERE movie_id=$1 ORDER BY provider_slug', [id])).rows.map((r) => r.provider_slug);
+const identityOf = async (id) => {
+  const { rows: [row] } = await pool.query('SELECT tmdb_id, tmdb_media_type, tmdb_season_number, tmdb_identity_pinned FROM movies WHERE id=$1', [id]);
+  return row && [row.tmdb_id === null ? null : Number(row.tmdb_id), row.tmdb_media_type, row.tmdb_season_number, row.tmdb_identity_pinned];
+};
+const aliasOf = async (slug) => (await pool.query('SELECT movie_id FROM movie_slug_aliases WHERE slug=$1', [slug])).rows[0]?.movie_id ?? null;
 
 dbTest('catalog audit apply: hide_row refuses a row with a live source, hides it otherwise, undo restores it', async () => {
-  const { pool, repo, audit, cleanup, store, movie } = await setup();
-  try {
-    const { movie: row } = await repo.upsertCanonical(incoming('auditapply-hide'));
-    const action = { type: 'hide_row', movieId: row.id };
+  const { movie: row } = await repo.upsertCanonical(incoming('auditapply-hide'));
+  const action = { type: 'hide_row', movieId: row.id };
 
-    const refused = await audit.applyAuditAction({ action });
-    assert.equal(refused.status, 'blocked');
-    assert.equal(refused.gate, 'has-available-source');
-    assert.equal('rollback' in refused, false, 'the internal rollback flag is not returned');
-    assert.equal((await movie(row.id)).catalog_state, 'ready');
+  const refused = await audit.applyAuditAction({ action });
+  assert.equal(refused.status, 'blocked');
+  assert.equal(refused.gate, 'has-available-source');
+  assert.equal('rollback' in refused, false, 'the internal rollback flag is not returned');
+  assert.equal((await movie(row.id)).catalog_state, 'ready');
 
-    await pool.query('UPDATE movie_provider_sources SET availability=false WHERE movie_id=$1', [row.id]);
-    const applied = await audit.applyAuditAction({ action });
-    assert.equal(applied.status, 'applied');
-    assert.deepEqual(applied.slugs, ['auditapply-hide']);
-    assert.equal((await movie(row.id)).catalog_state, 'unavailable');
-    assert.equal((await audit.applyAuditAction({ action })).gate, 'row-changed', 'a second apply is refused');
+  await pool.query('UPDATE movie_provider_sources SET availability=false WHERE movie_id=$1', [row.id]);
+  const applied = await audit.applyAuditAction({ action });
+  assert.equal(applied.status, 'applied');
+  assert.deepEqual(applied.slugs, ['auditapply-hide']);
+  assert.equal((await movie(row.id)).catalog_state, 'unavailable');
+  assert.equal((await audit.applyAuditAction({ action })).gate, 'row-changed', 'a second apply is refused');
 
-    const id = await store('hide_row', { movieId: row.id }, applied);
-    assert.equal((await audit.undoAuditAction(id)).action, 'undone');
-    assert.equal((await movie(row.id)).catalog_state, 'ready');
-    const { rows: [logged] } = await pool.query('SELECT status, undone_at FROM catalog_audit_actions WHERE id=$1', [id]);
-    assert.equal(logged.status, 'undone');
-    assert.ok(logged.undone_at);
-    assert.deepEqual(await audit.undoAuditAction(id), { action: 'noop', reason: 'status-undone', slugs: [] });
-  } finally {
-    await cleanup();
-  }
+  const id = await store('hide_row', { movieId: row.id }, applied);
+  assert.equal((await audit.undoAuditAction(id)).action, 'undone');
+  assert.equal((await movie(row.id)).catalog_state, 'ready');
+  const { rows: [logged] } = await pool.query('SELECT status, undone_at FROM catalog_audit_actions WHERE id=$1', [id]);
+  assert.equal(logged.status, 'undone');
+  assert.ok(logged.undone_at);
+  assert.deepEqual(await audit.undoAuditAction(id), { action: 'noop', reason: 'status-undone', slugs: [] });
 });
 
 dbTest('catalog audit apply: fix_alias re-points an alias, drops a shadowed one, undo puts it back', async () => {
-  const { pool, repo, audit, cleanup, store, aliasOf } = await setup();
-  try {
-    const { movie: a } = await repo.upsertCanonical(incoming('auditapply-alias-a'));
-    const { movie: b } = await repo.upsertCanonical(incoming('auditapply-alias-b'));
-    await pool.query('INSERT INTO movie_slug_aliases (slug, movie_id) VALUES ($1,$2)', ['auditapply-alias-old', a.id]);
+  const { movie: a } = await repo.upsertCanonical(incoming('auditapply-alias-a'));
+  const { movie: b } = await repo.upsertCanonical(incoming('auditapply-alias-b'));
+  await pool.query('INSERT INTO movie_slug_aliases (slug, movie_id) VALUES ($1,$2)', ['auditapply-alias-old', a.id]);
 
-    const moved = await audit.applyAuditAction({ action: { type: 'fix_alias', slug: 'auditapply-alias-old', toMovieId: b.id } });
-    assert.equal(moved.status, 'applied');
-    assert.equal(moved.after.dropped, false);
-    assert.equal(await aliasOf('auditapply-alias-old'), b.id);
-    assert.deepEqual(moved.slugs.sort(), ['auditapply-alias-a', 'auditapply-alias-b', 'auditapply-alias-old']);
+  const moved = await audit.applyAuditAction({ action: { type: 'fix_alias', slug: 'auditapply-alias-old', toMovieId: b.id } });
+  assert.equal(moved.status, 'applied');
+  assert.equal(moved.after.dropped, false);
+  assert.equal(await aliasOf('auditapply-alias-old'), b.id);
+  assert.deepEqual(moved.slugs.sort(), ['auditapply-alias-a', 'auditapply-alias-b', 'auditapply-alias-old']);
 
-    const id = await store('fix_alias', { slug: 'auditapply-alias-old', toMovieId: b.id }, moved);
-    assert.equal((await audit.undoAuditAction(id)).action, 'undone');
-    assert.equal(await aliasOf('auditapply-alias-old'), a.id);
+  const id = await store('fix_alias', { slug: 'auditapply-alias-old', toMovieId: b.id }, moved);
+  assert.equal((await audit.undoAuditAction(id)).action, 'undone');
+  assert.equal(await aliasOf('auditapply-alias-old'), a.id);
 
-    // An alias equal to the target's own canonical slug answers nothing: it is dropped.
-    await pool.query('INSERT INTO movie_slug_aliases (slug, movie_id) VALUES ($1,$2)', ['auditapply-alias-b', a.id]);
-    const dropped = await audit.applyAuditAction({ action: { type: 'fix_alias', slug: 'auditapply-alias-b', toMovieId: b.id } });
-    assert.equal(dropped.status, 'applied');
-    assert.equal(dropped.after.dropped, true);
-    assert.equal(await aliasOf('auditapply-alias-b'), null);
+  // An alias equal to the target's own canonical slug answers nothing: it is dropped.
+  await pool.query('INSERT INTO movie_slug_aliases (slug, movie_id) VALUES ($1,$2)', ['auditapply-alias-b', a.id]);
+  const dropped = await audit.applyAuditAction({ action: { type: 'fix_alias', slug: 'auditapply-alias-b', toMovieId: b.id } });
+  assert.equal(dropped.status, 'applied');
+  assert.equal(dropped.after.dropped, true);
+  assert.equal(await aliasOf('auditapply-alias-b'), null);
 
-    assert.equal((await audit.applyAuditAction({ action: { type: 'fix_alias', slug: 'auditapply-alias-none', toMovieId: b.id } })).gate, 'alias-gone');
-    await pool.query("UPDATE movies SET catalog_state='unavailable' WHERE id=$1", [b.id]);
-    assert.equal((await audit.applyAuditAction({ action: { type: 'fix_alias', slug: 'auditapply-alias-old', toMovieId: b.id } })).gate, 'target-gone');
-    assert.equal(await aliasOf('auditapply-alias-old'), a.id, 'a refused action writes nothing');
-  } finally {
-    await cleanup();
-  }
+  assert.equal((await audit.applyAuditAction({ action: { type: 'fix_alias', slug: 'auditapply-alias-none', toMovieId: b.id } })).gate, 'alias-gone');
+  await pool.query("UPDATE movies SET catalog_state='unavailable' WHERE id=$1", [b.id]);
+  assert.equal((await audit.applyAuditAction({ action: { type: 'fix_alias', slug: 'auditapply-alias-old', toMovieId: b.id } })).gate, 'target-gone');
+  assert.equal(await aliasOf('auditapply-alias-old'), a.id, 'a refused action writes nothing');
 });
 
 dbTest('catalog audit apply: rename_slug moves a slug naming the wrong season, the old slug keeps resolving, undo restores it', async () => {
-  const { pool, repo, audit, cleanup, store, movie, aliasOf } = await setup();
-  try {
-    const { movie: row } = await repo.upsertCanonical(incoming('auditapply-show-phan-3', 'Auditapply Show (Phần 2)'));
-    const action = { type: 'rename_slug', movieId: row.id };
+  const { movie: row } = await repo.upsertCanonical(incoming('auditapply-show-phan-3', 'Auditapply Show (Phần 2)'));
+  const action = { type: 'rename_slug', movieId: row.id };
 
-    const applied = await audit.applyAuditAction({ action, detail: {} });
-    assert.equal(applied.status, 'applied', JSON.stringify(applied));
-    const newSlug = applied.after.slug;
-    assert.match(newSlug, /^auditapply-show-phan-2/);
-    assert.equal((await movie(row.id)).canonical_slug, newSlug);
-    assert.equal(await aliasOf('auditapply-show-phan-3'), row.id, 'the old slug becomes an alias of the same row');
-    assert.equal((await repo.findMovieRow('auditapply-show-phan-3'))?.id, row.id);
-    assert.deepEqual(applied.slugs, ['auditapply-show-phan-3', newSlug]);
-    assert.equal((await audit.applyAuditAction({ action, detail: {} })).gate, 'slug-agrees', 'a second apply is refused');
+  const applied = await audit.applyAuditAction({ action, detail: {} });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  const newSlug = applied.after.slug;
+  assert.match(newSlug, /^auditapply-show-phan-2/);
+  assert.equal((await movie(row.id)).canonical_slug, newSlug);
+  assert.equal(await aliasOf('auditapply-show-phan-3'), row.id, 'the old slug becomes an alias of the same row');
+  assert.equal((await repo.findMovieRow('auditapply-show-phan-3'))?.id, row.id);
+  assert.deepEqual(applied.slugs, ['auditapply-show-phan-3', newSlug]);
+  assert.equal((await audit.applyAuditAction({ action, detail: {} })).gate, 'slug-agrees', 'a second apply is refused');
 
-    const id = await store('rename_slug', action, applied);
-    assert.equal((await audit.undoAuditAction(id)).action, 'undone');
-    assert.equal((await movie(row.id)).canonical_slug, 'auditapply-show-phan-3');
-    assert.equal(await aliasOf('auditapply-show-phan-3'), null);
-  } finally {
-    await cleanup();
-  }
+  const id = await store('rename_slug', action, applied);
+  assert.equal((await audit.undoAuditAction(id)).action, 'undone');
+  assert.equal((await movie(row.id)).canonical_slug, 'auditapply-show-phan-3');
+  assert.equal(await aliasOf('auditapply-show-phan-3'), null);
 });
 
 dbTest('catalog audit apply: clear_tmdb drops the self-fetched score, a null provider upsert cannot bring it back, undo restores it', async () => {
-  const { pool, repo, audit, cleanup, store } = await setup();
-  try {
-    const { movie: row } = await repo.upsertCanonical(incoming('auditapply-clearvote'));
-    const own = { tmdb: 7.4, tmdb_count: 120, tmdb_src: 'movie:970001', imdb: 8 };
-    await pool.query(
-      "UPDATE movies SET tmdb_id=970001, tmdb_media_type='movie', tmdb_id_source='inferred', ratings=$2::jsonb WHERE id=$1",
-      [row.id, JSON.stringify(own)]);
-    const ratingsOf = async () => (await pool.query('SELECT ratings FROM movies WHERE id=$1', [row.id])).rows[0].ratings;
+  const { movie: row } = await repo.upsertCanonical(incoming('auditapply-clearvote'));
+  const own = { tmdb: 7.4, tmdb_count: 120, tmdb_src: 'movie:970001', imdb: 8 };
+  await pool.query(
+    "UPDATE movies SET tmdb_id=970001, tmdb_media_type='movie', tmdb_id_source='inferred', ratings=$2::jsonb WHERE id=$1",
+    [row.id, JSON.stringify(own)]);
+  const ratingsOf = async () => (await pool.query('SELECT ratings FROM movies WHERE id=$1', [row.id])).rows[0].ratings;
 
-    const applied = await audit.applyAuditAction({ action: { type: 'clear_tmdb', movieId: row.id } });
-    assert.equal(applied.status, 'applied');
-    assert.deepEqual(await ratingsOf(), { imdb: 8 }, 'old identity score gone, other scores kept');
+  const applied = await audit.applyAuditAction({ action: { type: 'clear_tmdb', movieId: row.id } });
+  assert.equal(applied.status, 'applied');
+  assert.deepEqual(await ratingsOf(), { imdb: 8 }, 'old identity score gone, other scores kept');
 
-    await repo.upsertCanonical({ ...incoming('auditapply-clearvote'), ratings: { tmdb: null, tmdb_count: 0 } });
-    assert.deepEqual(await ratingsOf(), { imdb: 8 });
+  await repo.upsertCanonical({ ...incoming('auditapply-clearvote'), ratings: { tmdb: null, tmdb_count: 0 } });
+  assert.deepEqual(await ratingsOf(), { imdb: 8 });
 
-    const id = await store('clear_tmdb', { movieId: row.id }, applied);
-    assert.equal((await audit.undoAuditAction(id)).action, 'undone');
-    assert.deepEqual(await ratingsOf(), own, 'undo gives the score back with the identity');
-  } finally {
-    await cleanup();
-  }
+  const id = await store('clear_tmdb', { movieId: row.id }, applied);
+  assert.equal((await audit.undoAuditAction(id)).action, 'undone');
+  assert.deepEqual(await ratingsOf(), own, 'undo gives the score back with the identity');
 });
 
 dbTest('catalog audit apply: rename_slug undo refuses when the slug changed since', async () => {
-  const { pool, repo, audit, cleanup, store, movie } = await setup();
-  try {
-    const { movie: row } = await repo.upsertCanonical(incoming('auditapply-later-phan-3', 'Auditapply Later (Phần 2)'));
-    const applied = await audit.applyAuditAction({ action: { type: 'rename_slug', movieId: row.id }, detail: {} });
-    assert.equal(applied.status, 'applied');
-    await pool.query("UPDATE movies SET canonical_slug='auditapply-later-manual' WHERE id=$1", [row.id]);
-    const id = await store('rename_slug', { movieId: row.id }, applied);
-    assert.deepEqual(await audit.undoAuditAction(id), { action: 'noop', reason: 'slug-changed-since', slugs: [] });
-    assert.equal((await movie(row.id)).canonical_slug, 'auditapply-later-manual');
-  } finally {
-    await cleanup();
-    await pool.end();
-  }
+  const { movie: row } = await repo.upsertCanonical(incoming('auditapply-later-phan-3', 'Auditapply Later (Phần 2)'));
+  const applied = await audit.applyAuditAction({ action: { type: 'rename_slug', movieId: row.id }, detail: {} });
+  assert.equal(applied.status, 'applied');
+  await pool.query("UPDATE movies SET canonical_slug='auditapply-later-manual' WHERE id=$1", [row.id]);
+  const id = await store('rename_slug', { movieId: row.id }, applied);
+  assert.deepEqual(await audit.undoAuditAction(id), { action: 'noop', reason: 'slug-changed-since', slugs: [] });
+  assert.equal((await movie(row.id)).canonical_slug, 'auditapply-later-manual');
+});
+
+dbTest('catalog audit apply: set_season rewrites the season, pins and logs it, undo gives the old one back', async () => {
+  const { movie: row } = await repo.upsertCanonical(providerRecord('auditapply-season-phan-4', {
+    title: 'Auditapply Season (Phần 4)', mediaType: 'tv', tmdbId: 970010, tmdbMediaType: 'tv', tmdbSeasonNumber: 3
+  }));
+  await pool.query('UPDATE movies SET tmdb_season_number=3 WHERE id=$1', [row.id]);
+  const action = { type: 'set_season', movieId: row.id, season: 4, reason: 'title says 4' };
+  const applied = await audit.applyAuditAction({ action }, { runId: 12 });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.deepEqual(await identityOf(row.id), [970010, 'tv', 4, true]);
+  const { rows: [change] } = await pool.query('SELECT reason, evidence, undone_at FROM tmdb_identity_changes WHERE id=$1', [applied.identityChangeId]);
+  assert.equal(change.reason, 'catalog-audit:set_season');
+  assert.deepEqual(change.evidence, { pass: 'catalog-audit', runId: 12, reason: 'title says 4' });
+
+  const id = await store('set_season', action, applied);
+  assert.equal((await audit.undoAuditAction(id)).action, 'undone');
+  assert.equal((await identityOf(row.id))[2], 3);
+
+  const { movie: film } = await repo.upsertCanonical(incoming('auditapply-season-film'));
+  assert.equal((await audit.applyAuditAction({ action: { type: 'set_season', movieId: film.id, season: 2 } })).gate, 'row-changed');
+  assert.deepEqual((await identityOf(film.id)).slice(0, 3), [null, null, null], 'a row without a tv id is not touched');
+});
+
+for (const [mediaType, season, title] of [['movie', null, 'Auditapply Twin'], ['tv', 2, 'Auditapply Twin (Season 2)']]) dbTest('catalog audit apply: merge_rows folds the ' + mediaType + ' row without an id into its twin with sources and user rows, undo splits them again', async () => {
+  const film = { title, originalTitle: title, year: 2020, mediaType };
+  const { movie: holder } = await repo.upsertCanonical(providerRecord('auditapply-twin-kk', { ...film, tmdbId: 970020, tmdbMediaType: mediaType, tmdbSeasonNumber: season }));
+  const { rows: [other] } = await pool.query(
+    "INSERT INTO movies (canonical_slug, title, original_title, normalized_title, normalized_original_title, year, media_type, display_type, catalog_state) " +
+    "VALUES ('auditapply-twin-nc', $1, $1, $2, $2, 2020, $3, $4, 'ready') RETURNING id",
+    [title, normalizeTitle(title), mediaType, season ? 'series' : 'single']);
+  await pool.query("INSERT INTO movie_provider_sources (movie_id, provider, provider_movie_id, provider_slug, priority, metadata) VALUES ($1,'nguonc','nc-twin','auditapply-twin-nc',10,'{}')", [other.id]);
+  const { rows: [user] } = await pool.query("INSERT INTO users (email, password_hash) VALUES ('auditapply@test.invalid','x') RETURNING id");
+  await pool.query('INSERT INTO user_favorites (user_id, movie_id) VALUES ($1,$2)', [user.id, other.id]);
+  const favorites = async () => (await pool.query('SELECT movie_id FROM user_favorites WHERE user_id=$1', [user.id])).rows.map((r) => r.movie_id);
+
+  const params = { keepId: holder.id, dropId: other.id };
+  const applied = await audit.applyAuditAction({ action: { type: 'merge_rows', ...params }, detail: { withId: holder.id, without: other.id } });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  const { keepId, dropId, dropSlug } = applied.before;
+  assert.deepEqual([keepId, dropId].sort(), [holder.id, other.id].sort());
+  assert.equal(await movie(dropId), undefined, 'the dropped row is gone');
+  assert.deepEqual(await sourcesOf(keepId), ['auditapply-twin-kk', 'auditapply-twin-nc']);
+  assert.deepEqual(await favorites(), [keepId]);
+  assert.equal(await aliasOf(dropSlug), keepId, 'the dropped slug still answers');
+  assert.deepEqual((await identityOf(keepId)).slice(0, 3), [970020, mediaType, season]);
+  assert.deepEqual([...applied.slugs].sort(), ['auditapply-twin-kk', 'auditapply-twin-nc']);
+
+  const id = await store('merge_rows', params, applied);
+  const undone = await audit.undoAuditAction(id);
+  assert.equal(undone.action, 'undone', JSON.stringify(undone));
+  assert.deepEqual(await sourcesOf(holder.id), ['auditapply-twin-kk']);
+  assert.deepEqual(await sourcesOf(other.id), ['auditapply-twin-nc']);
+  assert.deepEqual(await favorites(), [other.id]);
+  assert.deepEqual([(await identityOf(holder.id))[0], (await identityOf(other.id))[0]], [970020, null]);
+});
+
+dbTest('catalog audit apply: merge_rows refuses a twin that lost its id or is another film, writing nothing', async () => {
+  const { movie: a } = await repo.upsertCanonical(incoming('auditapply-refuse-a', 'Auditapply Refuse A'));
+  const { movie: b } = await repo.upsertCanonical(incoming('auditapply-refuse-b', 'Auditapply Refuse B'));
+  const merge = () => audit.applyAuditAction({ action: { type: 'merge_rows', keepId: a.id, dropId: b.id }, detail: { withId: a.id, without: b.id } });
+  assert.equal((await merge()).gate, 'row-changed');
+  await pool.query("UPDATE movies SET tmdb_id=970030, tmdb_media_type='movie', imdb_id='tt9700301' WHERE id=$1", [a.id]);
+  await pool.query("UPDATE movies SET imdb_id='tt9700302' WHERE id=$1", [b.id]);
+  const refused = await merge();
+  assert.equal(refused.status, 'blocked');
+  assert.match(refused.gate, /^identity:blocked:/);
+  assert.deepEqual([await sourcesOf(a.id), await sourcesOf(b.id)], [['auditapply-refuse-a'], ['auditapply-refuse-b']]);
+});
+
+// ---- move_source ---------------------------------------------------------------------------
+
+const seasonRecord = (provider, slug, season, over = {}) => {
+  const title = 'Auditapply Move (Phần ' + season + ')';
+  return providerRecord(slug, { provider, title, mediaType: 'tv', year: 2020 + season, metadata: { title, year: 2020 + season }, ...over });
+};
+
+/** A season-2 row that also holds KKPhim's season-3 record, and what each provider answers now. */
+async function mixedSeasons({ answer = seasonRecord('kkphim', 'auditapply-move-kk3', 3) } = {}) {
+  const own = seasonRecord('nguonc', 'auditapply-move-phan-2', 2);
+  const { movie: row } = await repo.upsertCanonical(own);
+  const stray = seasonRecord('kkphim', 'auditapply-move-kk3', 3);
+  const { rows: [source] } = await pool.query(
+    'INSERT INTO movie_provider_sources (movie_id, provider, provider_movie_id, provider_slug, priority, metadata) VALUES ($1,$2,$3,$4,20,$5) RETURNING id',
+    [row.id, stray.provider, stray.providerMovieId, stray.providerSlug, stray.metadata]);
+  const asked = [];
+  const provider = (name, normalized) => [name, { detail: async (slug) => { asked.push(name + ':' + slug); return { normalized }; } }];
+  const deps = { providers: new Map([provider('nguonc', own), provider('kkphim', answer)]), upsert: repo.upsertCanonical };
+  const move = (detail = { basis: 'season', expect: null }, extra = {}) =>
+    audit.applyAuditAction({ action: { type: 'move_source', sourceId: Number(source.id) }, detail }, { ...deps, ...extra });
+  return { row, source, move, asked };
+}
+
+dbTest('catalog audit apply: move_source re-ingests the record onto the row of its season and refreshes the one it left', async () => {
+  const { movie: third } = await repo.upsertCanonical(seasonRecord('nguonc', 'auditapply-move-phan-3', 3));
+  const { row, source, move, asked } = await mixedSeasons();
+  const applied = await move({ basis: 'season', expect: third.id });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.deepEqual([applied.after.movieId, applied.after.created, applied.after.refreshed.length], [third.id, false, 1]);
+  assert.deepEqual(await sourcesOf(third.id), ['auditapply-move-kk3', 'auditapply-move-phan-3']);
+  assert.deepEqual(await sourcesOf(row.id), ['auditapply-move-phan-2']);
+  assert.deepEqual(asked, ['kkphim:auditapply-move-kk3', 'nguonc:auditapply-move-phan-2'], 'the record, then what stays on the row');
+  assert.deepEqual(applied.slugs, ['auditapply-move-phan-2', 'auditapply-move-phan-3']);
+
+  const id = await store('move_source', { sourceId: Number(source.id) }, applied);
+  assert.equal((await audit.undoAuditAction(id)).action, 'undone');
+  assert.deepEqual(await sourcesOf(row.id), ['auditapply-move-kk3', 'auditapply-move-phan-2']);
+  assert.equal((await movie(third.id)).catalog_state, 'ready', 'a row that existed before stays visible');
+});
+
+dbTest('catalog audit apply: move_source makes a page for a season without one; undo hides that page again', async () => {
+  const { row, source, move } = await mixedSeasons();
+  const applied = await move();
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal(applied.after.created, true);
+  assert.notEqual(applied.after.movieId, row.id);
+  assert.deepEqual(await sourcesOf(applied.after.movieId), ['auditapply-move-kk3']);
+
+  const id = await store('move_source', { sourceId: Number(source.id) }, applied);
+  assert.equal((await audit.undoAuditAction(id)).action, 'undone');
+  assert.deepEqual(await sourcesOf(row.id), ['auditapply-move-kk3', 'auditapply-move-phan-2']);
+  assert.equal((await movie(applied.after.movieId)).catalog_state, 'unavailable', 'no ready row is left without a source');
+});
+
+dbTest('catalog audit apply: move_source puts the record back when it lands on another season than the one it was moved for', async () => {
+  const { row, move } = await mixedSeasons({ answer: seasonRecord('kkphim', 'auditapply-move-kk3', 5) });
+  const failed = await move();
+  assert.deepEqual([failed.status, failed.gate, failed.slugs], ['failed', 'landed-wrong-row', []]);
+  assert.deepEqual(await sourcesOf(row.id), ['auditapply-move-kk3', 'auditapply-move-phan-2']);
+  assert.equal((await movie(failed.after.movieId)).catalog_state, 'unavailable', 'the page made on the way is hidden');
+});
+
+dbTest('catalog audit apply: move_source refuses a gone source, a last source and a provider that is off', async () => {
+  const { row, source, move } = await mixedSeasons();
+  assert.match((await move(undefined, { providers: new Map() })).gate, /^error:provider kkphim not enabled/);
+  assert.deepEqual(await sourcesOf(row.id), ['auditapply-move-kk3', 'auditapply-move-phan-2'], 'a failed fetch moves nothing');
+  await pool.query("UPDATE movie_provider_sources SET availability=false WHERE provider='nguonc' AND movie_id=$1", [row.id]);
+  assert.equal((await move()).gate, 'last-source');
+  await pool.query('DELETE FROM movie_provider_sources WHERE id=$1', [source.id]);
+  assert.equal((await move()).gate, 'source-gone');
+  assert.equal((await audit.applyAuditAction({ action: { type: 'report', movieId: row.id } })).gate, 'not-applicable');
 });

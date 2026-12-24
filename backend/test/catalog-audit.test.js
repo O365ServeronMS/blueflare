@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { analyseCatalog, detectRow, groupForModel, needsModel } from '../src/catalogAuditExtract.js';
 import { createState, deterministicActions, gateProposal } from '../src/catalogAuditGate.js';
-import { auditMaxTokens, createLock, groupHash, lastSlot, nextSlot, packGroups, parseAuditAnswer, runCatalogAudit, runDue } from '../src/catalogAudit.js';
+import { auditMaxTokens, createLock, groupHash, lastSlot, nextSlot, packGroups, parseAuditAnswer, runCatalogAudit, runCatalogAuditLoop, runDue } from '../src/catalogAudit.js';
 import { AiError } from '../src/ai/index.js';
 import { normalizeTitle } from '../src/identity.js';
 
@@ -149,6 +149,87 @@ test('gate: report and none are recorded, never applied', () => {
   const { s3, s4 } = diplomat();
   const state = createState([s3, s4], { facts });
   assert.deepEqual(gateProposal(state, [{ type: 'report', movieId: 'a4', note: 'x' }]).map((v) => v.gate), ['report-only']);
+});
+
+/** The gate's answer to one action on `rows`: 'ok' or the refusal code. */
+const verdictOf = (rows, action, options) => { const [v] = gateProposal(createState(rows, options), [action]); return v.ok ? 'ok' : v.gate; };
+
+test('gate: merge_rows takes two rows of one work, exactly one with a TMDB id, whichever is named keep', () => {
+  const twin = (over) => row({ media_type: 'movie', display_type: 'single', title: 'Hai Phượng', original_title: 'Furie', year: 2019, ...over });
+  const held = { id: 'k', canonical_slug: 'hai-phuong', tmdb_id: 586592, tmdb_media_type: 'movie' };
+  const rows = (keep = {}, drop = {}) => [twin({ ...held, ...keep }), twin({ id: 'n', canonical_slug: 'hai-phuong-2019', ...drop })];
+  const merge = { type: 'merge_rows', keepId: 'k', dropId: 'n' };
+  assert.equal(verdictOf(rows(), merge), 'ok');
+  const [swapped] = gateProposal(createState(rows()), [{ ...merge, keepId: 'n', dropId: 'k' }]);
+  assert.deepEqual([swapped.detail.withId, swapped.detail.without], ['k', 'n'], 'the id decides, not the model');
+  for (const [keep, drop, code] of [
+    [{}, { tmdb_id: 586592, tmdb_media_type: 'movie' }, 'needs-one-tmdb-id'], [{ tmdb_id: null }, {}, 'needs-one-tmdb-id'],
+    [{}, { media_type: 'tv' }, 'type-differs'], [{}, { year: 2021 }, 'year-differs'], [{}, { year: 2020 }, 'ok'], [{}, { year: null }, 'ok'],
+    [{}, { title: 'Hai Phượng (Phần 2)' }, 'season-differs'], [{ imdb_id: 'tt1' }, { imdb_id: 'tt2' }, 'imdb-differs'], [{ imdb_id: 'tt1' }, {}, 'ok'],
+    [{}, { title: 'Cô Ba Sài Gòn', original_title: 'The Tailor' }, 'title-differs']
+  ]) assert.equal(verdictOf(rows(keep, drop), merge), code, JSON.stringify([keep, drop]));
+  assert.equal(verdictOf(rows(), { ...merge, dropId: 'k' }), 'unknown-row');
+  assert.equal(verdictOf(rows(), { ...merge, dropId: 'elsewhere' }), 'unknown-row');
+  // The merged row is gone for the next action of the proposal.
+  assert.deepEqual(gateProposal(createState(rows()), [merge, { type: 'hide_row', movieId: 'n' }]).map((v) => v.gate ?? 'ok'), ['ok', 'unknown-row']);
+});
+
+test('gate: hide_row only when no source is available', () => {
+  const film = (available) => [row({ id: 'h', canonical_slug: 'lac-loi', title: 'Lạc Lối', sources: [source('nguonc', { title: 'Lạc Lối', slug: 'lac-loi', available })] })];
+  assert.equal(verdictOf(film(false), { type: 'hide_row', movieId: 'h' }), 'ok');
+  assert.equal(verdictOf(film(true), { type: 'hide_row', movieId: 'h' }), 'has-available-source');
+  assert.equal(verdictOf(film(false), { type: 'hide_row', movieId: 'x' }), 'unknown-row');
+});
+
+test('gate: clear_tmdb drops only an inferred id that every KKPhim record contradicts', () => {
+  const show = (tmdbId, over = {}, available = true) => [row({
+    id: 'c', canonical_slug: 'x', title: 'X', tmdb_id: 5, tmdb_media_type: 'tv', tmdb_season_number: 1, tmdb_id_source: 'inferred',
+    sources: [source('kkphim', { title: 'X', slug: 'x', tmdbId, season: 1, available }), source('nguonc', { title: 'X', slug: 'x', tmdbId: 9 })], ...over
+  })];
+  const clear = { type: 'clear_tmdb', movieId: 'c' };
+  assert.equal(verdictOf(show(9), clear), 'ok');
+  assert.equal(verdictOf(show(5), clear), 'a-source-agrees');
+  assert.equal(verdictOf(show(null), clear), 'no-kkphim-tuple', 'a NguonC id alone is not evidence');
+  assert.equal(verdictOf(show(9, {}, false), clear), 'no-kkphim-tuple', 'nor is an unavailable record');
+  assert.equal(verdictOf(show(9, { tmdb_id_source: 'provider' }), clear), 'not-inferred');
+  assert.equal(verdictOf(show(9, { tmdb_id: null }), clear), 'no-tmdb-id');
+  assert.equal(verdictOf(show(9), { ...clear, movieId: 'x' }), 'unknown-row');
+  // The cleared tuple is free for the next action: a second clear finds nothing to drop.
+  assert.deepEqual(gateProposal(createState(show(9)), [clear, clear]).map((v) => v.gate ?? 'ok'), ['ok', 'no-tmdb-id']);
+});
+
+test('gate: rename_slug needs a slug that names another season, evidence for the row, and one sibling at most', () => {
+  const season = (id, slugSeason, titleSeason, over = {}) => row({
+    id, canonical_slug: 'tham-tu-phan-' + slugSeason, title: 'Thám Tử (Phần ' + titleSeason + ')', tmdb_id: 77, tmdb_media_type: 'tv', tmdb_season_number: titleSeason,
+    sources: [source('kkphim', { title: 'Thám Tử (Phần ' + titleSeason + ')', slug: 'tham-tu-' + id, season: titleSeason, tmdbId: 77 })], ...over
+  });
+  const rename = { type: 'rename_slug', movieId: 'r' };
+  assert.equal(verdictOf([season('r', 3, 2)], rename), 'ok');
+  assert.equal(verdictOf([season('r', 2, 2)], rename), 'slug-agrees');
+  assert.equal(verdictOf([season('r', 3, 2)], { ...rename, movieId: 'x' }), 'unknown-row');
+  const third = source('kkphim', { title: 'Thám Tử (Phần 3)', slug: 'tham-tu-phan-3', season: 3, tmdbId: 77 });
+  assert.equal(verdictOf([season('r', 3, 2, { sources: [third] })], rename), 'season-unclear', 'its own record names the season of the slug');
+  assert.equal(verdictOf([season('r', 3, 2, { title: 'Thám Tử', sources: [] })], rename), 'weak-evidence');
+  const [verdict] = gateProposal(createState([season('r', 3, 2), season('s', 9, 3)]), [rename]);
+  assert.equal(verdict.detail.sibling, 's', 'the old slug goes to the row of the season it names');
+  assert.equal(verdictOf([season('r', 3, 2), season('s', 9, 3), season('t', 8, 3)], rename), 'several-siblings');
+});
+
+test('gate: fix_alias re-points only to the one row of the season the alias names', () => {
+  const rows = () => familyGuy().slice(0, 4).map((r) => (r.id === 'fg03' ? { ...r, aliases: [{ slug: 'family-guy-phan-2' }, { slug: 'family-guy-phan-3' }, { slug: 'family-guy-phan-30' }] } : r));
+  const fix = (slug, toMovieId) => verdictOf(rows(), { type: 'fix_alias', slug, toMovieId });
+  assert.equal(fix('family-guy-phan-2', 'fg02'), 'ok');
+  assert.equal(fix('family-guy-phan-2', 'fg04'), 'target-not-that-season');
+  assert.equal(fix('family-guy-phan-3', 'fg02'), 'alias-agrees');
+  assert.equal(fix('family-guy-phan-30', 'fg02'), 'no-sibling');
+  assert.equal(fix('nowhere', 'fg02'), 'unknown-alias');
+  const doubled = [...rows(), { ...rows()[1], id: 'fg02b', canonical_slug: 'family-guy-phan-2-b' }];
+  assert.equal(verdictOf(doubled, { type: 'fix_alias', slug: 'family-guy-phan-2', toMovieId: 'fg02' }), 'several-siblings');
+});
+
+test('gate: an action outside the vocabulary is refused, not run', () => {
+  assert.equal(verdictOf([], { type: 'drop_table' }), 'unknown-action');
+  assert.equal(verdictOf([], { type: 'none' }), 'none');
 });
 
 // ---- deterministic proposals ---------------------------------------------------------------
@@ -506,4 +587,35 @@ test('auditMaxTokens scales with the pack and stops at 32768', () => {
   assert.equal(auditMaxTokens(1), 8992);
   assert.equal(auditMaxTokens(8), 14592);
   assert.equal(auditMaxTokens(40), 32768);
+});
+
+// ---- loop ----------------------------------------------------------------------------------
+
+test('the loop runs a due slot once, sleeps an hour at most, backs off after an error and ends on abort', async () => {
+  const loop = async ({ due = [], fail = 0, mode = 'dry-run' }) => {
+    const stop = new AbortController();
+    const seen = { sleeps: [], runs: 0, warnings: [], asked: 0 };
+    const db = fakeDb([]);
+    const query = async (sql, params) => {
+      if (sql.startsWith('INSERT INTO catalog_audit_runs')) seen.runs += 1;
+      if (!sql.includes('AS finished')) return db.query(sql, params);
+      seen.asked += 1;
+      if (seen.asked <= fail) throw new Error('postgres is away');
+      return { rows: [{ finished: due[seen.asked - 1] ? 0 : 1, failed: 0 }] };
+    };
+    await runCatalogAuditLoop({
+      signal: stop.signal, db: { query }, config: { ...settings, catalogAuditMode: mode, catalogAuditDay: 0, catalogAuditHour: 3 }, log: () => {},
+      ai: { available: () => false }, now: () => Date.UTC(2026, 9, 14), warn: (line) => seen.warnings.push(line),
+      sleep: async (ms) => { seen.sleeps.push(ms); if (seen.sleeps.length === 3) stop.abort(); }
+    });
+    return seen;
+  };
+  const HOUR = 3600000;
+  assert.deepEqual(await loop({ due: [true, false, false] }), { sleeps: [HOUR, HOUR, HOUR], runs: 1, warnings: [], asked: 3 });
+  assert.deepEqual([(await loop({ mode: 'off' })).asked, (await loop({ mode: 'off' })).runs], [0, 0]);
+  const failing = await loop({ fail: 2 });
+  assert.equal(failing.warnings.length, 2);
+  assert.match(failing.warnings[0], /catalog audit failed: postgres is away/);
+  assert.ok(failing.sleeps[0] < failing.sleeps[1] && failing.sleeps[1] <= HOUR, 'each failure waits longer');
+  assert.equal(failing.sleeps[2], HOUR, 'a good round resets the wait');
 });

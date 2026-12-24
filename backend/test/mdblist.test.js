@@ -8,7 +8,7 @@ import {
 } from '../src/mdblist.js';
 import { mdblistEffectiveHeadroom, reserveMdblistBudget } from '../src/repository.js';
 import { pool } from '../src/db.js';
-import { backfillMdblistRatings, formatMdblistStats, syncMdblistRatings } from '../src/mdblistRatingsSync.js';
+import { backfillMdblistRatings, formatMdblistStats, mdblistFailure, syncMdblistRatings } from '../src/mdblistRatingsSync.js';
 
 const BASE = 'https://api.mdblist.com';
 const SOURCES = [{
@@ -219,6 +219,18 @@ test('a valid id whose lookups all fail is never recorded as no-id and records n
   assert.equal(stats.noId, 0);
   assert.deepEqual(calls.misses, []);
   assert.deepEqual(calls.results, [], 'mdblist_checked_at is left untouched');
+});
+
+test('mdblistFailure: no request answered, whatever the reason; not one failed batch, nothing due or the headroom', async () => {
+  const failure = async (overrides) => mdblistFailure(await syncMdblistRatings(SOURCES, harness(overrides).deps));
+  const refused = (error) => ({ fetchRatings: async () => { throw error; } });
+  assert.equal(await failure(refused(new Error('MDBList returned HTTP 500'))), 'MDBList returned HTTP 500');
+  assert.match(await failure(refused(Object.assign(new Error('bad key'), { code: 'MDBLIST_AUTH' }))), /^no usable MDBList key/);
+  assert.match(await failure({ reserveBudget: async () => ({ granted: 0, ceiling: 950, heldBack: false }) }), /^no usable MDBList key/);
+  let calls = 0;
+  const once = async (request) => { if ((calls += 1) === 1) throw new Error('blip'); return { ...request, ratings: [] }; };
+  for (const fine of [{}, { fetchRatings: once }, { listCandidates: async () => [] }, { enabled: false },
+    { reserveBudget: async () => ({ granted: 0, ceiling: 950, heldBack: true }) }]) assert.equal(await failure(fine), null);
 });
 
 test('rows without either provider id spend no MDBList request', async () => {

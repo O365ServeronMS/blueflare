@@ -28,7 +28,7 @@ function build(options = {}) {
     isStopping: () => Boolean(options.stopping),
     aiLoopEnabled: () => options.aiLoop ?? false,
     invalidateForSlugs: options.invalidate ?? (async (slugs) => { invalidated.push(slugs); }),
-    buildSnapshot: async () => {},
+    buildSnapshot: async () => options.snapshot ?? true,
     now: options.now ?? (() => 1e12),
     log: { log: (...args) => lines.push('log ' + args.join(' ')), warn: (...args) => lines.push('warn ' + args.join(' ')) }
   });
@@ -207,6 +207,21 @@ test('phaseFailure: a failed pass, a failed model call, or every item failing; n
   for (const [stats, expected] of failures) assert.equal(phaseFailure(stats), expected, JSON.stringify(stats));
   for (const stats of [undefined, {}, { checked: 0, error: 0 }, { checked: 8, error: 7 }, { checked: 2, error: 2 },
     { spent: 4, errors: { http: 4 } }, { imported: 0, failed: 5 }]) assert.equal(phaseFailure(stats), null, JSON.stringify(stats));
+});
+
+test('a crawl whose titles all failed is a failed phase, also when their list entries were imported', async () => {
+  const crawl = (imported, failed) => ({ imported, failed, changedSlugs: [] });
+  for (const [result, expected] of [[crawl(0, 3), '3 titles failed'], [crawl(6, 6), '6 titles failed'], [crawl(0, 2), null], [crawl(9, 3), null]]) {
+    const { phase } = build({ passes: { head: async () => result, backfill: async () => [crawl(50, 0), result] } });
+    for (const name of ['kkphim-head', 'backfill']) assert.equal(phaseFailure((await phase(name).run(context())).stats), expected, name);
+  }
+});
+
+test('list-snapshot: a build that did not happen is a failed phase', async () => {
+  for (const [snapshot, expected] of [[true, null], [false, 'the list snapshot was not rebuilt']]) {
+    const { stats } = await build({ snapshot }).phase('list-snapshot').run(context());
+    assert.equal(phaseFailure(stats), expected);
+  }
 });
 
 test('invalidation: one call per bucket with its unique slugs, in the order the cycle always sent them', async () => {

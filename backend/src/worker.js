@@ -100,7 +100,7 @@ function upsertSerially(record, options) {
   return run;
 }
 const upsertGuarded = async (normalized, options) => upsertSerially(await upsertIdentityGuard(normalized), options);
-import { backfillMdblistRatings, formatMdblistStats, syncMdblistRatings } from './mdblistRatingsSync.js';
+import { backfillMdblistRatings, formatMdblistStats, mdblistFailure, syncMdblistRatings } from './mdblistRatingsSync.js';
 import {
   fetchTmdbRecommendations,
   fetchTrendingMovieIds,
@@ -109,7 +109,7 @@ import {
   searchTmdbImagesByTitle
 } from './tmdb.js';
 import { buildHome, buildList, CATALOG_PAGE_TTL_SECONDS } from './viewmodels.js';
-import { createInvalidator, runWithSnapshotAfter, warmCatalogPayloads } from './invalidation.js';
+import { createInvalidator, warmCatalogPayloads } from './invalidation.js';
 import { discardSnapshotMeta, requestSnapshotBuild } from './listSnapshot.js';
 import { assertOrchestratorConfig, runN8nOrchestrator } from './workerControl.js';
 import { createWorkerCycles } from './workerCycle.js';
@@ -380,7 +380,7 @@ async function refreshStaleSourcesPass() {
   const line = '[worker] stale source refresh ' + formatStaleStats(stats);
   if (stats.transient || stats.marked) console.warn(line);
   else console.log(line);
-  return { slugs: stats.changedSlugs, stats };
+  return { slugs: stats.changedSlugs, stats: { ...stats, error: stats.transient } };
 }
 
 async function refreshHeroTrendingIfDue() {
@@ -724,7 +724,7 @@ async function prewarmHotImages() {
   const line = '[worker] image prewarm ' + formatPrewarmStats(stats);
   if (stats.declined || stats.failed) console.warn(line);
   else console.log(line);
-  return { stats };
+  return { stats: { ...stats, ...(stats.declined ? { error: stats.declined } : {}) } };
 }
 
 /**
@@ -780,6 +780,11 @@ async function reconcileDuplicates() {
   return { slugs, stats: { mode, merged, skipped, remaining, ambiguous: ambiguous.length } };
 }
 
+function mdblistResult(stats) {
+  const error = mdblistFailure(stats);
+  return { slugs: stats.changedSlugs, stats: { ...stats, checked: stats.selected, ...(error ? { error } : {}) } };
+}
+
 /**
  * Attach MDBList critic/audience scores to the approved visible surfaces.
  *
@@ -821,7 +826,7 @@ async function refreshMdblistRatings() {
   const line = '[worker] mdblist ratings ' + formatMdblistStats(stats);
   if (stats.declined || Object.keys(stats.errors).length) console.warn(line);
   else console.log(line);
-  return { slugs: stats.changedSlugs, stats };
+  return mdblistResult(stats);
 }
 
 /**
@@ -866,7 +871,7 @@ async function refreshMdblistBackfill() {
   if (stats.declined === 'headroom' && !realErrors.length) console.info(line);
   else if (stats.declined || realErrors.length) console.warn(line);
   else console.log(line);
-  return { slugs: stats.changedSlugs, stats };
+  return mdblistResult(stats);
 }
 
 async function promoteIdentities() {
@@ -894,7 +899,7 @@ async function correctLookupIds() {
 
 // Also built when the cycle ends early: several passes have no catch, and a cycle cut short would
 // otherwise leave the snapshot behind its changes.
-const buildCycleSnapshot = () => runWithSnapshotAfter(async () => {}, requestSnapshotBuild);
+const buildCycleSnapshot = () => requestSnapshotBuild({ minGapMs: 0 });
 
 // The sync cycle, in order (workerPhases.js holds the order, the guards and the catches).
 const phases = createWorkerPhases({

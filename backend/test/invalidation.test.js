@@ -6,7 +6,6 @@ import {
   invalidationTags,
   pageInvalidationKeys,
   slugInvalidationKeys,
-  runWithSnapshotAfter,
   warmCatalogPayloads
 } from '../src/invalidation.js';
 
@@ -122,25 +121,4 @@ test('warmCatalogPayloads: home, list and rating pages to `depth`, through getOr
   assert.deepEqual(seen.at(-1), ['phim-le', 2, 'rating']);
   const homeOnly = await warmCatalogPayloads({ getOrBuild, buildHome, buildList, listTypes: ['phim-le'], depth: 0, ttl: 300 });
   assert.deepEqual(homeOnly.map((payload) => payload.key), ['home'], 'IMAGE_PREWARM_PAGE_DEPTH=0 is home only');
-});
-
-test('runWithSnapshotAfter: builds after a normal cycle and after a throwing one, keeping its error', async () => {
-  const requests = [];
-  const request = async (options) => { requests.push(options); return true; };
-  assert.equal(await runWithSnapshotAfter(async () => 'done', request), 'done');
-  assert.deepEqual(requests, [{ minGapMs: 0 }]);
-
-  const original = new Error('tmdb 502');
-  await assert.rejects(runWithSnapshotAfter(async () => { throw original; }, request), (error) => error === original);
-  assert.equal(requests.length, 2, 'the snapshot was built although the cycle threw');
-
-  const warnings = [];
-  const failing = async () => { throw new Error('snapshot broke'); };
-  assert.equal(await runWithSnapshotAfter(async () => 'kept', failing, { warn: (line) => warnings.push(line) }), 'kept');
-  assert.match(warnings[0], /list snapshot after cycle failed: snapshot broke/);
-  await assert.rejects(
-    runWithSnapshotAfter(async () => { throw original; }, failing, { warn: () => {} }),
-    (error) => error === original,
-    'a failing snapshot does not replace the cycle error'
-  );
 });

@@ -116,20 +116,3 @@ export function createInvalidator({
     await revalidateFrontend(invalidationTags(changedSlugs, settings));
   };
 }
-
-/**
- * Run a sync cycle body, then always build the list snapshot, even when the body threw (several
- * passes have no catch, so a transient error used to skip every invalidation of the cycle). The
- * body's own error, if any, is what propagates.
- */
-export async function runWithSnapshotAfter(body, requestSnapshotBuild, log = console) {
-  try {
-    return await body();
-  } finally {
-    try {
-      await requestSnapshotBuild({ minGapMs: 0 });
-    } catch (error) {
-      log.warn('[worker] list snapshot after cycle failed: ' + error.message);
-    }
-  }
-}

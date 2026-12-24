@@ -49,6 +49,12 @@ export function phaseFailure(stats = {}) {
   return failed >= ALL_FAILED_MIN && failed >= stats.checked ? 'all ' + stats.checked + ' items failed' : null;
 }
 
+/** Why a crawl did not do its work, or null. A title whose detail page failed may still be imported from its list entry. */
+function crawlError({ error, imported, failed }) {
+  if (error) return errorText(error);
+  return failed >= ALL_FAILED_MIN && failed >= imported ? failed + ' titles failed' : null;
+}
+
 /** A pass returns nothing, its changed slugs, or { slugs, stats }. */
 function toResult(value) {
   if (Array.isArray(value)) return { slugs: value, stats: {} };
@@ -123,7 +129,8 @@ export function createWorkerPhases({
       when: unlessStopping(() => config.syncEnabled && syncProviders.has(provider.name.toLowerCase())),
       run: async () => {
         const { changedSlugs, error, ...stats } = await passes.head(provider);
-        return { slugs: changedSlugs, stats: plainStats(error ? { ...stats, error: errorText(error) } : stats) };
+        const reason = crawlError({ ...stats, error });
+        return { slugs: changedSlugs, stats: plainStats(reason ? { ...stats, error: reason } : stats) };
       }
     })),
     {
@@ -137,7 +144,7 @@ export function createWorkerPhases({
         lastBackfillRunAt = now();
         const results = await passes.backfill();
         const sum = (key) => results.reduce((total, result) => total + result[key], 0);
-        const errors = results.filter((result) => result.error).map((result) => errorText(result.error));
+        const errors = results.map(crawlError).filter(Boolean);
         return {
           slugs: results.flatMap((result) => result.changedSlugs),
           stats: {
@@ -215,8 +222,8 @@ export function createWorkerPhases({
     {
       name: 'list-snapshot', step: 11, locked: true, bucket: null, catches: true, when: () => true,
       run: async () => {
-        await buildSnapshot();
-        return { slugs: [], stats: {} };
+        const built = await buildSnapshot();
+        return { slugs: [], stats: built === false ? { error: 'the list snapshot was not rebuilt' } : {} };
       }
     },
     {

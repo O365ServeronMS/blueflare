@@ -317,6 +317,17 @@ export async function backfillMdblistRatings(options = {}) {
   return done();
 }
 
+/**
+ * Why no request of a run was answered, or null. A run the headroom held back did nothing by design; a key
+ * MDBList rejects counts as used up for the rest of the day, so later runs see only `budget`.
+ */
+export function mdblistFailure({ batches, errors }) {
+  const failed = Object.entries(errors).filter(([reason]) => reason !== 'headroom');
+  const requests = failed.reduce((sum, [, count]) => sum + count, 0);
+  if (!requests || requests < batches) return null;
+  return failed.map(([reason]) => (reason === 'budget' ? 'no usable MDBList key left today (used up or rejected)' : reason)).join('; ');
+}
+
 export function formatMdblistStats(stats) {
   const parts = [
     'visible=' + stats.visible,

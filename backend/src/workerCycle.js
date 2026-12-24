@@ -50,8 +50,8 @@ export function summarizeOutcome(outcome) {
 
 /**
  * `phases` from createWorkerPhases; `lock` is catalogLock; `invalidate(slugs)`; `buildSnapshot()`
- * never rejects; `onLocked()` runs once per cycle right after the lock is acquired; `onSettled(outcome)`
- * once per cycle at its end, whoever drove it, and must not throw.
+ * never rejects (false: not built); `onLocked()` runs once per cycle right after the lock is acquired;
+ * `onSettled(outcome)` once per cycle at its end, whoever drove it, and must not throw.
  */
 export function createWorkerCycles({
   phases,

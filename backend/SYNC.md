@@ -62,8 +62,9 @@ n8n's workflow lists the same phases (`scripts/n8n-workflow.test.mjs` compares t
 - **Failed phases**: most passes catch their own error so the rest of the cycle still runs. Such a phase
   answers 200 with `failure`, and `end` lists it in `failedPhases` (`outcome` stays `ok`); the workflow then
   ends in **failed phases**, so the execution is red in n8n although every phase ran. Failed = the pass threw,
-  a provider, page read or model call failed, or all items (3 or more) did; a few failed items are only
-  counted in `stats` (`phaseFailure` in `src/workerPhases.js`).
+  a provider, page read, model call or the list snapshot failed, no MDBList request was answered, the image
+  prewarm stood down (low disk), or all items (3 or more) failed; a few failed items are only counted in `stats`
+  (`phaseFailure` in `src/workerPhases.js`).
 - **Deadline**: two sync intervals + 5 minutes from the start, hero and the lock wait included; exceeding
   it is fatal in both modes.
 - **Fallback**: 2 x `SYNC_INTERVAL_MS` after the last n8n cycle that completed (or the worker's start), and

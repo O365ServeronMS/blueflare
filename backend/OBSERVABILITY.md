@@ -175,8 +175,9 @@ message when it starts, one a day while it lasts, one when it is over; what was 
 | the cycle ended early: `fatal` (the worker exits) | at once |
 | the worker drives itself in n8n mode (n8n down or unpublished) | at once, about 30 minutes after n8n's last cycle |
 
-Not covered: a worker that cannot start, a dead host, the site or the api being down. Those need a check from
-outside the VPS on `https://phim.bluesia.net`.
+Not covered: the worker's own loops (AI match, weekly catalog audit: read their log lines), and a worker that
+cannot start, a dead host, the site or the api being down. Those need a check from outside the VPS on
+`https://phim.bluesia.net`.
 
 Setup: create a bot with @BotFather, send it any message, read `chat.id` from
 `https://api.telegram.org/bot<token>/getUpdates`, put both keys in the stack `.env`, `deploy/apply-env.sh`. Test:

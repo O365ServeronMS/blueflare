@@ -150,10 +150,11 @@ cycleTest('case 10a: a cycle driven phase by phase leaves exactly what an intern
   assert.equal(head.slugCount, ctx.catalog.nguonc.length);
   assert.ok(head.sampleSlugs.length > 0 && head.sampleSlugs.length <= 20);
   assert.equal(results.end.outcome, 'ok');
-  // Every TMDB address answers 404 in the fake: no hero list, and not one title search works. Both passes
-  // catch that; both must be reported.
-  assert.deepEqual(results.end.failedPhases.map((phase) => phase.name), ['hero-trending', 'tmdb-lookups']);
-  assert.match(results.end.failedPhases[1].error, /^all \d+ items failed$/);
+  // Every TMDB and MDBList address answers 404 in the fake: no hero list, not one title search or rating
+  // works. The passes catch that; each must be reported.
+  assert.deepEqual(results.end.failedPhases.map((phase) => phase.name), ['hero-trending', 'mdblist-ratings', 'tmdb-lookups', 'mdblist-backfill']);
+  assert.equal(results.end.failedPhases[1].error, 'MDBList returned HTTP 404');
+  assert.match(results.end.failedPhases[2].error, /^all \d+ items failed$/);
   assert.deepEqual(await ctx.worker.stop(), { code: 0, signal: null });
 });
 

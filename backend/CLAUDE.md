@@ -6,40 +6,20 @@ what must not break.
 
 ## Source map
 
-`src/`:
+File names in `src/` say what they hold: `x.js` is pure rules or a client, `xSync.js` its worker pass.
+Not obvious from the names:
 
-| File(s) | Role |
-| --- | --- |
-| `config.js` | every non-AI env key and its code default |
-| `server.js`, `keepAlive.js` | API, hourly sweep; `keepAliveTimeout` 65 s (> Caddy upstream idle) |
-| `worker.js`, `workerLoop.js`, `workerHealth.js` | the cycle's passes and the process, loops, heartbeat, transient-vs-fatal error rule |
-| `workerPhases.js`, `workerCycle.js`, `workerControl.js` | ordered phase list of the sync cycle; cycle session (lock, deadline, lease, abort); n8n mode: control server, fallback ([SYNC.md](SYNC.md#who-drives-the-cycle)) |
-| `alerts.js` | worker alerts to Telegram ([OBSERVABILITY.md](OBSERVABILITY.md#alerts)) |
-| `repository.js`, `viewmodels.js`, `cache.js`, `db.js` | data access and `upsertCanonical`, API view models, Valkey `getOrBuild`, pool + `migrate()` |
-| `listSnapshot.js`, `invalidation.js` | list order snapshot in Valkey + the api's search index, SQL fallback; `invalidateForSlugs` order (movie keys, snapshot, page keys, rebuild, revalidate) |
-| `providers/`, `http.js`, `normalize.js`, `syncSkip.js`, `seasonSplit.js`, `staleSources.js` | NguonC/KKPhim clients, provider HTTP with retries, normalising, summary-fallback rule, season split, stale-source pass |
-| `identity.js`, `ratings.js`, `ratingSort.js` | title normalising, fuzzy match, season parsing, identity conflict; rating merge shared by upsert and merges; list type filters and order, `sort=rating` SQL and keys |
-| `images.js`, `imageStore.js`, `prewarm.js`, `imageCacheSweep.js`, `concurrency.js` | image cache origin, prewarm, sweep, helpers |
-| `imageHeal.js`, `imageHost*.js`, `imageSource*.js` | image heal pass, image host health check, source policy |
-| `heroTrending.js`, `frontendRevalidation.js`, `observability.js` | hero trending refresh, revalidate client, metrics |
-| `mdblist.js`, `mdblistRatingsSync.js`, `ratingSlugs.js` | Rotten Tomatoes scores under a per-key daily budget; slugs on the home/list payloads |
-| `tmdb.js`, `tmdbCreditsSync.js`, `recommendations.js`, `people.js` | TMDB client, credits pass, recommendation rail, cast/director slug |
-| `tmdbReviews.js`, `tmdbReviewsSync.js`, `reviewSpoiler.js` | review normalising/score/spoiler; worker pass |
-| `reviewSummary.js`, `reviewSummarySync.js` | "Có nên xem?": verdict scale, review choice, prompt, answer check; worker pass |
-| `tmdbDescriptions.js`, `tmdbDescriptionsSync.js` | missing descriptions: pure rules + prompt; worker pass |
-| `ai/` (`index.js`, `config.js`, `client.js`, `util.js`) | the only AI client ([AI.md](AI.md)) |
-| `tmdbIdentity.js` | the identity write path: assign/merge/promote/undo, `tmdb_identity_changes` |
-| `tmdbMatch.js` | cast-verified match (`tmdb_match_*`) |
-| `tmdbMatchAi.js`, `tmdbMatchAiSync.js`, `tmdbMatchAiLoop.js` | AI match: candidates, prompt, gate; pass engine; loop |
-| `providerIdentity.js`, `providerIdentitySync.js` | pure provider id rules; worker pass and `createUpsertIdentityGuard` |
-| `tmdbSeasonInfer.js`, `tmdbSeasonInferSync.js` | pure season inference; worker pass |
-| `catalogAudit.js`, `catalogAuditExtract.js`, `catalogAuditGate.js`, `catalogAuditApply.js` | audit loop/run/prompt and `catalogLock`; detectors/groups; pure gate; apply/undo |
-| `duplicateMerge.js`, `duplicateMergeRepository.js` | duplicate merge plan / apply |
-| `aiQuotaLedger.js`, `aiQuotaStore.js` | per key+model daily quota (`ai_quota_ledger`) |
-| `auth.js`, `authLimits.js`, `turnstile.js`, `meApi.js`, `meRepository.js` | hashing, sessions, `HashGate`; rate limits; Turnstile; `/api/auth/*` + `/api/me/*` |
-
-`scripts/` (DB scripts) and `tools/` are not in the image; run them inside the worker with
-`docker cp` ([IDENTITY.md](IDENTITY.md#scripts)).
+- `config.js` holds every non-AI env key and its code default; `ai/` is the only AI client ([AI.md](AI.md)).
+- `keepAlive.js`: `keepAliveTimeout` 65 s must stay above Caddy's upstream idle.
+- `workerPhases.js` is the ordered phase list; `workerCycle.js` the session (lock, deadline, lease, abort);
+  `workerControl.js` n8n mode; `workerHealth.js` also holds the transient-vs-fatal error rule.
+- `listSnapshot.js` is also the api's in-RAM search index; `invalidation.js` fixes the order: movie keys,
+  snapshot, page keys, rebuild, revalidate.
+- `syncSkip.js` holds the summary-fallback rule; `ratingSort.js` the type filters and order of every list.
+- `identity.js` is title matching and season parsing; `tmdbIdentity.js` is the identity write path.
+- `catalogAudit.js` owns `catalogLock`; its `Extract`, `Gate` and `Apply` files are detectors, pure gate, writes.
+- `scripts/` (DB scripts) and `tools/` are not in the image; run them inside the worker with
+  `docker cp` ([IDENTITY.md](IDENTITY.md#scripts)).
 
 ## Sync and catalog
 

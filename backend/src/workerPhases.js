@@ -71,7 +71,8 @@ export function describePhases(phases) {
  * provider that setting leaves out is skipped.
  *
  * A phase: `name` (stable id: URL segment and n8n node name), `step` (SYNC.md number, 0 = hero),
- * `locked` (runs under catalogLock), `bucket` (which invalidation its slugs join), `catches` (false:
+ * `locked` (runs under catalogLock), `bucket` (which invalidation its slugs join: `catalog` #1, `enrichment`
+ * #2, `detail` #2 for a change that only the movie's detail page shows), `catches` (false:
  * an error ends the cycle), `when(ctx)` (true, or why it is skipped; false = nothing to do), `run(ctx)`.
  * ctx = { slugs: Map<phase name, slugs>, invalidated: Set<bucket> }, one per cycle.
  */
@@ -190,7 +191,7 @@ export function createWorkerPhases({
     enrichment('tmdb-season-infer', 'tmdb season infer', () => config.tmdbSeasonInferMode !== 'off'),
     enrichment('tmdb-lookup-correct', 'tmdb lookup correction', () => config.tmdbMatchEnabled),
     enrichment('tmdb-descriptions', 'tmdb descriptions pass', () => tmdb(config.tmdbDescriptionsEnabled)),
-    enrichment('review-summaries', 'review summary pass', () => config.reviewSummaryEnabled),
+    enrichment('review-summaries', 'review summary pass', () => config.reviewSummaryEnabled, 'detail'),
     {
       name: 'mdblist-backfill', step: 9, locked: true, bucket: 'enrichment', catches: false,
       when: () => {
@@ -205,17 +206,20 @@ export function createWorkerPhases({
     },
     {
       name: 'invalidate-enrichment', step: 10, locked: true, bucket: null, catches: true,
-      when: (ctx) => bucketSlugs(phases, ctx, 'enrichment').length > 0,
+      when: (ctx) => ['enrichment', 'detail'].some((bucket) => bucketSlugs(phases, ctx, bucket).length > 0),
       run: async (ctx) => {
         const changedSlugs = bucketSlugs(phases, ctx, 'enrichment');
+        const detailSlugs = bucketSlugs(phases, ctx, 'detail').filter((slug) => !changedSlugs.includes(slug));
         try {
-          await invalidateForSlugs(changedSlugs);
+          if (changedSlugs.length) await invalidateForSlugs(changedSlugs);
+          ctx.invalidated.add('enrichment');
+          if (detailSlugs.length) await invalidateForSlugs(detailSlugs, { detailOnly: true });
+          ctx.invalidated.add('detail');
         } catch (error) {
           log.warn('[worker] rating invalidation failed', error.message);
           return { slugs: [], stats: { error: errorText(error) } };
         }
-        ctx.invalidated.add('enrichment');
-        return { slugs: [], stats: { invalidated: changedSlugs.length } };
+        return { slugs: [], stats: { invalidated: changedSlugs.length, detailOnly: detailSlugs.length } };
       }
     },
     // Always runs; the session also builds it when the cycle ends early (workerCycle.js).

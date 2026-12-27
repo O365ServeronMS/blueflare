@@ -27,7 +27,7 @@ function build(options = {}) {
     passes: options.passes ?? {},
     isStopping: () => Boolean(options.stopping),
     aiLoopEnabled: () => options.aiLoop ?? false,
-    invalidateForSlugs: options.invalidate ?? (async (slugs) => { invalidated.push(slugs); }),
+    invalidateForSlugs: options.invalidate ?? (async (slugs, ...rest) => { invalidated.push(rest.length ? [slugs, ...rest] : slugs); }),
     buildSnapshot: async () => options.snapshot ?? true,
     now: options.now ?? (() => 1e12),
     log: { log: (...args) => lines.push('log ' + args.join(' ')), warn: (...args) => lines.push('warn ' + args.join(' ')) }
@@ -64,7 +64,7 @@ const EXPECTED = [
   ['tmdb-season-infer', 9, true, 'enrichment', true],
   ['tmdb-lookup-correct', 9, true, 'enrichment', true],
   ['tmdb-descriptions', 9, true, 'enrichment', true],
-  ['review-summaries', 9, true, 'enrichment', true],
+  ['review-summaries', 9, true, 'detail', true],
   ['mdblist-backfill', 9, true, 'enrichment', false],
   ['invalidate-enrichment', 10, true, null, true],
   ['list-snapshot', 11, true, null, true],
@@ -234,13 +234,36 @@ test('invalidation: one call per bucket with its unique slugs, in the order the 
   await phase('invalidate-catalog').run(ctx);
   await phase('invalidate-enrichment').run(ctx);
   assert.deepEqual(invalidated, [['m', 'p', 'x', 's', 'h1', 'h2', 'b', 'i'], ['r', 'c']]);
-  assert.deepEqual([...ctx.invalidated], ['catalog', 'enrichment']);
+  assert.deepEqual([...ctx.invalidated], ['catalog', 'enrichment', 'detail']);
   await phase('invalidate-catalog').run(context());
   assert.equal(invalidated.length, 2, 'nothing changed: no invalidation');
   assert.deepEqual(lines, [
     'log [worker] resource invalidation changed=8 home precomputed',
     'warn [worker] no canonical changes; existing cache remains active'
   ]);
+});
+
+test('invalidation #2: slugs whose change only the detail page shows leave home and the lists alone', async () => {
+  const run = async (slugs, options) => {
+    const built = build(options);
+    const ctx = context(slugs);
+    assert.equal(built.phase('invalidate-enrichment').when(ctx), true);
+    const { stats } = await built.phase('invalidate-enrichment').run(ctx);
+    return { stats, invalidated: built.invalidated, done: [...ctx.invalidated] };
+  };
+  assert.deepEqual(await run({ 'review-summaries': ['a', 'b'] }), {
+    stats: { invalidated: 0, detailOnly: 2 }, invalidated: [[['a', 'b'], { detailOnly: true }]], done: ['enrichment', 'detail']
+  });
+  // A slug another pass changed too is covered by the full call.
+  assert.deepEqual(await run({ 'tmdb-credits': ['b', 'c'], 'review-summaries': ['a', 'b'] }), {
+    stats: { invalidated: 2, detailOnly: 1 }, invalidated: [['b', 'c'], [['a'], { detailOnly: true }]], done: ['enrichment', 'detail']
+  });
+  assert.deepEqual((await run({ 'tmdb-credits': ['c'] })).invalidated, [['c']]);
+  // What did not go through is not marked done: an aborted cycle sends it again.
+  const failing = await run({ 'tmdb-credits': ['c'], 'review-summaries': ['a'] }, {
+    invalidate: async (slugs, { detailOnly } = {}) => { if (detailOnly) throw new Error('down'); }
+  });
+  assert.deepEqual([failing.stats, failing.done], [{ error: 'down' }, ['enrichment']]);
 });
 
 test('the default intervals fit the cycle: both backfills run in every one, the hero refreshes every hour', async () => {

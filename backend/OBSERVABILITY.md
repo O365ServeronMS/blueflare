@@ -71,6 +71,7 @@ violation in an upsert repeating every cycle.
 | `[worker] duplicate merge ok <drop> => <keep> …`, `… merged=… skipped=… remaining=… ambiguous=…` | merge applied / summary | |
 | `[worker] ALERT duplicate merge …` (warn) | failed/stale merges, ambiguous pairs, `remaining` > `MERGE_ALERT_PENDING`, or 3 cycles without progress | any |
 | `[worker] resource invalidation changed=N home precomputed` / `no canonical changes; existing cache remains active` (warn) | invalidation #1 | |
+| `[worker] invalidate detail slugs=N` | movie pages with a new review summary; home and lists untouched | |
 | `[worker] invalidate slugs=N snapshot_ms=… rebuild_ms=…` | one `invalidateForSlugs`: snapshot wait, then page rebuild | `snapshot_ms` > ~30 000 outside the AI loop's 30 s gap: slow build |
 | `[worker] list snapshot gen=… ms=… counts=list:phim-moi-cap-nhat=…,…` (`[script]` from a catalog script) | swapped in; `gen` = read time in µs | `ms` above a few seconds |
 | `[worker] list snapshot gen=… ms=… skipped: a newer snapshot is already stored`; `… skipped: a temp key was missing …` (warn); `[worker] list snapshot failed: <msg>` (warn) | first normal; others: build refused/failed, the stored snapshot stays, reads use SQL once it is 50 min old | repeated: Valkey memory (`evicted_keys`) or PostgreSQL |

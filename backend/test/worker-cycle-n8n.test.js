@@ -253,6 +253,46 @@ cycleTest('case 10f: a phase that keeps failing is named by every end, alerted o
   assert.deepEqual(await ctx.worker.stop(), { code: 0, signal: null });
 });
 
+cycleTest('case 10g: a new review summary refreshes only its detail page; home and the lists keep their cache', async () => {
+  const ctx = await start('worker-cycle-n8n-summary');
+  await drive(ctx, await begin(ctx, 'import'));
+  assert.deepEqual(await ctx.worker.stop(), { code: 0, signal: null });
+  const { slug } = ctx.catalog.nguonc[0];
+  const { id } = await movieBySlug(ctx.stack.pool, slug);
+  await ctx.stack.pool.query("UPDATE movies SET tmdb_id=971000001, tmdb_media_type=media_type, reviews_checked_at=now() WHERE id=$1", [id]);
+  await ctx.stack.pool.query(
+    "INSERT INTO movie_reviews (movie_id, tmdb_review_id, author, rating, content, score, content_hash) VALUES ($1,'r1','a',8,$2,50,'h')",
+    [id, 'A synthetic opinion about pace, acting and mood. '.repeat(8)]
+  );
+  const answer = { results: [{ id: 1, why: 'Kể chắc tay, diễn xuất có duyên.', yes: ['thích hài đen'], no: ['cần nhịp nhanh'] }] };
+  ctx.fake.setRoute('POST', '/ai/chat/completions', ctx.upstream.respond.json({ choices: [{ message: { content: JSON.stringify(answer) } }] }));
+
+  const redis = await ctx.kit.redisClient(ctx.stack.redisUrl);
+  // The fake's address is only known once it runs, so the model is switched on in a second worker.
+  const worker = await ctx.spawn({ env: { NINEROUTER_BASE_URL: ctx.fake.httpUrl + '/ai', NINEROUTER_API_KEY: 'test-only-key' }, waitForHeartbeat: false });
+  try {
+    await ctx.kit.waitFor(() => logLines(worker, /n8n mode: control server on/).length, { what: 'the control server' });
+    await redis.set('response:v1:movie:' + slug, 'cached before the summary');
+    const home = await redis.get('response:v1:home');
+    assert.ok(home, 'the import cycle built the home payload');
+    const mark = ctx.fake.revalidations().length;
+    const logMark = worker.logs().length;
+
+    const results = await drive({ ...ctx, worker }, await begin(ctx, 'summary'));
+    assert.equal(results['review-summaries'].stats.ok, 1, worker.tail(20));
+    assert.deepEqual(results['invalidate-enrichment'].stats, { invalidated: 0, detailOnly: 1 });
+    assert.deepEqual(ctx.fake.revalidations().slice(mark).map((post) => post.body.tags), [['movie:' + slug]]);
+    assert.equal(await redis.get('response:v1:movie:' + slug), null);
+    assert.equal(await redis.get('response:v1:home'), home, 'home was not rebuilt');
+    assert.equal(logLines(worker, /\[worker\] invalidate detail slugs=1/, logMark).length, 1);
+    assert.equal(logLines(worker, /\[worker\] list snapshot gen=/, logMark).length, 1, 'only the one at the end of the cycle');
+    assert.deepEqual(await worker.stop(), { code: 0, signal: null });
+  } finally {
+    await redis.quit();
+    await worker.stop();
+  }
+});
+
 cycleTest('case 10e: a bad orchestrator setting stops the worker at startup without printing the token', async () => {
   const [parts] = open;
   for (const [env, message] of [

@@ -54,6 +54,16 @@ test('invalidateForSlugs: movie keys, snapshot, page keys, rebuild, revalidate; 
   assert.deepEqual(none.calls.map(([step]) => step), ['snapshot', 'keys', 'warm', 'revalidate'], 'no per-movie drop for an empty set');
 });
 
+test('invalidateForSlugs detailOnly: the movie key and tag of each slug, nothing of home, the lists or the snapshot', async () => {
+  const { invalidate, calls, lines } = harness();
+  await invalidate(['phim-a', 'phim-b'], { detailOnly: true });
+  assert.deepEqual(calls, [
+    ['keys', ['movie:phim-a', 'movie:phim-b']],
+    ['revalidate', ['movie:phim-a', 'movie:phim-b']]
+  ]);
+  assert.deepEqual(lines, [['log', '[worker] invalidate detail slugs=2']]);
+});
+
 test('invalidateForSlugs: a throwing snapshot discards the meta, then still invalidates, rebuilds and revalidates', async () => {
   const { invalidate, calls, lines } = harness({ snapshot: async () => { throw new Error('valkey down'); } });
   await invalidate(['phim-a']);

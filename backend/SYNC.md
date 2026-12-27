@@ -34,7 +34,8 @@ with backoff and a `degraded` heartbeat; anything else writes `failed` and exits
    match, AI match (only when `TMDB_MATCH_AI_LOOP=false`), identity promotion
    (`TMDB_IDENTITY_MODE=apply`), season inference, lookup-id correction, descriptions, review
    summaries, MDBList backfill.
-10. **Invalidation #2** for the slugs step 9 changed.
+10. **Invalidation #2** for the slugs step 9 changed; those with only a new review summary get the
+    [detail-only](#invalidation) one.
 11. **List snapshot**, always: it is also built when a pass without its own catch ended the cycle early,
     and never replaces that pass's error.
 12. **Image prewarm**.
@@ -213,6 +214,11 @@ Each needs `TMDB_API_KEY` (and `TMDB_ENABLED`) or MDBList keys and is skipped wh
    `IMAGE_PREWARM_PAGE_DEPTH`).
 4. **Revalidate** the matching Next render tags through `/api/internal/revalidate` in sequential batches
    of at most 32; the frontend replays each to every worker process (root `CLAUDE.md`).
+
+**Detail only** (`{ detailOnly: true }`, phase bucket `detail`): a review summary shows on the movie page and
+nowhere else, so its slugs only lose `movie:<slug>` (key and Next tag). No snapshot, no page key, no rebuild:
+most cycles change nothing else after step 8. Credits are not in it: person pages read them and are
+refreshed through the `page:N` tags.
 
 A failing step 1 or 3 is logged and the rest still run. The snapshot is also built at worker startup
 (after `migrate()`, before the loops) and at the end of every cycle; `scripts/catalog-audit-apply.mjs`,

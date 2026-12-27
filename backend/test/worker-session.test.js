@@ -81,7 +81,7 @@ test('a full n8n cycle: strict order, hero before the lock, counts and samples, 
   const summary = summarizeOutcome(await cycles.end(cycle.id));
   assert.deepEqual(
     { outcome: summary.outcome, driver: summary.driver, phasesRun: summary.phasesRun, phasesSkipped: summary.phasesSkipped, changed: summary.changed },
-    { outcome: 'ok', driver: 'n8n', phasesRun: 6, phasesSkipped: 0, changed: { catalog: 25, enrichment: 0 } }
+    { outcome: 'ok', driver: 'n8n', phasesRun: 6, phasesSkipped: 0, changed: { catalog: 25, enrichment: 0, detail: 0 } }
   );
   assert.deepEqual(calls, ['hero-trending', 'locked', 'head', 'invalidate', 'rate', 'list-snapshot', 'prewarm']);
   assert.equal(summarizeOutcome(await cycles.end(cycle.id)).cycleId, cycle.id, 'end is repeatable');
@@ -177,6 +177,18 @@ test('transient, n8n: flushes only what was not invalidated yet, then the snapsh
   await early.run(second, 'hero-trending', 'head');
   await assert.rejects(early.cycles.runPhase(second.id, 'invalidate'), aborted('transient'));
   assert.deepEqual(early.calls.slice(-2), ['flush a', 'abort-snapshot'], 'a failed invalidation is flushed again');
+});
+
+test('transient, n8n: slugs that only wait for the detail-page invalidation are flushed too', async () => {
+  const { cycles, calls, phases, begin, run } = harness({
+    passes: { rate: async () => ({ slugs: ['v'] }), 'list-snapshot': async () => { throw transient(); } }
+  });
+  phases.find((phase) => phase.name === 'rate').bucket = 'detail';
+  const cycle = begin();
+  await run(cycle, 'hero-trending', 'head', 'invalidate', 'rate');
+  await assert.rejects(cycles.runPhase(cycle.id, 'list-snapshot'), aborted('transient'));
+  assert.ok(calls.includes('flush v'), calls.join(', '));
+  assert.equal(cycles.status().last.changed.detail, 1);
 });
 
 test('internal driver: rejects with the original error and never flushes, as the loop always did', async () => {

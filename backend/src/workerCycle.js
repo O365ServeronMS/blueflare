@@ -44,7 +44,7 @@ export function summarizeOutcome(outcome) {
     phasesRun: cycle.results.filter((result) => !result.skipped).length,
     phasesSkipped: cycle.results.filter((result) => result.skipped).length,
     failedPhases: cycle.results.filter((result) => result.failure).map(({ name, failure }) => ({ name, error: failure })),
-    changed: { catalog: count('catalog'), enrichment: count('enrichment') }
+    changed: { catalog: count('catalog'), enrichment: count('enrichment'), detail: count('detail') }
   };
 }
 
@@ -87,7 +87,7 @@ export function createWorkerCycles({
 
   /** Invalidate what the cycle changed but had not invalidated yet. Never throws. */
   async function flush(cycle) {
-    const slugs = [...new Set(['catalog', 'enrichment']
+    const slugs = [...new Set(['catalog', 'enrichment', 'detail']
       .filter((bucket) => !cycle.ctx.invalidated.has(bucket))
       .flatMap((bucket) => bucketSlugs(phases, cycle.ctx, bucket)))];
     if (!slugs.length) return 0;

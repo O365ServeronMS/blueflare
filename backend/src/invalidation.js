@@ -73,6 +73,9 @@ export async function warmCatalogPayloads({ getOrBuild, buildHome, buildList, li
  * 3. rebuild home and the first `depth` list/rating pages;
  * 4. revalidate the Next tags, whose re-render then finds the API warm.
  * A failing step 1 or 3 is logged and the rest still runs.
+ *
+ * `detailOnly`: for a change that only `/api/movie/<slug>` shows (the review summary). Drops that key and
+ * revalidates the movie's tag; home, the lists and the snapshot hold nothing of it.
  */
 export function createInvalidator({
   requestSnapshotBuild,
@@ -85,7 +88,14 @@ export function createInvalidator({
   log = console
 }) {
   if (typeof discardSnapshot !== 'function') throw new TypeError('createInvalidator: discardSnapshot is required');
-  return async function invalidateForSlugs(changedSlugs, { minGapMs = 0 } = {}) {
+  return async function invalidateForSlugs(changedSlugs, { minGapMs = 0, detailOnly = false } = {}) {
+    if (detailOnly) {
+      const names = changedSlugs.map((slug) => 'movie:' + slug); // the Valkey key and the Next tag alike
+      await invalidateResponseKeys(names);
+      log.log('[worker] invalidate detail slugs=' + changedSlugs.length);
+      await revalidateFrontend(names);
+      return;
+    }
     const slugKeys = slugInvalidationKeys(changedSlugs);
     if (slugKeys.length) await invalidateResponseKeys(slugKeys);
     const snapshotStarted = now();

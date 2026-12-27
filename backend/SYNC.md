@@ -100,7 +100,10 @@ Differences in n8n mode only:
   (NguonC list items carry no provider id or category); KKPhim keeps the plain summary fallback.
 - When a renamed NguonC slug's detail arrives with a provider id another row holds, `upsertCanonical`
   drops the summary source under that slug and hides the movie left without a source; those slugs join
-  the cycle's invalidation (warn `[repository] dropped summary source`).
+  the cycle's invalidation (warn `[repository] dropped summary source`). If the holder is instead an
+  unavailable source of the same film (the provider retired one of its two slugs and moved the id), that
+  source gives the id up and stays, so its slug still opens the film (warn `[repository] released provider id`).
+  Any other holder keeps the id and the upsert fails with 23505.
 - NguonC wins presentation metadata; KKPhim fills missing fields and stays an alternate stream source.
   Every source keeps provider id, slug, priority, availability, raw metadata, streams and success
   timestamps. Row resolution: [IDENTITY.md](IDENTITY.md#resolution-and-upsert).

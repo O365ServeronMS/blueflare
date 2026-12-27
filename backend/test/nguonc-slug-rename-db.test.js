@@ -17,10 +17,10 @@ const category = {
 const episodes = [{ server_name: 'Vietsub #1', items: [{ name: 'Full', slug: 'tap-full', embed: 'https://embed.example/e' }] }];
 
 // /api/film/<slug> payload: carries movie.id.
-const detail = (slug, name) => ({
+const detail = (slug, name, overrides = {}) => ({
   movie: {
     id: REAL_ID, slug, name, original_name: 'Hit Man', year: 2023,
-    modified: '2026-10-24T03:44:11.000000Z', category, episodes
+    modified: '2026-10-24T03:44:11.000000Z', category, episodes, ...overrides
   }
 });
 // /api/films/phim-moi-cap-nhat item: NguonC list items have no `id` field at all.
@@ -82,3 +82,57 @@ dbTest('nguonc: list item (summary fallback) never carries a real provider id', 
   assert.equal(summary.providerMovieId, NEW_SLUG);
   assert.equal(summary.streams.length, 0);
 });
+
+// Production case 2026-12-01 (uoc-nguyen-10-nam / 10-nam-cuoi): NguonC listed one film under two slugs
+// with two ids, retired one slug and gave its id to the slug that stayed.
+const KEPT_ID = 'bhrename0000000000000000000000aa';
+const KEPT_SLUG = 'bhrename-uoc-nguyen-10-nam';
+const GONE_ID = 'bhrename0000000000000000000000bb';
+const GONE_SLUG = 'bhrename-10-nam-cuoi';
+const reissued = () => detail(KEPT_SLUG, 'Sát Thủ Giả Vờ', { id: GONE_ID });
+const states = async () => (await pool.query(
+  "SELECT provider_movie_id, provider_slug, availability FROM movie_provider_sources WHERE provider='nguonc' ORDER BY provider_slug"
+)).rows;
+
+/** Both slugs, ingested in turn; `retired`: the second one has since been marked unavailable. */
+async function twoSlugs({ retired, gone = {} }) {
+  const { markSourceUnavailable } = await import('../src/repository.js');
+  const kept = (await upsertCanonical(normalizeNguonc(detail(KEPT_SLUG, 'Sát Thủ Giả Vờ', { id: KEPT_ID })))).movie;
+  const other = (await upsertCanonical(normalizeNguonc(detail(GONE_SLUG, 'Sát Thủ Giả Vờ', { id: GONE_ID, ...gone })))).movie;
+  if (retired) {
+    const { rows: [row] } = await pool.query('SELECT id FROM movie_provider_sources WHERE provider_movie_id=$1', [GONE_ID]);
+    await markSourceUnavailable(row.id);
+  }
+  return { kept, other };
+}
+
+dbTest('nguonc: an id moved from a retired slug of the same film is released to the slug that stayed', async () => {
+  const { findMovieRow, movieSources } = await import('../src/repository.js');
+  const { kept, other } = await twoSlugs({ retired: true });
+  assert.equal(other.id, kept.id, 'precondition: both slugs sit on one movie');
+
+  const { movie } = await upsertCanonical(normalizeNguonc(reissued()));
+
+  assert.equal(movie.id, kept.id);
+  assert.deepEqual(await states(), [
+    { provider_movie_id: GONE_SLUG, provider_slug: GONE_SLUG, availability: false },
+    { provider_movie_id: GONE_ID, provider_slug: KEPT_SLUG, availability: true }
+  ]);
+  assert.deepEqual((await movieSources(kept.id)).map((s) => s.provider_slug), [KEPT_SLUG]);
+  assert.equal((await findMovieRow(GONE_SLUG))?.id, kept.id, 'a link to the retired slug still opens the film');
+  // The next refresh of the same record is an ordinary update.
+  assert.equal((await upsertCanonical(normalizeNguonc(reissued()))).changed, false);
+});
+
+for (const [name, setup] of [
+  ['a source that is still available', { retired: false }],
+  ['a retired source of another film', { retired: true, gone: { name: 'Người Khác', original_name: 'Somebody Else', year: 1999 } }]
+]) {
+  dbTest('nguonc: an id held by ' + name + ' is not taken from it', async () => {
+    const { kept, other } = await twoSlugs(setup);
+    assert.equal(other.id === kept.id, !setup.gone, 'precondition');
+    const before = await states();
+    await assert.rejects(upsertCanonical(normalizeNguonc(reissued())), { code: '23505' });
+    assert.deepEqual(await states(), before);
+  });
+}

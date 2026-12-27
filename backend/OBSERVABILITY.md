@@ -103,6 +103,7 @@ violation in an upsert repeating every cycle.
 | Line | Meaning | Look when |
 | --- | --- | --- |
 | `[repository] dropped summary source provider=… slug=… hidden=…` (warn) | renamed slug's detail arrived; summary source removed, source-less movies hidden (`-`: none) | repeated for one slug |
+| `[repository] released provider id provider=… id=… from=…` (warn) | the provider moved a retired slug's id to another slug of the same film; the retired source gave it up | repeated for one id |
 | `[repository] imdb <id> dropped on type change for <slug>, held by <owner>` (warn) | media_type change collided on `movies_imdb_identity_idx`; imdb_id cleared | repeated for one slug (provider flip-flopping the type) |
 | `[repository] provider id ignored provider=… slug=… ids=… holder=… reason=different-work` (warn) | the provider's id belongs to another film's row | the two films are the same work |
 | `[repository] identity candidate rejected provider=…` (warn) | an identity lookup refused a candidate row | |

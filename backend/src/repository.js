@@ -525,6 +525,24 @@ async function dropSummarySource(client, provider, slug) {
 }
 
 /**
+ * Frees a provider id held by an unavailable source of `movieId`: the provider retired that source's slug
+ * and gave its id to another slug of the same film. The source stays, without a real id (id = slug, as a
+ * summary has), because its slug still opens the film. An available source, or one of another film, keeps
+ * the id: the caller's rekey then fails on the unique key, as it should.
+ */
+async function releaseRetiredId(client, provider, providerMovieId, movieId) {
+  const { rows: [released] } = await client.query(
+    'UPDATE movie_provider_sources SET provider_movie_id=provider_slug, updated_at=now() ' +
+    'WHERE provider=$1 AND provider_movie_id=$2 AND movie_id=$3 AND NOT availability RETURNING provider_slug',
+    [provider, providerMovieId, movieId]
+  );
+  if (released) {
+    console.warn('[repository] released provider id provider=' + provider + ' id=' + providerMovieId +
+      ' from=' + released.provider_slug);
+  }
+}
+
+/**
  * `relocate`: ignore the row the record is attached to now and pick its row afresh (strong
  * identity, then title identity). The catalog audit uses it to move a record off a row of
  * another season; the ON CONFLICT below then re-points the source.
@@ -548,7 +566,7 @@ export async function upsertCanonical(incoming, { relocate = false } = {}) {
   try {
     await client.query('BEGIN');
     const existingBySlug = (await client.query(
-      'SELECT provider_movie_id FROM movie_provider_sources WHERE provider=$1 AND provider_slug=$2 LIMIT 1',
+      'SELECT movie_id, provider_movie_id FROM movie_provider_sources WHERE provider=$1 AND provider_slug=$2 LIMIT 1',
       [incoming.provider, incoming.providerSlug]
     )).rows[0];
     const reconciled = reconcileSourceIdentity(incoming, existingBySlug);
@@ -564,6 +582,7 @@ export async function upsertCanonical(incoming, { relocate = false } = {}) {
         // row. Drop the summary so the ON CONFLICT below re-slugs the real row.
         hiddenSlugs.push(...await dropSummarySource(client, incoming.provider, incoming.providerSlug));
       } else {
+        if (holder) await releaseRetiredId(client, incoming.provider, reconciled.providerMovieId, existingBySlug.movie_id);
         await client.query(
           'UPDATE movie_provider_sources SET provider_movie_id=$3, updated_at=now() ' +
           'WHERE provider=$1 AND provider_movie_id=$2',

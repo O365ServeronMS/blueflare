@@ -11,12 +11,16 @@ import { createPgQuotaStore } from '../aiQuotaStore.js';
 
 export { createAi, AiError, AiConfigError, AI_DEFAULTS, fakeTransport, readAiConfig, registerRole, roleNames };
 
-/** One log line for a failed attempt (never the key value or the prompt); null for a success. */
+/**
+ * One log line for a failed attempt (never the key value or the prompt); null for a success. `detail` (broken
+ * JSON) is an excerpt of the model's answer.
+ */
 export function attemptLine(record) {
   if (record?.ok !== false) return null;
   const error = String(record.error ?? '').replace(/\s+/g, ' ').replace(/"/g, "'").slice(0, 120);
   return '[ai] attempt role=' + record.role + ' provider=' + record.provider + ' model=' + record.model + ' key=' + record.key +
-    ' error="' + error + '" status=' + (record.status ?? '-') + ' ms=' + record.latencyMs + ' out=' + (record.completionTokens ?? '-');
+    ' error="' + error + '" status=' + (record.status ?? '-') + ' ms=' + record.latencyMs + ' out=' + (record.completionTokens ?? '-') +
+    (record.detail ? ' detail=' + JSON.stringify(record.detail) : '');
 }
 
 let instance = null;

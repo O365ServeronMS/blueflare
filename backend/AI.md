@@ -42,12 +42,14 @@ Errors: only `AiError`, with `attempts` and `kind`:
 | `failed` | anything else | count as an error, retry later |
 
 `onCall(fn)` sees every attempt (`role, provider, model, key, ok, error, status, latencyMs,
-promptTokens, completionTokens, thoughtTokens, cost`). Tests use `createAi({ env, transport })`
+promptTokens, completionTokens, thoughtTokens, cost`, and `detail` for broken JSON). Tests use `createAi({ env, transport })`
 or `setTransport(fn)`; `AI_FAKE=1` answers without network or keys.
 
 The default instance (`getAi()`) logs every failed attempt as one line, never a success, never a
 key or prompt: `[ai] attempt role=MATCH provider=9router model=ChatGPT key=k1 error="timeout"
 status=- ms=180001 out=-` (`error` cut at 120 characters, `status`/`out` are `-` when unknown).
+Broken JSON adds `detail="…"`: the parser's message and the text around the break. It is an excerpt of the
+answer, so it stays in the log: `AiError` messages, which reach the database, n8n and Telegram, never carry it.
 
 A model that refuses an input is skipped for the rest of that call. If the other models are then
 parked or exhausted, the caller gets `content` (not `unavailable`): the input was refused, the
@@ -86,6 +88,8 @@ quota or timed out, and failed audit packs that ChatGPT answers.
 - Next pair on 401 (key off), 402 / 403 "key limit" (model parked), 408/429/5xx (after
   `AI_RETRIES` tries), network error, timeout, empty answer, bad JSON, schema or `accept`
   failure. A daily 429 without a retry time parks the pair until 00:00 UTC.
+- An answer that is not JSON is a random slip of the model: when no other model is left, the first one that sent
+  it is asked the same once more in the same call. A schema or `accept` failure and a refusal are not.
 - Every role shares the parks. Park ladder of a pair (provider+model+key) that keeps failing, reset to 0
   when it succeeds: timeout or network error parks `min(max(2 x timeout, 45 s) x 2^fails, 30 min, AI_COOLDOWN_MS)`
   (180 s timeout: 6, 12, 24, 30, 30 min); 408/5xx after `AI_RETRIES` tries keeps the short ladder

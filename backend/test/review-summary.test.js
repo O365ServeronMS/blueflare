@@ -217,3 +217,16 @@ test('sync: through the real AI module, an answer without any usable summary is 
   assert.match(run.failed[0][1], /no usable review summary/);
   assert.deepEqual(run.saved, []);
 });
+
+test('sync: through the real AI module, one answer with broken JSON does not cost the cycle its titles', async () => {
+  let calls = 0;
+  const contents = ['{"results":[{"id":1,"why":"gọi là "hay"', JSON.stringify({ results: [answer(1), answer(2)] })];
+  const ai = createAi({
+    env: { NINEROUTER_API_KEY: 'k', NINEROUTER_BASE_URL: 'http://router.test/v1' }, warn() {},
+    transport: async () => new Response(JSON.stringify({ choices: [{ message: { content: contents[calls++] }, finish_reason: 'stop' }], usage: {} }), { status: 200 })
+  });
+  const run = harness([candidate(1), candidate(2)], null, { ai });
+  const { stats } = await syncReviewSummaries(run.deps);
+  assert.equal(calls, 2);
+  assert.deepEqual([stats.ok, stats.error, stats.aiError, run.saved.length, run.failed], [2, 0, undefined, 2, []]);
+});

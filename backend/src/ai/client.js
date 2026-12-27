@@ -1,6 +1,6 @@
 import { AI_DEFAULTS, readAiConfig, getRole, roleRoutes, roleTimeoutMs, rolePaidCap, roleReasoning } from './config.js';
 import {
-  checkSchema, classifyRateLimit, contentText, extractJson, keyFingerprint, nextUtcMidnight, scopedFingerprint, usageOf
+  checkSchema, classifyRateLimit, contentText, extractJson, jsonFault, keyFingerprint, nextUtcMidnight, scopedFingerprint, usageOf
 } from './util.js';
 
 /**
@@ -10,8 +10,9 @@ import {
  *
  * Order of attempts: the role's models on 9router (config.js roleRoutes); inside a model, keys in
  * order. A pair moves aside on 401/402, 408/429/5xx (after AI_RETRIES tries), network error, timeout,
- * empty answer, broken JSON or schema failure. Keys travel only in the Authorization header: never in
- * a URL, error, attempt or log line.
+ * empty answer, broken JSON or schema failure. When no other model is left, the first one that sent broken
+ * JSON is asked once more. Keys travel only in the Authorization header: never in a URL, error, attempt or
+ * log line.
  */
 
 const FORMATS = ['json_schema', 'json_object', 'none'];
@@ -175,6 +176,7 @@ export function createAi(options = {}) {
     const refused = new Set(); // models that refused or mangled this input
     const retried = new Map();
     let contentSeen = false;
+    let askAgain; // the first model that sent broken JSON; null once it has been asked again
 
     const fail = (kind, retryAfterMs) => {
       const list = attempts.map((a) => a.provider + '/' + a.model + ': ' + a.reason).join('; ') || 'nothing could be tried';
@@ -217,6 +219,7 @@ export function createAi(options = {}) {
       }
       if (pause != null) { await sleep(pause); continue; }
       if (!chosen) {
+        if (askAgain) { refused.delete(askAgain); askAgain = null; continue; }
         if (contentSeen) throw fail('content');
         if (eligibleAt.length) throw fail('unavailable', Math.min(...eligibleAt) - t);
         throw fail('failed');
@@ -252,6 +255,7 @@ export function createAi(options = {}) {
       const usage = status > 0 && status < 400 ? usageOf(json) : null;
       const latencyMs = now() - started;
       let reason = null; // set = this attempt failed
+      let detail = null; // for the log only: `reason` also reaches the database, n8n and Telegram
       let result = null;
 
       if (networkReason) {
@@ -274,6 +278,7 @@ export function createAi(options = {}) {
           if (mode === 'json') {
             const parsed = extractJson(text);
             const problem = parsed.ok ? checkSchema(opts.schema, parsed.value) : 'invalid JSON';
+            if (!parsed.ok) { detail = jsonFault(text); if (askAgain === undefined) askAgain = mid; }
             if (problem) { reason = 'bad JSON: ' + problem; refused.add(mid); contentSeen = true; }
             else data = parsed.value;
           }
@@ -332,7 +337,7 @@ export function createAi(options = {}) {
       const completionTokens = usage?.completionTokens ?? (usage?.totalTokens != null && usage?.promptTokens != null ? usage.totalTokens - usage.promptTokens : null);
       if (ledger) await ledger.finish(handle, { ok: status > 0 && status < 400, tokens: usage?.promptTokens ?? null, totalTokens: usage?.totalTokens ?? null, outputTokens: completionTokens });
       emit({
-        role: role.name, provider: provider.name, model: model.id, key: key.name, ok: !reason, error: reason, status: status || null, latencyMs,
+        role: role.name, provider: provider.name, model: model.id, key: key.name, ok: !reason, error: reason, ...(detail && { detail }), status: status || null, latencyMs,
         promptTokens: usage?.promptTokens ?? null, completionTokens, thoughtTokens: usage?.thoughtTokens ?? null, cost: usage?.cost ?? null
       });
       if (result) {

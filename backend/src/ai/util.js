@@ -90,6 +90,19 @@ export function extractJson(text) {
   return { ok: false, value: undefined };
 }
 
+/**
+ * Where an answer that extractJson refused stops being JSON: the parser's message, the length, the text
+ * around the break and the end. Read from the first bracket on; without one, "near" is how the answer starts.
+ */
+export function jsonFault(text) {
+  const clean = String(text ?? '').trim();
+  const json = clean.slice(Math.max(0, clean.search(/[{[]/)));
+  let message = '';
+  try { JSON.parse(json); } catch (error) { message = error.message; }
+  const at = Number(message.match(/at position (\d+)/)?.[1] ?? 0);
+  return message.slice(0, 120) + ' | ' + clean.length + ' chars | near: ' + json.slice(Math.max(0, at - 50), at + 50) + ' | end: ' + clean.slice(-30);
+}
+
 const typeOf = (value) => (value === null ? 'null' : Array.isArray(value) ? 'array' : Number.isInteger(value) ? 'integer' : typeof value);
 
 /**

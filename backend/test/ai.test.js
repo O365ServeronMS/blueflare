@@ -3,7 +3,7 @@ import test from 'node:test';
 import { attemptLine, createAi, AiError, AiConfigError, readAiConfig, registerRole, fakeTransport } from '../src/ai/index.js';
 import { roleNames, rolePaidCap, roleReasoning, roleRoutes, roleTimeoutMs } from '../src/ai/config.js';
 import { createQuotaLedger } from '../src/aiQuotaLedger.js';
-import { checkSchema, extractJson, parseModels } from '../src/ai/util.js';
+import { checkSchema, extractJson, jsonFault, parseModels } from '../src/ai/util.js';
 
 const SHIPPED = roleNames();
 // A role of the test's own, without any default.
@@ -98,7 +98,8 @@ test('d) bad JSON moves to the next model; when every model fails AiError lists 
   assert.ok(error instanceof AiError);
   assert.equal(error.kind, 'content');
   assert.equal(error.permanent, true);
-  assert.deepEqual(error.attempts.map((a) => a.provider + '/' + a.model), ['9router/r/deep', '9router/r/a', '9router/r/a', '9router/r/b']);
+  // The last entry: no model is left, so the one with the broken JSON is asked once more.
+  assert.deepEqual(error.attempts.map((a) => a.provider + '/' + a.model), ['9router/r/deep', '9router/r/a', '9router/r/a', '9router/r/b', '9router/r/deep']);
   assert.match(error.message, /bad JSON/);
   assert.match(error.message, /empty or non-JSON body/);
 
@@ -115,6 +116,44 @@ test('d) bad JSON moves to the next model; when every model fails AiError lists 
   assert.equal(outage.kind, 'unavailable');
   assert.equal(outage.blocked, true);
   assert.ok(outage.retryAfterMs >= 1000);
+});
+
+test('e) broken JSON is asked for once more when no other model is left; a schema failure is not', async () => {
+  const vars = env({ NINEROUTER_MODEL_SAMPLE: 'only' });
+  const records = [];
+  const { ai, fetch } = make(vars, (call, n) => answer(n === 1 ? '{"why":"gọi là "hay" lắm"}' : '{"why":"ổn"}'), { onCall: (r) => records.push(r) });
+  const result = await ai.json('SAMPLE', user('x'));
+  assert.deepEqual(result.data, { why: 'ổn' });
+  assert.deepEqual(result.attempts.map((a) => a.reason), ['bad JSON: invalid JSON', 'ok']);
+  assert.deepEqual(fetch.calls[1].body, fetch.calls[0].body, 'the same question');
+  // The excerpt is for the log alone: `error` also ends up in the database, n8n and Telegram.
+  assert.equal(records[0].error, 'bad JSON: invalid JSON');
+  assert.match(records[0].detail, /gọi là "hay" lắm/);
+  assert.equal('detail' in records[1], false);
+
+  const broken = make(vars, () => answer('{"why":"gọi là "hay" lắm"}'));
+  const error = await broken.ai.json('SAMPLE', user('x')).catch((e) => e);
+  assert.equal(broken.fetch.calls.length, 2, 'once more, not forever');
+  assert.equal(error.kind, 'content');
+  assert.ok(!error.message.includes('hay'));
+
+  const schema = make(vars, () => answer('{"n":"two"}'));
+  await assert.rejects(schema.ai.json('SAMPLE', user('x'), { schema: { type: 'object', properties: { n: { type: 'integer' } } } }), /expected integer/);
+  assert.equal(schema.fetch.calls.length, 1);
+});
+
+test('e) the second ask respects the paid cap and a stop signal', async () => {
+  const t = Date.UTC(2026, 9, 7, 12);
+  const ledger = createQuotaLedger({ now: () => t, warn: () => {} });
+  const capped = make(env({ NINEROUTER_MODEL_SAMPLE: 'only', AI_PAID_DAILY_OUTPUT_TOKENS_SAMPLE: '500' }),
+    () => answer('{"a":', { usage: { prompt_tokens: 10, completion_tokens: 600 } }), { ledger, now: () => t });
+  assert.equal((await capped.ai.json('SAMPLE', user('x')).catch((e) => e)).kind, 'content');
+  assert.equal(capped.fetch.calls.length, 1);
+
+  const stop = new AbortController();
+  const stopped = make(env({ NINEROUTER_MODEL_SAMPLE: 'only' }), () => { stop.abort(); return answer('{"a":'); });
+  assert.equal((await stopped.ai.json('SAMPLE', user('x'), { signal: stop.signal }).catch((e) => e)).kind, 'unavailable');
+  assert.equal(stopped.fetch.calls.length, 1);
 });
 
 test('f) response_format downgrades json_schema -> json_object -> none and remembers per model', async () => {
@@ -302,6 +341,17 @@ test('util: models, JSON extraction, schema subset', () => {
   assert.equal(checkSchema({ enum: ['a'] }, 'b'), '$: not in enum');
 });
 
+test('jsonFault: says where an answer stops being JSON, whatever is around it', () => {
+  const pad = 'x'.repeat(300);
+  const fault = (text) => jsonFault(text);
+  assert.match(fault('{"a":"' + pad + '","b":"gọi là "hay" lắm","c":"' + pad + '"}'), /^Expected .* \| \d+ chars \| near: .*gọi là "hay" lắm.* \| end: x+"\}$/);
+  assert.match(fault('{"a":1}\n{"a":2}'), /after JSON.* \| near: \{"a":1\}\n\{"a":2\}/, 'an answer sent twice');
+  assert.match(fault('{"a":"' + pad), /^Unterminated string/, 'cut off');
+  assert.match(fault('Here you go:\n```json\n{"a":1,}\n```'), /^Expected double-quoted property name/, 'the fault in the JSON, not the text before it');
+  assert.match(fault('Xin lỗi, ' + pad), /near: Xin lỗi, x+ \| end:/, 'no JSON at all: how it starts');
+  assert.ok(fault('{"a":"' + pad.repeat(20) + '" "' + pad.repeat(20)).length < 320);
+});
+
 test('200 carrying an error, 403 key limit, Retry-After, rpm spacing', async () => {
   // HTTP 200 whose body is an error object is handled by its code (502 -> next model).
   const embedded = make(env({ NINEROUTER_MODEL_MATCH: 'a/one,b/two' }), (call) => (call.body.model === 'a/one'
@@ -398,6 +448,7 @@ test('attemptLine: one line for a failed attempt, nothing for a success, no key 
   assert.ok(!line.includes('\n') && line.length < 260 && !line.includes('sk-secret'));
   assert.equal(attemptLine({ ...failed, ok: true }), null);
   assert.match(attemptLine({ ...failed, status: 503, completionTokens: 7 }), /status=503 ms=180001 out=7$/);
+  assert.match(attemptLine({ ...failed, detail: 'near: {"a":"x "y"\n' }), / out=- detail="near: \{\\"a\\":\\"x \\"y\\"\\n"$/, 'quotes and line breaks stay readable on one line');
   // end to end: the real record of a failed call carries no key value
   const records = [];
   const { ai } = make(env({ NINEROUTER_API_KEY: 'sk-secret', NINEROUTER_MODEL_SAMPLE: 'a/one' }), () => ({ status: 500, body: {} }), { onCall: (r) => records.push(attemptLine(r)) });

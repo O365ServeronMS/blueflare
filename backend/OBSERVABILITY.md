@@ -116,7 +116,7 @@ violation in an upsert repeating every cycle.
 | `[worker] tmdb ai match batch failed`, `… assign failed for <slug>`, `… could not record run for <slug>`, `… loop tick failed`, `… invalidation failed` (warn) | a part of the pass failed | repeated |
 | `[worker] tmdb ai match: AI quota exhausted, resuming next cycle` | loop off only | |
 | `[worker] ai quota ledger save failed\|could not load` (warn) | ledger counted in memory until it recovers | persistent |
-| `[ai] attempt role=… provider=… model=… key=k1 error="…" status=… ms=… out=…` | one failed attempt (successes not logged) | same pair failing for hours |
+| `[ai] attempt role=… provider=… model=… key=k1 error="…" status=… ms=… out=… [detail="…"]` | one failed attempt (successes not logged); `bad JSON: invalid JSON` is asked once more, `detail` shows where the answer broke | same pair failing for hours; the pass's own `ai failed` line right after a `bad JSON`: the second answer was broken too |
 | `[worker] catalog audit run=N mode=… rows=… groups=… loadMs=…` | audit started | |
 | `[worker] catalog audit run=N done\|partial\|failed statuses={…} requests=… [aiWaitMs=…] [memory=… memorySkipped=… memoryWouldSkip=…]` | audit finished | `failed`, or `failedPacks` |
 | `[worker] catalog audit run=N waiting <s>s for the model: <reason>` | 9router has no usable model; the run waits and asks again | repeated: ChatGPT quota or login in 9router |

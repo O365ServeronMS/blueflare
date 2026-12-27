@@ -39,7 +39,8 @@ export const config = Object.freeze({
   heroTrendingLimit: Math.min(24, integer('HERO_TRENDING_LIMIT', 24, 1)),
   heroTrendingCandidatePages: integer('HERO_TRENDING_CANDIDATE_PAGES', 3, 1),
   heroTrendingMaxCandidatePages: integer('HERO_TRENDING_MAX_CANDIDATE_PAGES', 8, 1),
-  heroTrendingRefreshMs: integer('HERO_TRENDING_REFRESH_MS', 60 * 60 * 1000, 60 * 1000),
+  // Hourly: under 60 min, or the cycle an hour after a refresh finds it not due yet and it runs every 75 min.
+  heroTrendingRefreshMs: integer('HERO_TRENDING_REFRESH_MS', 55 * 60 * 1000, 60 * 1000),
   databaseUrl: process.env.DATABASE_URL || 'postgres://blueflare:blueflare@postgres:5432/blueflare',
   // Master switch for all TMDB calls (trending hero + image sync + image fallback).
   // Also gated in practice by tmdbApiKey being non-empty.
@@ -315,7 +316,8 @@ export const config = Object.freeze({
   // 0 = no ceiling; backfill runs until the provider reports it has no more pages.
   backfillEndPage: integer('BACKFILL_END_PAGE', 0, 0),
   backfillPagesPerRun: integer('BACKFILL_PAGES_PER_RUN', 5, 1),
-  backfillIntervalMs: integer('BACKFILL_INTERVAL_MS', 15 * 60 * 1000, 1000),
+  // Below syncIntervalMs, for the same reason as mdblistBackfillIntervalMs: every cycle runs a pass.
+  backfillIntervalMs: integer('BACKFILL_INTERVAL_MS', Math.floor(syncIntervalMs / 2), 1000),
   backfillCooldownMs: integer('BACKFILL_COOLDOWN_MS', 0, 0),
   // A finished backfill walk restarts after this many days so list pages keep
   // refreshing last_seen_at / catching changed rows. 0 disables.

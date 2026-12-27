@@ -41,6 +41,30 @@ n8n_hash_at() {
 }
 n8n_worker_mode() { docker exec blueflare-worker printenv WORKER_ORCHESTRATOR 2>/dev/null || echo internal; }
 
+# worker_open_phase: the phase the worker's open sync cycle is at, empty when none is open. Fails when the
+# worker does not answer. The token stays inside the container.
+worker_open_phase() {
+  docker exec blueflare-worker node -e 'const { WORKER_CONTROL_HOST: host, WORKER_CONTROL_PORT: port = 3300, WORKER_CONTROL_TOKEN: token } = process.env; fetch(`http://${host}:${port}/internal/worker/status`, { headers: { authorization: "Bearer " + token }, signal: AbortSignal.timeout(5000) }).then((r) => r.json()).then(({ open }) => console.log(open ? open.nextPhase ?? "end" : ""))' 2>/dev/null
+}
+
+# wait_cycle_end [timeout-seconds]: before the worker is replaced. That would cut an open cycle off: a red
+# n8n execution, and its remaining phases not run. Bounded, and never a reason to fail the deploy.
+wait_cycle_end() {
+  local limit=${1:-300} deadline phase waiting=0
+  deadline=$((SECONDS + limit))
+  [[ $(n8n_worker_mode) == n8n ]] || return 0
+  while phase=$(worker_open_phase); do
+    [[ -n $phase ]] || return 0
+    if (( SECONDS >= deadline )); then
+      log "WARNING the cycle is still open (at $phase) after $limit s: replacing the worker cuts it off"
+      return 0
+    fi
+    if (( ! waiting )); then log "a sync cycle is open (at $phase): waiting up to $limit s for its end"; waiting=1; fi
+    sleep 3
+  done
+  log "WARNING the worker does not say whether a cycle is open: not waiting"
+}
+
 # n8n_volume: name and creation time of the volume with n8n's database. A volume created again by hand
 # has the same name but holds no workflow.
 n8n_volume() {

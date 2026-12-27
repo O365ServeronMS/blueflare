@@ -242,3 +242,23 @@ test('invalidation: one call per bucket with its unique slugs, in the order the 
     'warn [worker] no canonical changes; existing cache remains active'
   ]);
 });
+
+test('the default intervals fit the cycle: both backfills run in every one, the hero refreshes every hour', async () => {
+  const { config } = await import('../src/config.js');
+  let at = 1e12;
+  const { phase } = build({
+    config: { backfillIntervalMs: config.backfillIntervalMs, mdblistBackfillIntervalMs: config.mdblistBackfillIntervalMs },
+    passes: { backfill: async () => [], 'mdblist-backfill': async () => ({}) },
+    now: () => at
+  });
+  // A phase starts earlier in its cycle than in the one before when the passes ahead of it were quicker.
+  const jitter = 2 * 60 * 1000;
+  for (const name of ['backfill', 'mdblist-backfill']) {
+    await phase(name).run(context());
+    at += config.syncIntervalMs - jitter;
+    assert.equal(phase(name).when(context()), true, name);
+  }
+  const hour = 4 * config.syncIntervalMs;
+  assert.ok(config.heroTrendingRefreshMs <= hour - jitter, 'due in the cycle an hour later');
+  assert.ok(config.heroTrendingRefreshMs > hour - config.syncIntervalMs, 'and not in the one before');
+});

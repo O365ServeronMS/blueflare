@@ -181,6 +181,35 @@ test('provider HTTP retries transient failures but not permanent 4xx', async () 
   }
 });
 
+test('fetchJson: a long Retry-After never holds the caller; it ends the retries only on 429 and 503', async () => {
+  const calls = {};
+  const server = http.createServer((request, response) => {
+    const [, status, retryAfter, failures] = request.url.split('/');
+    calls[request.url] = (calls[request.url] ?? 0) + 1;
+    const failed = calls[request.url] <= Number(failures);
+    response.writeHead(failed ? Number(status) : 200, { 'content-type': 'application/json', ...(failed ? { 'retry-after': retryAfter } : {}) });
+    response.end('{"ok":true}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const get = (path) => fetchJson('http://127.0.0.1:' + server.address().port + path, { retries: 2, timeoutMs: 1000 });
+  const startedAt = Date.now();
+  try {
+    // NguonC, 2026-12-25: 502s held a cycle for exactly 60 s a retry, 120 s per title.
+    assert.equal((await get('/502/60/2')).data.ok, true);
+    assert.equal(calls['/502/60/2'], 3);
+    for (const path of ['/429/60/9', '/503/3600/9']) {
+      await assert.rejects(get(path), (error) => error.status === Number(path.slice(1, 4)) && error.message.includes('Retry-After ' + path.split('/')[2] + ' s'));
+      assert.equal(calls[path], 1, path);
+    }
+    assert.ok(Date.now() - startedAt < 5000, 'took ' + (Date.now() - startedAt) + ' ms');
+    // A short one is respected.
+    const shortAt = Date.now();
+    await get('/429/1/1');
+    assert.ok(Date.now() - shortAt >= 1000);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
 
 test('TMDB weekly trending client preserves rank and removes duplicate IDs', async () => {
   const requestedPages = [];

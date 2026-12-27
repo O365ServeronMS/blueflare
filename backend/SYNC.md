@@ -21,7 +21,8 @@ with backoff and a `degraded` heartbeat; anything else writes `failed` and exits
 
 1. **Head sync** per provider (newest `SYNC_PAGES_PER_RUN` pages); one that `SYNC_PROVIDERS` leaves out is
    skipped, not removed from the list.
-2. **Backfill**, once per `BACKFILL_INTERVAL_MS`: older pages behind a per-provider checkpoint.
+2. **Backfill**, at most once per `BACKFILL_INTERVAL_MS` (by default every cycle): older pages behind a
+   per-provider checkpoint.
 3. **Stale sources** (`staleSources.js`).
 4. **Image heal**, then **image host check**.
 5. **TMDB images** (artwork check for rows with a `tmdb_id`) and **image fallback** (exact-title search
@@ -39,7 +40,7 @@ with backoff and a `degraded` heartbeat; anything else writes `failed` and exits
 12. **Image prewarm**.
 
 Before step 1, outside `catalogLock`, `hero-trending` rebuilds the hero list when the
-last refresh is older than `HERO_TRENDING_REFRESH_MS` (1 h). The AI match loop and the weekly catalog
+last refresh is older than `HERO_TRENDING_REFRESH_MS` (55 min: hourly). The AI match loop and the weekly catalog
 audit are separate loops in the same process; the audit's writes and the cycle take turns on the
 in-process `catalogLock`.
 
@@ -113,7 +114,8 @@ Differences in n8n mode only:
 - PostgreSQL stores metadata, provenance, streams and image source URLs, never image bytes or raw
   provider payloads.
 - Provider HTTP (`src/http.js`) retries timeouts, network errors without a status, and 408, 425, 429,
-  500, 502, 503, 504; any other status fails at once. A failing detail/upsert is counted
+  500, 502, 503, 504; any other status fails at once. A 429 or 503 is retried after its `Retry-After`, and
+  left for the next cycle when that is over 10 s; other statuses ignore the header. A failing detail/upsert is counted
   (`provider_health`) without aborting the page. KKPhim is paced at 1 request/s.
 - Provider API docs: https://phim.nguonc.com/api-document, https://kkphim.com/api-document. Fixtures:
   `backend/test/fixtures`.

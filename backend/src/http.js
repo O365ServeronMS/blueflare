@@ -8,6 +8,9 @@ export class HttpError extends Error {
   }
 }
 
+// The longest Retry-After worth waiting for. The sync cycle holds still meanwhile, and the next one asks again.
+const MAX_RETRY_AFTER_MS = 10000;
+
 const nextRequestAtByOrigin = new Map();
 
 function retryAfterMs(value) {
@@ -48,11 +51,12 @@ export async function fetchJson(url, options = {}) {
         signal: controller.signal
       });
       if (!response.ok) {
+        const waitMs = retryAfterMs(response.headers.get('retry-after'));
         throw new HttpError(
-          'Provider returned HTTP ' + response.status,
+          'Provider returned HTTP ' + response.status + (waitMs ? ' (Retry-After ' + Math.ceil(waitMs / 1000) + ' s)' : ''),
           response.status,
           url,
-          retryAfterMs(response.headers.get('retry-after'))
+          waitMs
         );
       }
       const data = await response.json();
@@ -60,9 +64,12 @@ export async function fetchJson(url, options = {}) {
     } catch (error) {
       lastError = error;
       const retryable = error?.name === 'AbortError' || !error?.status || [408, 425, 429, 500, 502, 503, 504].includes(error.status);
-      if (attempt >= retries || !retryable) break;
+      // Only 429 and 503 ask the client to stay away. On any other status the header is ignored: NguonC's 502s
+      // held cycles for exactly 60 s a retry (2026-12-25).
+      const askedMs = [429, 503].includes(error?.status) ? error.retryAfterMs : 0;
+      if (attempt >= retries || !retryable || askedMs > MAX_RETRY_AFTER_MS) break;
       const backoffMs = Math.max(
-        error?.retryAfterMs || 0,
+        askedMs,
         Math.min(5000, 250 * (2 ** attempt)) + Math.floor(Math.random() * 100)
       );
       await new Promise((resolve) => setTimeout(resolve, backoffMs));

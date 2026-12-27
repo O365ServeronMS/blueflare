@@ -16,7 +16,8 @@ const PUBLISH = 'publish:workflow --id=blueflare-sync-cycle';
 
 // State files in $FAKE: n8n-id (the container exists), n8n-volume (its creation time), worker-mode, rev-latest / rev-prev /
 // rev-running-worker (labels of the worker images; build, tag and recreate move them), and the faults
-// worker-sick, n8n-sick, recreate-fails, pull-fails, n8n-up-fails, import-fails.
+// worker-sick, n8n-sick, recreate-fails, pull-fails, n8n-up-fails, import-fails. cycle: what the worker answers
+// about its open cycle, one line per question (a phase name; empty or no line: none open; `down`: no answer).
 const FAKE_DOCKER = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"$FAKE/calls"
 last=\${!#}
@@ -49,7 +50,13 @@ case "$1 $2" in
       echo "id-$RANDOM" >"$FAKE/n8n-id"
     fi
     exit 0 ;;
-  "exec blueflare-worker") cat "$FAKE/worker-mode" 2>/dev/null || exit 1 ;;
+  "exec blueflare-worker")
+    if [[ $3 == node ]]; then
+      phase=$(head -n 1 "$FAKE/cycle" 2>/dev/null); sed -i 1d "$FAKE/cycle" 2>/dev/null
+      [[ $phase == down ]] && exit 1
+      echo "$phase"; exit 0
+    fi
+    cat "$FAKE/worker-mode" 2>/dev/null || exit 1 ;;
   "run --rm")
     if [[ $* == *import:workflow* ]]; then
       [[ -f $FAKE/import-fails ]] && { echo "no such table"; exit 1; }
@@ -198,6 +205,38 @@ test('first deploy: pull first, n8n only after the health gate, import only once
   assert.equal(state(), head);
   assert.ok(marker());
   assert.ok(!owed());
+});
+
+test('the worker is replaced only once its open cycle has ended', () => {
+  const asks = (calls) => calls.filter((call) => call.startsWith('exec blueflare-worker node'));
+  const RECREATE = /^compose up .*--force-recreate .*worker/;
+  deployed(git('rev-parse', 'HEAD'));
+  editWorker();
+  commit('worker');
+  fault('cycle', 'stale-sources\nend\n\n');
+  const r = deploy();
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /cycle is open \(at stale-sources\)/);
+  assert.equal(asks(r.calls).length, 3);
+  assert.ok(r.calls.findLastIndex((call) => call.startsWith('exec blueflare-worker node')) < r.calls.findIndex((call) => RECREATE.test(call)), r.calls.join('\n'));
+
+  // A worker that does not answer (or answers no more) holds nothing up.
+  deployed(git('rev-parse', 'HEAD'));
+  editWorker();
+  commit('worker again');
+  fault('cycle', 'backfill\ndown\n');
+  const down = deploy();
+  assert.equal(down.status, 0, down.out);
+  assert.match(down.out, /WARNING the worker does not say whether a cycle is open/);
+  assert.ok(down.calls.some((call) => RECREATE.test(call)));
+
+  // Nor does a cycle that does not end in time; and a worker in internal mode is not asked.
+  fault('cycle', 'review-summaries\n'.repeat(1000));
+  const late = sh('wait_cycle_end 1');
+  assert.equal(late.status, 0, late.stderr);
+  assert.match(late.stdout, /WARNING the cycle is still open \(at review-summaries\) after 1 s/);
+  fault('worker-mode', 'internal');
+  assert.equal(sh('wait_cycle_end').stdout, '');
 });
 
 test('a compose.yml change reconciles every service the file defines', () => {

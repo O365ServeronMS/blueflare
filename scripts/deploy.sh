@@ -247,6 +247,7 @@ fi
 #    the api) but n8n, which must not decide about the others: sync_n8n starts it after the gate.
 #    A failure here (e.g. a new api image that never turns healthy fails frontend's
 #    depends_on) must reach the rollback below, not end the script under `set -e`.
+if (( compose_changed )) || has worker; then wait_cycle_end; fi
 check=(${services[@]+"${services[@]}"})
 ok=1
 if (( compose_changed )); then

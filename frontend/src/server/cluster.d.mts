@@ -26,7 +26,11 @@ export interface BalancerOptions {
   log?: (message: string) => void;
 }
 
-export function createBalancer(upstreams: Upstream[], options?: BalancerOptions): http.Server;
+export interface Balancer extends http.Server {
+  drain(): Promise<void>;
+}
+
+export function createBalancer(upstreams: Upstream[], options?: BalancerOptions): Balancer;
 export function probeWorker(upstream: Upstream, timeoutMs?: number): Promise<boolean>;
 
 export interface RunningWorker {

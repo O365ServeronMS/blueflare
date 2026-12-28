@@ -17,6 +17,7 @@ const WORKERS = 2;
 type Reply = { status: number; headers: http.IncomingHttpHeaders; body: string };
 
 let child: ChildProcess;
+const extra: ChildProcess[] = [];
 let output = "";
 let publicPort = 0;
 let basePort = 0;
@@ -54,9 +55,29 @@ async function freeRun(count: number): Promise<number> {
   throw new Error("no free port run");
 }
 
-function request(method: string, path: string, body?: string, extraHeaders: Record<string, string> = {}): Promise<Reply & { raw: Buffer }> {
+function spawnCluster(port: number, workerBase: number, env: Record<string, string> = {}): ChildProcess {
+  const cluster = spawn(process.execPath, [CLUSTER], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOSTNAME: "127.0.0.1",
+      FRONTEND_WORKERS: String(WORKERS),
+      FRONTEND_WORKER_BASE_PORT: String(workerBase),
+      FRONTEND_SERVER_ENTRY: FAKE_WORKER,
+      FAKE_WORKER_LOG_DIR: logDir,
+      FRONTEND_STATIC_DIR: staticDir,
+      ...env,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  cluster.stdout?.on("data", (chunk) => (output += chunk));
+  cluster.stderr?.on("data", (chunk) => (output += chunk));
+  return cluster;
+}
+
+function request(method: string, path: string, body?: string, extraHeaders: Record<string, string> = {}, port = publicPort, agent: http.Agent | false = false): Promise<Reply & { raw: Buffer }> {
   return new Promise((done, fail) => {
-    const req = http.request({ host: "127.0.0.1", port: publicPort, method, path, agent: false, headers: { ...(body ? { "content-type": "application/json" } : {}), ...extraHeaders } }, (res) => {
+    const req = http.request({ host: "127.0.0.1", port, method, path, agent, headers: { ...(body ? { "content-type": "application/json" } : {}), ...extraHeaders } }, (res) => {
       const chunks: Buffer[] = [];
       res.on("data", (chunk) => chunks.push(chunk));
       res.on("end", () => done({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks).toString(), raw: Buffer.concat(chunks) }));
@@ -113,28 +134,16 @@ beforeAll(async () => {
   writeFileSync(join(staticDir, "chunks", "app.js.br"), brotliCompressSync(STATIC_JS));
   publicPort = await freeRun(1);
   basePort = await freeRun(WORKERS);
-  child = spawn(process.execPath, [CLUSTER], {
-    env: {
-      ...process.env,
-      PORT: String(publicPort),
-      HOSTNAME: "127.0.0.1",
-      FRONTEND_WORKERS: String(WORKERS),
-      FRONTEND_WORKER_BASE_PORT: String(basePort),
-      FRONTEND_SERVER_ENTRY: FAKE_WORKER,
-      FAKE_WORKER_LOG_DIR: logDir,
-      FRONTEND_STATIC_DIR: staticDir,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  child.stdout?.on("data", (chunk) => (output += chunk));
-  child.stderr?.on("data", (chunk) => (output += chunk));
+  child = spawnCluster(publicPort, basePort);
   await waitForAllWorkers();
 }, 30_000);
 
 afterAll(async () => {
-  if (child && child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-  }
+  // After a failed test: SIGTERM, because a killed balancer would leave its workers running.
+  await Promise.all([child, ...extra].filter((cluster) => cluster && cluster.exitCode === null && cluster.signalCode === null).map((cluster) => new Promise((done) => {
+    cluster.once("exit", done);
+    cluster.kill("SIGTERM");
+  })));
   if (logDir) rmSync(logDir, { recursive: true, force: true });
   if (staticDir) rmSync(staticDir, { recursive: true, force: true });
 });
@@ -209,13 +218,68 @@ describe("cluster.mjs as a process", () => {
     expect(workerLog(index).at(-1)).toMatchObject({ method: "POST", url: "/api/internal/revalidate" });
   }, 30_000);
 
-  test("SIGTERM stops the balancer and its workers", async () => {
+  test("a worker that dies on a request costs a GET nothing; a POST gets 502 and is not sent twice", async () => {
+    for (const method of ["GET", "POST"]) {
+      await waitForAllWorkers();
+      writeFileSync(join(logDir, `crash-${basePort}`), "");
+      // One of two consecutive requests goes to the worker that dies.
+      const replies = [await request(method, "/phim/a", method === "POST" ? "{}" : undefined), await request(method, "/phim/b", method === "POST" ? "{}" : undefined)];
+      const seen = [...workerLog(0), ...workerLog(1)].map((entry) => entry.url).sort();
+      expect(existsSync(join(logDir, `crash-${basePort}`))).toBe(false);
+      if (method === "GET") {
+        expect(replies.map((reply) => reply.status)).toEqual([200, 200]);
+        expect(seen).toHaveLength(3);
+      } else {
+        expect(replies.map((reply) => reply.status).sort()).toEqual([200, 502]);
+        expect(seen).toEqual(["/phim/a", "/phim/b"]);
+      }
+    }
+  }, 30_000);
+
+  test("SIGTERM lets running requests finish, closes their connections and stops the workers", async () => {
+    await waitForAllWorkers();
+    const agent = new http.Agent({ keepAlive: true });
+    // One response has not started when the signal lands, the other is mid-body.
+    const slow = request("GET", "/__slow?ms=700", undefined, {}, publicPort, agent);
+    const stream = request("GET", "/__stream?ms=700", undefined, {}, publicPort, agent);
+    await until("both requests at a worker", async () => (workerLog(0).length + workerLog(1).length === 2 ? true : undefined));
     const exit = new Promise<number | null>((done) => child.once("exit", (code) => done(code)));
+    const signalled = performance.now();
     child.kill("SIGTERM");
+    expect(await slow).toMatchObject({ status: 200, body: "slow", headers: { connection: "close" } });
+    expect(await stream).toMatchObject({ status: 200, body: "first last" });
     expect(await exit).toBe(0);
+    // Well under the 5 s limit: a kept-alive connection does not hold the balancer.
+    expect(performance.now() - signalled).toBeLessThan(3_000);
     for (let i = 0; i < WORKERS; i += 1) {
       await until(`worker ${i} port closed`, async () => ((await portFree(basePort + i)) ? true : undefined), 5_000);
     }
     expect(await portFree(publicPort)).toBe(true);
-  }, 15_000);
+    agent.destroy();
+  }, 30_000);
+
+  test("survives every worker dying at boot and opens its port only once one answers; a request that outlasts the 5 s limit still stops the workers", async () => {
+    const port = await freeRun(1);
+    const workerBase = await freeRun(WORKERS);
+    for (let i = 0; i < WORKERS; i += 1) writeFileSync(join(logDir, `crash-boot-${workerBase + i}`), "");
+    const cluster = spawnCluster(port, workerBase, { FAKE_WORKER_BOOT_MS: "600" });
+    extra.push(cluster);
+    const seen = new Set<number | string>();
+    await until("first answer", async () => {
+      const outcome = await request("GET", "/", undefined, {}, port).then((reply) => reply.status, (error) => error.code as string);
+      seen.add(outcome);
+      return outcome === 200 ? true : undefined;
+    });
+    expect([...seen]).toEqual(["ECONNREFUSED", 200]);
+
+    const stuck = request("GET", "/__slow?ms=20000", undefined, {}, port).catch((error) => error.code as string);
+    await new Promise((r) => setTimeout(r, 200));
+    const exit = new Promise<number | null>((done) => cluster.once("exit", (code) => done(code)));
+    cluster.kill("SIGTERM");
+    expect(await exit).toBe(0);
+    expect(await stuck).toBe("ECONNRESET");
+    for (let i = 0; i < WORKERS; i += 1) {
+      await until(`worker ${i} port closed`, async () => ((await portFree(workerBase + i)) ? true : undefined), 3_000);
+    }
+  }, 30_000);
 });

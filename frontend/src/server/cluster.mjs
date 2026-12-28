@@ -14,6 +14,8 @@ const REVALIDATE_TIMEOUT_MS = 4_000;
 const PROBE_INTERVAL_MS = 15_000;
 const PROBE_TIMEOUT_MS = 5_000;
 const PROBE_MAX_FAILURES = 3;
+// Under Docker's 10 s stop grace. A deploy keeps the port closed for as long as this drain takes.
+const SHUTDOWN_LIMIT_MS = 5_000;
 const HOP_BY_HOP = ["connection", "keep-alive", "proxy-connection", "upgrade"];
 const COMPRESSIBLE_TYPE = /^(text\/|application\/(json|javascript|manifest\+json|xml)|image\/svg\+xml)/i;
 const MIN_COMPRESS_BYTES = 1024;
@@ -235,7 +237,13 @@ async function fanOutRevalidate(upstreams, req, res, timeoutMs) {
   res.end(chosen.body);
 }
 
-function proxy(upstream, req, res, { headerTimeoutMs, log }) {
+// Safe to send a second time: no side effect, and no body that the first attempt already consumed.
+function repeatable(req) {
+  return (req.method === "GET" || req.method === "HEAD") && !Number(req.headers["content-length"]) && !req.headers["transfer-encoding"];
+}
+
+function proxy(upstream, req, res, options, retried = false) {
+  const { upstreams, headerTimeoutMs, log, logRetry } = options;
   upstream.inflight += 1;
   let released = false;
   const headerTimer = setTimeout(() => {
@@ -276,6 +284,13 @@ function proxy(upstream, req, res, { headerTimeoutMs, log }) {
       res.destroy();
       return;
     }
+    // A worker that just died: another one can still answer, once.
+    const other = !retried && repeatable(req) ? pickUpstream(upstreams.filter((candidate) => candidate !== upstream)) : null;
+    if (other) {
+      logRetry(`frontend worker on :${upstream.port} failed: retrying ${req.method} ${req.url} on :${other.port} (${error.code || error.message})`);
+      proxy(other, req, res, options, true);
+      return;
+    }
     log(`frontend worker on :${upstream.port} failed: 502 ${req.method} ${req.url} (${error.code || error.message})`);
     res.writeHead(502, { "content-type": "text/plain", "cache-control": "no-store" });
     res.end("Bad Gateway");
@@ -299,6 +314,8 @@ export function pickUpstream(upstreams, start = 0) {
   return best;
 }
 
+// `server.drain()` closes the port and resolves once every request has been answered. Node alone would keep the
+// connections that are busy at that moment alive for keepAliveTimeout, and Caddy would keep sending requests on them.
 export function createBalancer(upstreams, options = {}) {
   const {
     precompressed = new Map(),
@@ -306,9 +323,17 @@ export function createBalancer(upstreams, options = {}) {
     revalidateTimeoutMs = REVALIDATE_TIMEOUT_MS,
     log = (message) => console.error(message)
   } = options;
-  const proxyOptions = { headerTimeoutMs, log: throttledLog(log) };
+  const proxyOptions = { upstreams, headerTimeoutMs, log: throttledLog(log), logRetry: throttledLog(log) };
+  const open = new Set(); // responses not finished yet
+  let draining = false;
   let cursor = 0;
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
+    open.add(res);
+    res.on("close", () => {
+      open.delete(res);
+      if (draining) server.closeIdleConnections();
+    });
+    if (draining) res.setHeader("connection", "close");
     const path = (req.url || "").split("?")[0];
     if (servePrecompressed(precompressed, req, res, path)) return;
     if (req.method === "POST" && path === REVALIDATE_PATH) {
@@ -336,6 +361,12 @@ export function createBalancer(upstreams, options = {}) {
     }
     proxy(upstream, req, res, proxyOptions);
   });
+  server.drain = () => {
+    draining = true;
+    for (const res of open) if (!res.headersSent) res.setHeader("connection", "close");
+    return new Promise((resolve) => server.close(() => resolve()));
+  };
+  return server;
 }
 
 export function makeUpstream(port, host = "127.0.0.1") {
@@ -441,6 +472,7 @@ function main() {
   const serverEntry = process.env.FRONTEND_SERVER_ENTRY || "server.js";
   const upstreams = Array.from({ length: count }, (_, index) => makeUpstream(basePort + index));
   const children = new Map();
+  const restarts = new Map(); // index -> timer
   let stopping = false;
 
   const start = (index, attempt) => {
@@ -449,14 +481,17 @@ function main() {
     children.set(index, child);
     const gone = () => stopping || children.get(index) !== child || child.exitCode !== null || child.signalCode !== null;
     void waitUntilListening(upstream, gone).then((ok) => {
-      if (ok && !gone()) upstream.up = true;
+      if (!ok || gone()) return;
+      upstream.up = true;
+      openPort();
     });
     child.on("exit", (code, signal) => {
       upstream.up = false;
       if (stopping) return;
       const delay = Math.min(10_000, 500 * 2 ** attempt);
       console.error(`frontend worker ${index} exited (${signal || code}); restarting in ${delay}ms`);
-      setTimeout(() => start(index, attempt + 1), delay).unref?.();
+      // Not unref'd: until the port opens nothing else keeps the balancer alive when every worker is down.
+      restarts.set(index, setTimeout(() => start(index, attempt + 1), delay));
     });
     setTimeout(() => {
       if (upstream.up) attempt = 0;
@@ -472,15 +507,29 @@ function main() {
   const precompressed = indexPrecompressed(staticDir);
   const server = createBalancer(upstreams, { precompressed });
   server.keepAliveTimeout = 65_000;
-  server.listen(publicPort, process.env.HOSTNAME || "0.0.0.0", () => {
-    console.log(`frontend balancer on :${publicPort} -> ${count} workers (${basePort}..${basePort + count - 1}); ${precompressed.size} precompressed static files`);
-  });
+  // Not before a worker can answer: Caddy holds and redials while the port is closed, but passes a 503 on.
+  let opened = false;
+  const openPort = () => {
+    if (opened) return;
+    opened = true;
+    server.listen(publicPort, process.env.HOSTNAME || "0.0.0.0", () => {
+      console.log(`frontend balancer on :${publicPort} -> ${count} workers (${basePort}..${basePort + count - 1}); ${precompressed.size} precompressed static files`);
+    });
+  };
 
-  const shutdown = () => {
-    stopping = true;
+  const stopWorkers = () => {
     for (const child of children.values()) child.kill("SIGTERM");
-    server.close();
-    setTimeout(() => process.exit(0), 5_000).unref();
+  };
+  // Requests first, workers after: a worker stopped earlier would fail what the balancer still has to answer.
+  const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
+    for (const timer of restarts.values()) clearTimeout(timer);
+    void server.drain().then(stopWorkers);
+    setTimeout(() => {
+      stopWorkers();
+      process.exit(0);
+    }, SHUTDOWN_LIMIT_MS).unref();
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);

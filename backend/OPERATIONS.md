@@ -172,8 +172,11 @@ edited by hand, then:
   first.
 - Both set `lb_try_duration 30s` (`lb_try_interval 250ms`): a deploy recreates the container and the
   port refuses connections for several seconds, so Caddy holds the request and redials instead of
-  answering 502. A refused dial is retried for any method, body included; a request already inside the
-  stopping container can still fail.
+  answering 502. A refused dial is retried for any method, body included. The frontend balancer keeps its
+  port closed until a worker is ready and finishes running requests before it stops
+  ([frontend/CLAUDE.md](../frontend/CLAUDE.md#source-map)); one that needs over 5 s is still cut. While a
+  container runs with its port closed (about 1 s as the frontend starts), `docker-proxy` accepts the
+  connection and drops it: Caddy redials a GET, but any other method gets 502.
 - No access logs: a file log needs a writable `/var/log/caddy` owned by `caddy` and once caused a
   silent reload failure. Use `journalctl -u caddy`.
 - A route loaded through the Caddy admin API is lost at the next restart unless the Caddyfile is

@@ -1,13 +1,23 @@
 // Test-only stand-in for the Next standalone server.js, forked by cluster.mjs
 // through FRONTEND_SERVER_ENTRY. Every request is appended to
 // $FAKE_WORKER_LOG_DIR/<port>.log; a file named fail-<port> in that directory
-// makes the revalidate endpoint answer 500; GET /__exit kills the worker.
+// makes the revalidate endpoint answer 500; GET /__exit kills the worker; a file
+// named crash-<port> kills it (once) on the next request, before any answer;
+// /__slow?ms= answers after that long, /__stream?ms= sends its headers at once and
+// ends after that long. $FAKE_WORKER_BOOT_MS delays the listen; a file named
+// crash-boot-<port> kills the worker (once) as it starts.
 import http from "node:http";
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 const port = Number(process.env.PORT);
 const dir = process.env.FAKE_WORKER_LOG_DIR;
+
+const crashBoot = join(dir, `crash-boot-${port}`);
+if (existsSync(crashBoot)) {
+  rmSync(crashBoot);
+  process.exit(1);
+}
 
 const server = http.createServer((req, res) => {
   const chunks = [];
@@ -20,6 +30,21 @@ const server = http.createServer((req, res) => {
       return;
     }
     appendFileSync(join(dir, `${port}.log`), `${JSON.stringify({ method: req.method, url: req.url, body })}\n`);
+    const crash = join(dir, `crash-${port}`);
+    if (existsSync(crash)) {
+      rmSync(crash);
+      process.exit(1);
+    }
+    const { pathname, searchParams } = new URL(req.url, "http://worker");
+    if (pathname === "/__slow") {
+      setTimeout(() => res.end("slow"), Number(searchParams.get("ms")));
+      return;
+    }
+    if (pathname === "/__stream") {
+      res.write("first ");
+      setTimeout(() => res.end("last"), Number(searchParams.get("ms")));
+      return;
+    }
     if (req.url === "/__exit") {
       res.writeHead(200, { "content-type": "application/json", connection: "close" });
       res.end(JSON.stringify({ port }), () => process.exit(1));
@@ -35,5 +60,5 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.listen(port, process.env.HOSTNAME || "127.0.0.1");
+setTimeout(() => server.listen(port, process.env.HOSTNAME || "127.0.0.1"), Number(process.env.FAKE_WORKER_BOOT_MS || 0));
 process.on("SIGTERM", () => server.close(() => process.exit(0)));

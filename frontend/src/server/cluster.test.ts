@@ -126,6 +126,81 @@ describe("frontend balancer", () => {
     expect(log.mock.calls[0][0]).toMatch(/failed: 502 GET \/list\/phim-le \(ECONNREFUSED\)/);
   });
 
+  describe("a worker that fails before answering", () => {
+    /** Reads the request, then drops the connection, like a worker killed mid-request. */
+    async function dyingWorker() {
+      const seen: string[] = [];
+      const server = http.createServer((req) => {
+        req.resume();
+        req.on("end", () => {
+          seen.push(`${req.method} ${req.url}`);
+          req.socket.destroy();
+        });
+      });
+      const upstream = makeUpstream(await listen(server));
+      upstream.up = true;
+      return { upstream, seen };
+    }
+
+    // The rotation starts at index 1, so the first request goes to the second upstream.
+    it.each(["GET", "HEAD"])("%s is sent once more, to another live worker", async (method) => {
+      const [a, dying] = [await fakeWorker("a"), await dyingWorker()];
+      const log = vi.fn();
+      const port = await listen(createBalancer([a.upstream, dying.upstream], { log }));
+      const res = await request(port, method, "/phim/x?tap=2", undefined, { "x-forwarded-for": "1.2.3.4" });
+      expect(res).toMatchObject({ status: 200, headers: { "x-worker": "a" }, body: method === "GET" ? "a" : "" });
+      expect(dying.seen).toEqual([`${method} /phim/x?tap=2`]);
+      expect(a.seen).toEqual([{ method, url: "/phim/x?tap=2", body: "" }]);
+      expect([a.upstream.inflight, dying.upstream.inflight]).toEqual([0, 0]);
+      expect(log.mock.calls).toEqual([[expect.stringMatching(/failed: retrying (GET|HEAD) \/phim\/x\?tap=2 on :\d+ \(ECONNRESET\)$/)]]);
+    });
+
+    it.each(["POST", "PUT", "DELETE", "GET"])("%s with a body gets 502 and reaches no other worker", async (method) => {
+      const [a, dying] = [await fakeWorker("a"), await dyingWorker()];
+      const port = await listen(createBalancer([a.upstream, dying.upstream], { log: () => {} }));
+      expect((await request(port, method, "/api/me/favorites", "{}", { "content-length": "2" })).status).toBe(502);
+      expect(dying.seen).toHaveLength(1);
+      expect(a.seen).toHaveLength(0);
+    });
+
+    it("stops after the second worker, and never picks one that is down", async () => {
+      const dying = await Promise.all([dyingWorker(), dyingWorker(), dyingWorker()]);
+      const port = await listen(createBalancer(dying.map((w) => w.upstream), { log: () => {} }));
+      expect((await request(port, "GET", "/")).status).toBe(502);
+      expect(dying.flatMap((w) => w.seen)).toHaveLength(2);
+      for (const { seen } of dying) seen.length = 0;
+      dying[0].upstream.up = dying[1].upstream.up = false;
+      expect((await request(port, "GET", "/")).status).toBe(502);
+      expect(dying.map((w) => w.seen.length)).toEqual([0, 0, 1]);
+      expect(dying.map((w) => w.upstream.inflight)).toEqual([0, 0, 0]);
+    });
+  });
+
+  it("drain: a request that still arrives on a busy connection is served, then the connection closes", async () => {
+    const worker = await fakeWorker("a");
+    const slow = http.createServer((_req, res) => {
+      res.write("first ");
+      setTimeout(() => res.end("last"), 150);
+    });
+    const streaming = makeUpstream(await listen(slow));
+    streaming.up = true;
+    // The first request goes to the second upstream.
+    const balancer = createBalancer([worker.upstream, streaming]);
+    const port = await listen(balancer);
+    let raw = "";
+    const socket = net.connect(port, "127.0.0.1", () => socket.write("GET /1 HTTP/1.1\r\nhost: x\r\n\r\n"));
+    const closed = new Promise<void>((resolve) => socket.on("close", () => resolve()));
+    socket.on("data", (chunk) => (raw += chunk));
+    await vi.waitFor(() => expect(raw).toContain("first "));
+    const drained = balancer.drain();
+    socket.write("GET /2 HTTP/1.1\r\nhost: x\r\n\r\n"); // Caddy saw keep-alive on the first response
+    await Promise.all([drained, closed]);
+    const [first, second] = raw.split(/(?=HTTP\/1\.1 )/);
+    expect(first).toMatch(/connection: keep-alive[\s\S]*last/i);
+    expect(second).toMatch(/^HTTP\/1\.1 200 [\s\S]*connection: close/i);
+    expect(worker.seen.map((entry) => entry.url)).toEqual(["/2"]);
+  });
+
   it("replays revalidation to every worker", async () => {
     const a = await fakeWorker("a");
     const b = await fakeWorker("b");

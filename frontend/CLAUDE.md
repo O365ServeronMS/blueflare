@@ -13,7 +13,9 @@ Not obvious from the file names:
   (`no-transform` makes Next, Caddy and Cloudflare skip it); serves the q11 `.br` files the Docker build
   writes (`scripts/precompress-static.mjs`).
   It kills a worker that misses three `/healthz` rounds (15 s apart) while another answers, and answers 504
-  when a worker sends no headers for 60 s.
+  when a worker sends no headers for 60 s. A bodyless GET/HEAD whose worker dies before answering is sent
+  once more to another worker. Its port opens only once a worker is ready; SIGTERM closes it, lets running
+  requests finish (5 s at most), then stops the workers.
 - `src/app/error.tsx` retries itself once per path per 30 s.
 - `lib/catalog-server.ts` is the cached server client (`"use cache"`, tags, `CatalogHttpError`; one 15 s
   deadline per read, connection errors retried for 12 s so an api deploy does not show the error page);

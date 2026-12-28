@@ -105,13 +105,14 @@ marked irreplaceable here.
 | --- | --- | --- |
 | catalog: `movies`, `movie_provider_sources`, `image_assets`, `movie_slug_aliases`, checkpoints | irreplaceable | a re-crawl takes weeks and loses titles providers dropped |
 | `users`, `sessions`, `user_favorites`, `user_history` (020, 021) | irreplaceable | user data |
-| `tmdb_identity_changes` (030), `movie_merges`, `catalog_audit_runs` + `catalog_audit_actions` (034) | irreplaceable | needed to undo identity changes, merges and audit actions |
+| `tmdb_identity_changes` (030), `movie_merges`, `catalog_audit_runs` + `catalog_audit_actions` (034), `movie_deletions` (046) | irreplaceable | needed to undo identity changes, merges, audit actions and hard deletes |
 | `movies.tmdb_identity_pinned` (039, 040) | irreplaceable | settled identities |
 | `movie_reviews` (025), `movie_credits`, `people`, `tmdb_credits_sync`, `tmdb_recommendations`, `hero_trending_entries`, `hero_trending_refresh_state` | re-fetchable | the worker refetches from TMDB |
 | `tmdb_descriptions` (043), `movie_review_summaries` (044) | re-creatable at a cost | the worker refetches from TMDB and asks the model again (ChatGPT quota) |
 | `provider_identity_reviews` (039) | disposable | the provider pass re-decides every row once |
 | `ai_quota_ledger` (031/032/033) | disposable | resets the day's counts until a provider answers 429 |
 | `catalog_audit_group_memory` (041) | disposable | the audit asks the model again |
+| `ops_state` (046) | disposable | the last backup result, for the [alert](OBSERVABILITY.md#alerts); the next backup writes it again |
 | `provider_health`, `image_host_health`, `mdblist_budget` | disposable | resets provider failure counts, dead-host verdicts and the day's MDBList key budget |
 | `tmdb_match_ai_runs` (028) | disposable at a cost | reopens every title to the AI match (model spend) |
 | image cache `/data/images` | disposable | rebuilds from `image_assets`, prewarm refills it |

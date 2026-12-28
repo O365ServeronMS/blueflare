@@ -10,6 +10,11 @@ export const TRANSIENT_RECHECK_MS = DAY_MS;
 // A unique violation is deterministic, so retrying every cycle cannot succeed.
 export const CONFLICT_RECHECK_MS = DAY_MS;
 
+// Before a source is retired, its provider must still answer for titles known to be alive: this many are asked,
+// this share must answer. A 404 rate cannot tell the two apart: 18 of 20 in one pass was a real takedown (2026-12-28).
+export const CONTROL_SAMPLE = 5;
+export const CONTROL_MIN_SHARE = 0.6;
+
 export function isNotFound(error) {
   return Number(error?.status) === 404;
 }
@@ -17,6 +22,68 @@ export function isNotFound(error) {
 async function defer(deps, row, delayMs, log) {
   try { await deps.defer(row.id, delayMs); }
   catch (error) { log.warn('[worker] stale source defer failed for ' + row.provider_slug, error.message); }
+}
+
+/** Whether `provider` still answers for titles whose detail worked lately. No such title counts as no. */
+async function detailAnswers(provider, flaggedIds, { deps, settings, log }) {
+  let controls;
+  try {
+    controls = await deps.listControls(provider.name, settings.staleMs, flaggedIds, CONTROL_SAMPLE);
+  } catch (error) {
+    log.warn('[worker] stale source control sample failed', error.message);
+    return false;
+  }
+  let answered = 0;
+  for (const control of controls) {
+    try {
+      await provider.detail(control.provider_slug);
+      answered += 1;
+    } catch { /* counted as no answer */ }
+  }
+  const ok = answered > 0 && answered >= controls.length * CONTROL_MIN_SHARE;
+  if (!ok) log.warn('[worker] stale source guard: ' + provider.name + ' answered for ' + answered + '/' + controls.length + ' control titles; nothing retired');
+  return ok;
+}
+
+/** Mode 'apply': retire the confirmed sources movie by movie, inside the guard and the daily limit. */
+async function retireFlagged({ flagged, byName, deps, settings, isStopping, log, stats }) {
+  const flaggedIds = flagged.map((row) => row.id);
+  const trusted = new Set();
+  for (const name of new Set(flagged.map((row) => row.provider))) {
+    if (!isStopping() && await detailAnswers(byName.get(name), flaggedIds, { deps, settings, log })) trusted.add(name);
+  }
+  let budget = await deps.deletionsToday().then((used) => settings.maxDeletesPerDay - used, (error) => {
+    log.warn('[worker] stale source deletion count failed; nothing deleted', error.message);
+    return 0;
+  });
+
+  const kept = [];
+  const byMovie = new Map();
+  for (const row of flagged) {
+    if (trusted.has(row.provider)) byMovie.set(row.movie_id, [...(byMovie.get(row.movie_id) ?? []), row]);
+    else kept.push(row);
+  }
+  if (!isStopping()) stats.guarded = kept.length;
+  for (const [movieId, rows] of byMovie) {
+    const result = isStopping() ? null : await deps.retire(movieId, rows.map((row) => row.id), { allowDelete: budget > 0 }).catch((error) => {
+      log.warn('[worker] stale source retire failed for ' + rows[0].provider_slug, error.message);
+      return null;
+    });
+    // Not marked (failed, limit reached, already unavailable or interrupted): do not return to the head.
+    const marked = new Set((result?.marked ?? []).map(String));
+    kept.push(...rows.filter((row) => !marked.has(String(row.id))));
+    if (result?.capped) stats.capped += 1;
+    if (!marked.size) continue;
+    stats.marked += marked.size;
+    stats.changedSlugs.push(result.slug);
+    if (result.deleted) {
+      budget -= 1;
+      stats.deleted += 1;
+      log.warn('[worker] stale source deleted movie ' + result.slug + ' (no available source left)');
+    }
+  }
+  if (stats.capped) log.warn('[worker] stale source daily delete limit ' + settings.maxDeletesPerDay + ' reached; movies kept=' + stats.capped);
+  for (const row of kept) await defer(deps, row, TRANSIENT_RECHECK_MS, log);
 }
 
 /**
@@ -28,12 +95,14 @@ async function defer(deps, row, delayMs, log) {
  * whose rows changed, for the cycle's invalidation. Every attempt that does not
  * end in a successful upsert defers the source through deps.defer, so a failing
  * source cannot hold the head of the queue. In 'apply', a movie left with no
- * available source is hard-deleted (deps.deleteIfNoSource).
+ * available source is hard-deleted (deps.retire), at most settings.maxDeletesPerDay a day (`capped`), and
+ * only while its provider answers for control titles (`guarded`): a provider that moves its API answers 404
+ * for everything.
  */
 export async function refreshStaleSources({ mode, providers, deps, settings, isStopping = () => false, log = console }) {
   const stats = {
     mode, checked: 0, refreshed: 0, unchanged: 0, notFound: 0, transient: 0, conflicts: 0, deferred: 0,
-    wouldMark: 0, marked: 0, deleted: 0, unseen: 0, noSourceMovies: 0, changedSlugs: [], durationMs: 0
+    wouldMark: 0, guarded: 0, capped: 0, marked: 0, deleted: 0, unseen: 0, noSourceMovies: 0, changedSlugs: [], durationMs: 0
   };
   if (mode === 'off' || !providers.length) return stats;
   const startedAt = Date.now();
@@ -88,37 +157,7 @@ export async function refreshStaleSources({ mode, providers, deps, settings, isS
     log.warn('[worker] stale source no-source count failed', error.message);
     return 0;
   });
-  if (mode === 'apply') {
-    const unmarked = new Set(flagged);
-    const markedMovies = new Set();
-    for (const row of flagged) {
-      if (isStopping()) break;
-      const slug = await deps.markUnavailable(row.id).catch((markError) => {
-        log.warn('[worker] stale source mark failed for ' + row.provider_slug, markError.message);
-        return null;
-      });
-      if (slug) {
-        unmarked.delete(row);
-        markedMovies.add(row.movie_id);
-        stats.marked += 1;
-        stats.changedSlugs.push(slug);
-      }
-    }
-    // Not marked (failed, already unavailable or interrupted): do not return to the head.
-    for (const row of unmarked) await defer(deps, row, TRANSIENT_RECHECK_MS, log);
-    // A movie whose last available source was just retired is deleted outright.
-    for (const movieId of markedMovies) {
-      if (isStopping()) break;
-      const slug = await deps.deleteIfNoSource(movieId).catch((deleteError) => {
-        log.warn('[worker] stale source movie delete failed for ' + movieId, deleteError.message);
-        return null;
-      });
-      if (slug) {
-        stats.deleted += 1;
-        log.warn('[worker] stale source deleted movie ' + slug + ' (no available source left)');
-      }
-    }
-  }
+  if (mode === 'apply' && flagged.length) await retireFlagged({ flagged, byName, deps, settings, isStopping, log, stats });
   try {
     stats.unseen = await deps.countUnseen([...byName.keys()], settings.staleMs);
     stats.deferred = await deps.countDeferred([...byName.keys()], settings.staleMs);
@@ -136,7 +175,7 @@ export function formatStaleStats(stats) {
   return 'mode=' + stats.mode + ' checked=' + stats.checked + ' refreshed=' + stats.refreshed +
     ' unchanged=' + stats.unchanged + ' notFound=' + stats.notFound + ' transient=' + stats.transient +
     ' conflicts=' + stats.conflicts + ' deferred=' + stats.deferred +
-    ' wouldMark=' + stats.wouldMark + ' marked=' + stats.marked + ' deleted=' + stats.deleted +
+    ' wouldMark=' + stats.wouldMark + ' guarded=' + stats.guarded + ' capped=' + stats.capped + ' marked=' + stats.marked + ' deleted=' + stats.deleted +
     ' noSourceMovies=' + stats.noSourceMovies + ' unseenSinceSweep=' + stats.unseen +
     ' durationMs=' + stats.durationMs;
 }

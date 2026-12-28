@@ -285,6 +285,25 @@ dbTest('deleting a user cascades to sessions, favorites and history; deleting a 
   assert.equal(await me.movieExists('me-d'), true, 'the movie survives its user');
 });
 
+dbTest('deleting a user takes its rows out of the undo log of deleted movies, and only its rows', async () => {
+  const [gone, stays] = [await newUser('log-gone'), await newUser('log-stays')];
+  const row = (user, extra = {}) => ({ user_id: user.id, movie_id: crypto.randomUUID(), ...extra });
+  const [favorite, watched] = [row(stays), row(stays, { episode_key: 'k' })];
+  const log = async (favorites, history) => (await pool.query(
+    "INSERT INTO movie_deletions (movie_id, slug, movie_row, favorites, history) VALUES (gen_random_uuid(), 'me-logged', '{}', $1, $2) RETURNING id",
+    [JSON.stringify(favorites), JSON.stringify(history)]
+  )).rows[0].id;
+  const mixed = await log([row(gone), favorite], [row(gone), watched]);
+  const historyOnly = await log([], [row(gone)]);
+  const untouched = await log([favorite], [watched]);
+
+  assert.equal(await me.adminDeleteUser(gone.id), true);
+  const kept = async (id) => (await pool.query('SELECT favorites, history FROM movie_deletions WHERE id=$1', [id])).rows[0];
+  assert.deepEqual(await kept(mixed), { favorites: [favorite], history: [watched] });
+  assert.deepEqual(await kept(historyOnly), { favorites: [], history: [] });
+  assert.deepEqual(await kept(untouched), { favorites: [favorite], history: [watched] });
+});
+
 dbTest('admin: overview counts, search escapes LIKE wildcards, paging, no password hashes, revoke sessions', async () => {
   const a = await me.createUser('admin_under@me-repo.test', 'secret-hash');
   const b = await me.createUser('adminxunder@me-repo.test', 'secret-hash');

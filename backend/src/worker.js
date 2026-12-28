@@ -8,6 +8,7 @@ import {
   writeWorkerHeartbeat
 } from './cache.js';
 import { createAlerts, telegramSender } from './alerts.js';
+import { countDeletionsToday, retireSources } from './movieDeletion.js';
 import { config } from './config.js';
 import { mapLimit } from './concurrency.js';
 import { syncTmdbReviews } from './tmdbReviewsSync.js';
@@ -15,7 +16,7 @@ import { syncTmdbDescriptions } from './tmdbDescriptionsSync.js';
 import { syncReviewSummaries } from './reviewSummarySync.js';
 import { refreshTmdbCredits } from './tmdbCreditsSync.js';
 import { closeDatabase, configurePool, logPostgresJit, migrate } from './db.js';
-import { revalidateFrontend } from './frontendRevalidation.js';
+import { createFrontendRevalidator } from './frontendRevalidation.js';
 import { normalizeKkphim, normalizeNguonc } from './normalize.js';
 import { collectHeroTrending } from './heroTrending.js';
 import { allowSummaryFallback, unchangedSlugs } from './syncSkip.js';
@@ -51,8 +52,7 @@ import {
   resetCompletedCheckpoint,
   listStaleSources,
   recordSourceNotFound,
-  deleteMovieIfNoAvailableSource,
-  markSourceUnavailable,
+  listControlSources,
   countMoviesWithoutAvailableSource,
   countUnseenSince,
   deferStaleSource,
@@ -112,12 +112,14 @@ import { buildHome, buildList, CATALOG_PAGE_TTL_SECONDS } from './viewmodels.js'
 import { createInvalidator, warmCatalogPayloads } from './invalidation.js';
 import { discardSnapshotMeta, requestSnapshotBuild } from './listSnapshot.js';
 import { assertOrchestratorConfig, runN8nOrchestrator } from './workerControl.js';
+import { createOpsWatch } from './opsSignals.js';
 import { createWorkerCycles } from './workerCycle.js';
 import { runWorkerLoop } from './workerLoop.js';
 import { createWorkerPhases } from './workerPhases.js';
 
 const providers = [new NguoncProvider(), new KkphimProvider()];
 let stopping = false;
+const revalidateFrontend = createFrontendRevalidator();
 // Off-cycle callers (AI match loop, catalog audit) rebuild the list snapshot at most this often.
 const OFF_CYCLE_SNAPSHOT_GAP_MS = 30000;
 
@@ -363,8 +365,9 @@ async function refreshStaleSourcesPass() {
       mapLimit,
       upsert: upsertGuarded,
       recordNotFound: recordSourceNotFound,
-      markUnavailable: markSourceUnavailable,
-      deleteIfNoSource: deleteMovieIfNoAvailableSource,
+      listControls: listControlSources,
+      retire: retireSources,
+      deletionsToday: countDeletionsToday,
       countNoSource: countMoviesWithoutAvailableSource,
       countUnseen: countUnseenSince,
       defer: deferStaleSource,
@@ -373,12 +376,13 @@ async function refreshStaleSourcesPass() {
     settings: {
       staleMs: config.staleSourceDays * 24 * 60 * 60 * 1000,
       batch: config.staleSourceBatch,
+      maxDeletesPerDay: config.staleDeleteMaxPerDay,
       concurrency: Math.min(2, config.syncConcurrency)
     },
     isStopping: () => stopping
   });
   const line = '[worker] stale source refresh ' + formatStaleStats(stats);
-  if (stats.transient || stats.marked) console.warn(line);
+  if (stats.transient || stats.marked || stats.guarded || stats.capped) console.warn(line);
   else console.log(line);
   return { slugs: stats.changedSlugs, stats: { ...stats, error: stats.transient } };
 }
@@ -941,6 +945,7 @@ const alerts = createAlerts({
   send: telegramSender(config),
   load: readAlertState,
   save: writeAlertState,
+  watch: createOpsWatch(),
   orchestrator: config.workerOrchestrator
 });
 
@@ -979,6 +984,7 @@ function startTmdbMatchAiLoop() {
   if (aiLoop || !aiLoopEnabled(config)) return;
   aiLoop = runTmdbMatchAiLoop({
     signal: stopController.signal,
+    onTurn: (error) => alerts.loopTurn('tmdb-ai-match', 'Vòng AI ghép TMDB', error),
     onChanged: (slugs) => invalidateForSlugs(slugs, { minGapMs: OFF_CYCLE_SNAPSHOT_GAP_MS })
   }).catch((error) => console.error('[worker] tmdb ai match loop stopped unexpectedly', error));
 }
@@ -989,13 +995,14 @@ function startCatalogAuditLoop() {
   if (auditLoop || config.catalogAuditMode === 'off') return;
   auditLoop = runCatalogAuditLoop({
     signal: stopController.signal,
+    onTurn: (error) => alerts.loopTurn('catalog-audit', 'Vòng audit danh mục', error),
     providers: new Map(providers.map((provider) => [provider.name.toLowerCase(), provider])),
     upsert: upsertGuarded,
     onChanged: (slugs) => invalidateForSlugs(slugs, { minGapMs: OFF_CYCLE_SNAPSHOT_GAP_MS })
   }).catch((error) => console.error('[worker] catalog audit loop stopped unexpectedly', error));
 }
 
-// Before migrate(): its connection is the pool's first and must carry the worker profile.
+// Before the first query: the pool builds its clients from this profile.
 configurePool('worker');
 
 // The loops need the migrated schema (ai_quota_ledger); they start once, after the first successful migrate.

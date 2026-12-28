@@ -330,6 +330,8 @@ export const config = Object.freeze({
     : 'apply',
   staleSourceDays: integer('STALE_SOURCE_DAYS', 14, 1),
   staleSourceBatch: integer('STALE_SOURCE_BATCH', 150, 1),
+  // Movies the stale lane may hard-delete per UTC day (movie_deletions); the rest waits and raises an alert.
+  staleDeleteMaxPerDay: integer('STALE_DELETE_MAX_PER_DAY', 50, 0),
   requestTimeoutMs: integer('REQUEST_TIMEOUT_MS', 15000, 1000),
   nguoncRequestMinIntervalMs: integer('NGUONC_REQUEST_MIN_INTERVAL_MS', 0),
   kkphimRequestMinIntervalMs: integer('KKPHIM_REQUEST_MIN_INTERVAL_MS', 1000),

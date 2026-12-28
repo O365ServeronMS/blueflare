@@ -468,9 +468,10 @@ async function flush(deps, changed, log) {
 /**
  * Runs until `signal` aborts: at start (catch-up) and at each weekly slot, one run when due.
  * Sleeps at most an hour at a time so a changed clock or a long outage is noticed.
+ * `onTurn(error | null)` hears how each turn ended.
  */
 export async function runCatalogAuditLoop(options = {}) {
-  const { signal, sleep = waitFor } = options;
+  const { signal, onTurn = () => {}, sleep = waitFor } = options;
   const settings = options.config ?? config;
   const warn = options.warn ?? ((message) => console.warn(message));
   const now = options.now ?? (() => Date.now());
@@ -482,9 +483,11 @@ export async function runCatalogAuditLoop(options = {}) {
         await runCatalogAudit({ ...options, isStopping: () => Boolean(signal?.aborted) });
       }
       failures = 0;
+      onTurn(null);
       delay = Math.min(HOUR_MS, Math.max(60000, nextSlot(now(), settings.catalogAuditDay, settings.catalogAuditHour) - now()));
     } catch (error) {
       failures += 1;
+      onTurn(error);
       delay = retryDelayMs(failures, 5 * 60000, HOUR_MS);
       warn('[worker] catalog audit failed: ' + String(error.message).slice(0, 200));
     }

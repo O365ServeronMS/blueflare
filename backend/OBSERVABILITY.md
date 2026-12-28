@@ -14,7 +14,7 @@ below is read-only. Never print the stack `.env`; give `docker inspect` a `--for
 | `/api/health` 503 / worker stale | heartbeat `status`, `failure_streak`, `ageMs` in `/api/health` | `docker logs --since 1h blueflare-worker`, then the [runbook](#worker-exit-and-host-stall-response) |
 | a page shows wrong or old data | `curl 127.0.0.1:3200/api/movie/<slug>` vs the page; `x-blueflare-cache` | skill `db-query` (one movie + sources); if the API is right, Next tags/Cloudflare ([CLOUDFLARE.md](../infra/CLOUDFLARE.md)) |
 | a list or search page misses a new title, or got slow | snapshot age: `docker exec blueflare-valkey valkey-cli GET catalog:snapshot:meta` (`builtAt` in ms since epoch) | `list snapshot` lines in the worker log; rebuild by hand below ([ARCHITECTURE.md](ARCHITECTURE.md#cache)) |
-| a title vanished | stale-source hard delete or audit hide: grep worker logs for the slug | `catalog_state`, `catalog_audit_actions`, `movie_slug_aliases` via `db-query` |
+| a title vanished | stale-source hard delete or audit hide: `movie_deletions` by slug ([undo](SYNC.md#stale-sources)), worker logs | `catalog_state`, `catalog_audit_actions`, `movie_slug_aliases` via `db-query` |
 | wrong TMDB identity / poster / cast | `tmdb_identity_changes` for the row | [IDENTITY.md](IDENTITY.md#scripts) report/undo |
 | a sync step fails every cycle (red n8n execution, a Telegram [alert](#alerts)) | the warn line below and its first occurrence | agent `bug-hunter` with the excerpt (it pins a failing test) |
 | images missing / 404 | prewarm and sweep lines; `image_host_health` | [SYNC.md](SYNC.md#images) |
@@ -96,6 +96,7 @@ violation in an upsert repeating every cycle.
 | `[worker] WARN no completed n8n cycle for <m> min; running internal cycles` (warn), `[worker] n8n resumed` | fallback on / off (off = n8n began a cycle) | on: n8n is down or its workflow is unpublished; on and off at every tick, with `n8n cycle aborted` between: the workflow does not match the worker's phases |
 | `[worker] ALERT ⚠️ …` / `ALERT ✅ …` (warn) | an [alert](#alerts) started, still lasts / is over | any |
 | `[worker] alert not sent <reason>`, `alerts are only logged: …` (warn) | Telegram refused or is unreachable (tried again next cycle) / one of its two keys is missing | repeated: bot token, chat id |
+| `[worker] alert check failed …` (warn) | the disk or backup state could not be read | repeated |
 | `[worker] control request failed` (error) | a bug in the control server | any |
 | `[worker] … failed` (any other warn ending in `failed`) | that step failed this cycle | repeated |
 
@@ -135,6 +136,7 @@ violation in an upsert repeating every cycle.
 | `[api]` or `[worker] list snapshot stale gen=… age=…s → SQL` (warn) | snapshot (or the search index from it) older than 50 min; SQL until the next build; once per `gen` | worker not completing cycles |
 | `[api] search index refresh failed: …` (warn) | the 5 s search-index poller threw | repeated |
 | `[auth] rate-limit store unavailable, using memory counters` | Valkey down; limits per process | beyond the 5 s backoff |
+| `[backup] could not record the backup state (…)` | the backup itself is fine; `ops_state` was not written | repeated: the 26 h alert will be wrong |
 | `[backup] dump … / offsite s3://… / prune local … / prune remote …` | one backup cycle | `upload failed`: the dump is only on the VPS; the daemon logs `backup cycle failed; retrying next interval` and keeps running (only `--once` exits non-zero) |
 | `[valkey] connection error …` | lost/cannot reach Valkey; keeps reconnecting | beyond a restart: Valkey down |
 | `[valkey] read failed` / `write failed` / `lock acquire failed` / `invalidation failed` (error) | one cache operation refused; built from PostgreSQL | repeated outside an outage |
@@ -176,10 +178,13 @@ message when it starts, one a day while it lasts, one when it is over; what was 
 | the cycle ended early: `transient`, `n8n-idle` | at the 3rd in a row |
 | the cycle ended early: `fatal` (the worker exits) | at once |
 | the worker drives itself in n8n mode (n8n down or unpublished) | at once, about 30 minutes after n8n's last cycle |
+| mass deletes held back: `guarded` or `capped` ([stale sources](SYNC.md#stale-sources)) | at once |
+| the AI match loop or the weekly audit failed | at the 3rd turn in a row |
+| under 4 GiB free on the host disk | at once |
+| the last backup failed, none for 26 h, or backups went off after having worked (`src/opsSignals.js`) | at once; `BACKUP_ENABLED=false` is silent |
 
-Not covered: the worker's own loops (AI match, weekly catalog audit: read their log lines), and a worker that
-cannot start, a dead host, the site or the api being down. Those need a check from outside the VPS on
-`https://phim.bluesia.net`.
+Not covered: a worker that cannot start, a dead host, the site or the api being down. Those need a check from
+outside the VPS on `https://phim.bluesia.net`.
 
 Setup: create a bot with @BotFather, send it any message, read `chat.id` from
 `https://api.telegram.org/bot<token>/getUpdates`, put both keys in the stack `.env`, `deploy/apply-env.sh`. Test:

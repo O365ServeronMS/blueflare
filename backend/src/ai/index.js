@@ -45,8 +45,3 @@ export function setTransport(fn) {
   pendingTransport = fn;
   instance?.setTransport(fn);
 }
-
-/** Forget the default instance (tests that change process.env). */
-export function resetAi() {
-  instance = null;
-}

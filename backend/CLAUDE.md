@@ -29,8 +29,9 @@ Not obvious from the names:
   a movie (`syncSkip.allowSummaryFallback`).
 - Rows are hidden (`catalog_state='unavailable'`), not deleted, with three exceptions:
   - stale sources in apply: two 404s at least 7 days apart mark a source unavailable, and a movie left
-    with no available source is hard-deleted (`deleteMovieIfNoAvailableSource`) with its user rows,
-    reviews and aliases; only the backup undoes it;
+    with no available source is hard-deleted (`retireSources`, `movieDeletion.js`) with its user rows,
+    reviews and aliases, snapshotted in `movie_deletions`
+    ([limits and undo](SYNC.md#stale-sources)); never delete a movie another way;
   - duplicate merge apply deletes the dropped row after snapshotting it in `movie_merges`;
   - an identity merge (`tmdbIdentity.js`, incl. the audit's `merge_rows`) deletes the dropped row after
     moving its sources and user rows to the survivor; logged in `tmdb_identity_changes`.

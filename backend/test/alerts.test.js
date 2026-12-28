@@ -59,6 +59,34 @@ test('a phase is reported at its third failure in a row, daily while it lasts, a
   assert.deepEqual(JSON.parse(run.saved), {});
 });
 
+test('the delete guard is reported at once, and over at the next pass that retires normally', async () => {
+  const run = harness();
+  const stale = (stats) => outcome([phase('stale-sources', { stats: { checked: 20, wouldMark: 0, guarded: 0, capped: 0, ...stats } })]);
+  const [text] = await run.cycle(stale({ wouldMark: 18, guarded: 18 }));
+  assert.match(text, /⚠️ Chặn xoá phim hàng loạt lỗi: nhà cung cấp không trả lời cả phim đang sống, giữ lại 18 nguồn/);
+  assert.deepEqual(await run.cycle(stale({})), [], 'a pass with nothing to retire says nothing either way');
+  assert.match((await run.cycle(stale({ wouldMark: 2 })))[0], /✅ Chặn xoá phim hàng loạt/);
+  assert.match((await run.cycle(stale({ wouldMark: 90, capped: 40 })))[0], /chạm giới hạn xoá trong ngày, giữ lại 40 phim/);
+});
+
+test('what `watch` sees goes out with the cycle; a watch that fails or hangs costs nothing else', async () => {
+  let watched = async () => [{ key: 'disk', name: 'Dung lượng đĩa', failed: true, detail: 'chỉ còn 3.1 GB trống', after: 1 }];
+  const run = harness({ watch: () => watched() });
+  assert.match((await run.cycle(outcome([])))[0], /⚠️ Dung lượng đĩa lỗi: chỉ còn 3.1 GB trống/);
+  watched = async () => { throw new Error('x'); };
+  assert.deepEqual(await run.cycle(outcome([])), []);
+  assert.match((await run.cycle(outcome([], { driver: 'internal' })))[0], /n8n/, 'the cycle still reports');
+});
+
+test('a loop outside the cycle is reported at its third failed turn in a row', async () => {
+  const run = harness();
+  const alerts = createAlerts({ send: async (text) => { run.sent.push(text); }, load: async () => null, save: async () => {}, now: () => T0, logger: { warn() {}, error() {} } });
+  const turn = async (error) => { alerts.loopTurn('catalog-audit', 'Vòng audit danh mục', error); await alerts.flush(); return run.sent.splice(0); };
+  assert.deepEqual([await turn(new Error('a')), await turn(new Error('b'))], [[], []]);
+  assert.match((await turn(new Error('c')))[0], /Vòng audit danh mục lỗi 3 lượt liền, từ .*: c/);
+  assert.match((await turn(null))[0], /✅ Vòng audit danh mục/);
+});
+
 test('a good cycle in between starts the count again', async () => {
   const run = harness();
   for (const failure of [true, true, false, true, true]) {

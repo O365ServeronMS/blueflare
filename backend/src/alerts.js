@@ -49,6 +49,14 @@ export function telegramSender({ alertTelegramBotToken: token, alertTelegramChat
   };
 }
 
+/** Why the stale lane kept sources it had confirmed dead, or null. */
+function staleGuardDetail({ guarded = 0, capped = 0 }) {
+  const parts = [];
+  if (guarded) parts.push('nhà cung cấp không trả lời cả phim đang sống, giữ lại ' + guarded + ' nguồn');
+  if (capped) parts.push('chạm giới hạn xoá trong ngày, giữ lại ' + capped + ' phim');
+  return parts.length ? parts.join('; ') : null;
+}
+
 /**
  * What one finished cycle says about each watched thing: { key, failed, detail, after, name }. A thing it
  * says nothing about (a skipped phase, a pass with nothing due, a stop) is left out and keeps its state.
@@ -60,6 +68,8 @@ export function cycleSignals(outcome, orchestrator) {
   for (const { name, skipped, stats, failure } of cycle.results) {
     if (skipped || (!failure && stats.checked === 0)) continue;
     add('phase:' + name, 'Bước ' + name, failure ?? null);
+    // Said by a pass that had sources to retire; they come back a day later, so three in a row never happens.
+    if (name === 'stale-sources' && stats?.wouldMark > 0) add('stale-guard', 'Chặn xoá phim hàng loạt', staleGuardDetail(stats), 1);
   }
   if (!kind) add('cycle', 'Chu kỳ đồng bộ', null);
   else if (kind !== 'stopping') {
@@ -77,9 +87,9 @@ export function cycleSignals(outcome, orchestrator) {
 /**
  * `send` (null: log only), `load`/`save` the state { [key]: { count, since, sentAt } }. State that cannot
  * be loaded or saved costs at most a repeated message; a message that cannot be sent is tried again at the
- * next cycle that says the same.
+ * next cycle that says the same. `watch` (opsSignals.js): `async () => signals`, asked after every cycle.
  */
-export function createAlerts({ send, load, save, orchestrator, now = Date.now, logger = console }) {
+export function createAlerts({ send, load, save, orchestrator, watch = async () => [], now = Date.now, logger = console }) {
   let state = null;
   let queue = Promise.resolve();
   const bounded = (promise) => Promise.race([
@@ -97,15 +107,15 @@ export function createAlerts({ send, load, save, orchestrator, now = Date.now, l
     state[key] = entry; // counted whether or not the message arrives
     const due = entry.sentAt ? now() - entry.sentAt >= REMIND_MS : entry.count >= after;
     if (!due) return { text: null, next: entry };
-    const times = entry.count > 1 ? ' ' + entry.count + ' chu kỳ liền, từ ' + clock(entry.since) : '';
+    const times = entry.count > 1 ? ' ' + entry.count + (key.startsWith('loop:') ? ' lượt' : ' chu kỳ') + ' liền, từ ' + clock(entry.since) : '';
     return { text: '⚠️ ' + name + (entry.sentAt ? ' vẫn lỗi' : ' lỗi') + times + ': ' + publicText(detail), next: { ...entry, sentAt: now() } };
   }
 
-  async function handle(outcome) {
+  async function handle(signals) {
     state ??= await bounded(load()).catch(() => null) ?? {};
     const before = JSON.stringify(state);
     const settle = (decided) => decided.forEach(({ key, next }) => { if (next) state[key] = next; else delete state[key]; });
-    const decided = cycleSignals(outcome, orchestrator).map((signal) => ({ key: signal.key, ...decide(signal) }));
+    const decided = signals.map((signal) => ({ key: signal.key, ...decide(signal) }));
     settle(decided.filter(({ text }) => !text));
     const news = decided.filter(({ text }) => text);
     if (news.length) {
@@ -120,10 +130,18 @@ export function createAlerts({ send, load, save, orchestrator, now = Date.now, l
     if (JSON.stringify(state) !== before) await bounded(save(state)).catch(() => {});
   }
 
+  const enqueue = (read) => {
+    queue = queue.then(async () => handle(await read())).catch((error) => logger.error('[worker] alert handling failed', error));
+  };
+
   return {
     /** Never throws and never holds up the cycle. */
     cycleEnded(outcome) {
-      queue = queue.then(() => handle(outcome)).catch((error) => logger.error('[worker] alert handling failed', error));
+      enqueue(async () => [...cycleSignals(outcome, orchestrator), ...await bounded(watch()).catch(() => [])]);
+    },
+    /** One turn of a loop that runs outside the cycle (AI match, weekly audit): its error, or null when it worked. */
+    loopTurn(key, name, error) {
+      enqueue(async () => [{ key: 'loop:' + key, name, failed: Boolean(error), detail: error ? String(error.message ?? error) : null, after: REPEATED }]);
     },
     flush: () => queue
   };

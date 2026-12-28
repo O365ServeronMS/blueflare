@@ -96,12 +96,10 @@ const states = async () => (await pool.query(
 
 /** Both slugs, ingested in turn; `retired`: the second one has since been marked unavailable. */
 async function twoSlugs({ retired, gone = {} }) {
-  const { markSourceUnavailable } = await import('../src/repository.js');
   const kept = (await upsertCanonical(normalizeNguonc(detail(KEPT_SLUG, 'Sát Thủ Giả Vờ', { id: KEPT_ID })))).movie;
   const other = (await upsertCanonical(normalizeNguonc(detail(GONE_SLUG, 'Sát Thủ Giả Vờ', { id: GONE_ID, ...gone })))).movie;
   if (retired) {
-    const { rows: [row] } = await pool.query('SELECT id FROM movie_provider_sources WHERE provider_movie_id=$1', [GONE_ID]);
-    await markSourceUnavailable(row.id);
+    await pool.query('UPDATE movie_provider_sources SET availability=false, updated_at=now() WHERE provider_movie_id=$1', [GONE_ID]);
   }
   return { kept, other };
 }

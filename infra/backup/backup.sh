@@ -39,8 +39,25 @@ EMPTY_SHA=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 log() { printf '[backup] %s\n' "$*"; }
 fail() { printf '[backup] %s\n' "$*" >&2; }
 
+# Tell the worker, which sends the alerts (backend/src/opsSignals.js): report <ok|failed|off|paused> [error].
+# last_success_at only moves on ok. Never fails the backup.
+report() {
+  local value sql
+  case $1 in
+    ok) value="jsonb_build_object('status', 'ok', 'last_success_at', now())" ;;
+    *) value="jsonb_strip_nulls(jsonb_build_object('status', :'status', 'error', nullif(:'error', '')))" ;;
+  esac
+  sql="INSERT INTO ops_state AS s (key, value) VALUES ('backup', $value)
+    ON CONFLICT (key) DO UPDATE SET value = (s.value - 'error') || EXCLUDED.value, updated_at = now()"
+  PGPASSWORD="${POSTGRES_PASSWORD:-}" PGCONNECT_TIMEOUT=10 psql -X -q -v ON_ERROR_STOP=1 -v status="$1" -v error="${2:-}" \
+    -h "${BACKUP_POSTGRES_HOST:-postgres}" -U "${POSTGRES_USER:-blueflare}" -d "${POSTGRES_DB:-blueflare}" <<<"$sql" >/dev/null \
+    || fail "could not record the backup state ($1)"
+}
+
 if [[ "$ENABLED" != "true" && "$ENABLED" != "1" ]]; then
   log "BACKUP_ENABLED=$ENABLED; nothing to do"
+  # Off because the S3 keys are missing is a fault once backups have worked; BACKUP_ENABLED=false is a decision.
+  if [[ -n "${BACKUP_ENABLED:-}" ]]; then report paused; else report off; fi
   [[ "$ONCE" == "--once" ]] && exit 0
   # Idle instead of exiting: the service is `restart: unless-stopped` so a
   # reboot brings an enabled daemon back, and an exit would restart-loop.
@@ -90,11 +107,13 @@ run_once() {
         -h "$HOST" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc > "$temporary"; then
     rm -f "$temporary"
     fail "pg_dump failed"
+    report failed "pg_dump failed"
     return 1
   fi
   if ! pg_restore --list < "$temporary" >/dev/null 2>&1; then
     rm -f "$temporary"
     fail "dump failed verification and was discarded"
+    report failed "dump failed verification"
     return 1
   fi
   mv "$temporary" "$target"
@@ -108,10 +127,12 @@ run_once() {
         --upload-file "$target" \
         --header 'content-type: application/octet-stream' >/dev/null; then
     fail "upload failed; $(basename "$target") exists only on this host"
+    report failed "offsite upload failed"
     prune_local
     return 1
   fi
   log "offsite s3://$BACKUP_S3_BUCKET/$object"
+  report ok
 
   prune_local
   prune_remote

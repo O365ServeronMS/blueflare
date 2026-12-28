@@ -8,11 +8,20 @@ import {
 import { formatMdblistStats } from '../src/mdblistRatingsSync.js';
 
 const quiet = { log() {}, warn() {} };
-const settings = { staleMs: 1, batch: 10, concurrency: 2 };
+const settings = { staleMs: 1, batch: 10, concurrency: 2, maxDeletesPerDay: 50 };
 
-function harness({ rows, detail, notFoundState = { confirmed: false } }) {
-  const calls = { marked: [], recorded: [], upserts: [], deferred: [], deleted: [] };
-  const provider = { name: 'kkphim', detail };
+/** `controls`: how many of the 5 control titles the provider still answers for. Every movie has one source unless `spare` names it. */
+function harness({ rows, detail, notFoundState = { confirmed: false }, controls = 5, deletedToday = 0, spare = [] }) {
+  const calls = { marked: [], recorded: [], upserts: [], deferred: [], deleted: [], retired: [], controls: [] };
+  const provider = {
+    name: 'kkphim',
+    detail: async (slug) => {
+      if (!slug.startsWith('control-')) return detail(slug);
+      calls.controls.push(slug);
+      if (Number(slug.slice(8)) < controls) return { normalized: { slug } };
+      throw Object.assign(new Error('nf'), { status: 404 });
+    }
+  };
   const deps = {
     mapLimit,
     listStale: async () => rows,
@@ -21,8 +30,16 @@ function harness({ rows, detail, notFoundState = { confirmed: false } }) {
       return { changed: normalized.changed !== false, movie: { canonical_slug: 'c-' + normalized.slug } };
     },
     recordNotFound: async (id) => { calls.recorded.push(id); return notFoundState; },
-    markUnavailable: async (id) => { calls.marked.push(id); return 'slug-' + id; },
-    deleteIfNoSource: async (movieId) => { calls.deleted.push(movieId); return 'gone-' + movieId; },
+    listControls: async (_provider, _windowMs, _exclude, limit) => Array.from({ length: limit }, (_, i) => ({ provider_slug: 'control-' + i })),
+    deletionsToday: async () => deletedToday,
+    retire: async (movieId, ids, { allowDelete }) => {
+      const last = !spare.includes(movieId);
+      calls.retired.push([movieId, ids, allowDelete]);
+      if (last && !allowDelete) return { slug: 'slug-' + movieId, marked: [], deleted: false, capped: true };
+      calls.marked.push(...ids);
+      if (last) calls.deleted.push(movieId);
+      return { slug: 'slug-' + movieId, marked: ids.map(String), deleted: last, capped: false };
+    },
     defer: async (id, ms) => { calls.deferred.push([id, ms]); },
     countDeferred: async () => 0,
     countNoSource: async () => 1,
@@ -85,7 +102,7 @@ test('apply marks only confirmed 404s and reports the slug for invalidation', as
   });
   const stats = await refreshStaleSources({ mode: 'apply', providers: [h.provider], deps: h.deps, settings, log: quiet });
   assert.deepEqual(h.calls.marked, [1]);
-  assert.deepEqual(stats.changedSlugs, ['slug-1']);
+  assert.deepEqual(stats.changedSlugs, ['slug-m1']);
 
   const first = harness({
     rows: [row(2, 'b')],
@@ -96,42 +113,83 @@ test('apply marks only confirmed 404s and reports the slug for invalidation', as
   assert.equal(unconfirmed.notFound, 1);
 });
 
-test('apply deletes each movie left without a source once, after its sources are marked', async () => {
-  const nf = async () => { throw Object.assign(new Error('nf'), { status: 404 }); };
-  const h = harness({
-    rows: [row(1, 'a'), { ...row(2, 'b'), movie_id: 'm1' }, row(3, 'c')],
-    detail: nf,
-    notFoundState: { confirmed: true }
-  });
-  h.deps.markUnavailable = async (id) => { h.calls.marked.push(id); return id === 3 ? null : 'slug-' + id; };
-  h.deps.deleteIfNoSource = async (movieId) => {
-    assert.ok(h.calls.marked.includes(1) && h.calls.marked.includes(2), 'delete only after every mark');
-    h.calls.deleted.push(movieId);
-    return 'gone-' + movieId;
-  };
-  const stats = await refreshStaleSources({ mode: 'apply', providers: [h.provider], deps: h.deps, settings, log: quiet });
-  assert.deepEqual(h.calls.deleted, ['m1'], 'one call per movie, none when the mark failed');
-  assert.equal(stats.deleted, 1);
-  assert.match(formatStaleStats(stats), /deleted=1/);
+const fail404 = async () => { throw Object.assign(new Error('nf'), { status: 404 }); };
+const run = (h, mode, extra = {}) => refreshStaleSources({ mode, providers: [h.provider], deps: h.deps, settings: { ...settings, ...extra }, log: quiet });
+const confirmed = { detail: fail404, notFoundState: { confirmed: true } };
+
+test('apply retires the sources of one movie together, once', async () => {
+  const h = harness({ ...confirmed, rows: [row(1, 'a'), { ...row(2, 'b'), movie_id: 'm1' }, row(3, 'c')], spare: ['m3'] });
+  const stats = await run(h, 'apply');
+  assert.deepEqual(h.calls.retired, [['m1', [1, 2], true], ['m3', [3], true]]);
+  assert.deepEqual([stats.marked, stats.deleted], [3, 1]);
+  assert.deepEqual(stats.changedSlugs, ['slug-m1', 'slug-m3']);
+  assert.match(formatStaleStats(stats), /guarded=0 capped=0 marked=3 deleted=1/);
 });
 
-test('dry-run never deletes and a failing delete does not break apply', async () => {
-  const nf = async () => { throw Object.assign(new Error('nf'), { status: 404 }); };
-  const dry = harness({ rows: [row(1, 'a')], detail: nf, notFoundState: { confirmed: true } });
-  const dryStats = await refreshStaleSources({ mode: 'dry-run', providers: [dry.provider], deps: dry.deps, settings, log: quiet });
-  assert.deepEqual(dry.calls.deleted, []);
-  assert.equal(dryStats.deleted, 0);
-  assert.equal(dryStats.noSourceMovies, 1);
+test('dry-run never deletes and a failing retire does not break apply', async () => {
+  const dry = harness({ ...confirmed, rows: [row(1, 'a')] });
+  const dryStats = await run(dry, 'dry-run');
+  assert.deepEqual([dry.calls.retired, dry.calls.controls], [[], []]);
+  assert.deepEqual([dryStats.deleted, dryStats.noSourceMovies], [0, 1]);
 
-  const h = harness({ rows: [row(1, 'a'), row(2, 'b')], detail: nf, notFoundState: { confirmed: true } });
-  h.deps.deleteIfNoSource = async (movieId) => {
-    if (movieId === 'm1') throw new Error('db down');
-    return movieId === 'm2' ? null : 'x';
-  };
-  const stats = await refreshStaleSources({ mode: 'apply', providers: [h.provider], deps: h.deps, settings, log: quiet });
-  assert.equal(stats.marked, 2);
-  assert.equal(stats.deleted, 0);
-  assert.deepEqual(stats.changedSlugs.sort(), ['slug-1', 'slug-2']);
+  const h = harness({ ...confirmed, rows: [row(1, 'a'), row(2, 'b')] });
+  const retire = h.deps.retire;
+  h.deps.retire = async (movieId, ...rest) => { if (movieId === 'm1') throw new Error('db down'); return retire(movieId, ...rest); };
+  const stats = await run(h, 'apply');
+  assert.deepEqual([stats.marked, stats.deleted, stats.changedSlugs], [1, 1, ['slug-m2']]);
+  assert.deepEqual(h.calls.deferred, [[1, TRANSIENT_RECHECK_MS]]);
+});
+
+test('a provider that no longer answers for live titles retires nothing', async () => {
+  for (const controls of [0, 2]) {
+    const h = harness({ ...confirmed, rows: [row(1, 'a'), row(2, 'b')], controls });
+    const stats = await run(h, 'apply');
+    assert.deepEqual(h.calls.retired, []);
+    assert.deepEqual([stats.guarded, stats.marked, stats.deleted], [2, 0, 0]);
+    assert.deepEqual(h.calls.deferred, [[1, TRANSIENT_RECHECK_MS], [2, TRANSIENT_RECHECK_MS]]);
+  }
+  const none = harness({ ...confirmed, rows: [row(1, 'a')] });
+  none.deps.listControls = async () => [];
+  assert.equal((await run(none, 'apply')).guarded, 1, 'no title to ask for is no proof either');
+  const broken = harness({ ...confirmed, rows: [row(1, 'a')] });
+  broken.deps.listControls = async () => { throw new Error('db down'); };
+  assert.equal((await run(broken, 'apply')).guarded, 1);
+});
+
+test('a real takedown goes through: 18 of 20 dead while the control titles answer', async () => {
+  const rows = Array.from({ length: 20 }, (_, i) => row(i, 's' + i));
+  const h = harness({ rows, controls: 3, notFoundState: { confirmed: true }, detail: async (slug) => (Number(slug.slice(1)) < 18 ? fail404() : { normalized: { slug } }) });
+  const stats = await run(h, 'apply');
+  assert.deepEqual([stats.notFound, stats.guarded, stats.marked], [18, 0, 18]);
+});
+
+test('a provider under guard does not hold back the other one', async () => {
+  const h = harness({ ...confirmed, rows: [row(1, 'a'), { ...row(2, 'b'), provider: 'nguonc' }], controls: 0 });
+  const other = { name: 'nguonc', detail: async (slug) => (slug.startsWith('control-') ? { normalized: { slug } } : fail404()) };
+  const stats = await refreshStaleSources({ mode: 'apply', providers: [h.provider, other], deps: h.deps, settings, log: quiet });
+  assert.deepEqual(h.calls.retired, [['m2', [2], true]]);
+  assert.equal(stats.guarded, 1);
+});
+
+test('at most maxDeletesPerDay movies go in a day, counted inside the pass too', async () => {
+  const rows = Array.from({ length: 150 }, (_, i) => row(i, 's' + i));
+  const h = harness({ ...confirmed, rows, deletedToday: 10, spare: ['m149'] });
+  const stats = await run(h, 'apply', { batch: 150 });
+  assert.deepEqual([stats.deleted, stats.capped, stats.marked], [40, 109, 41], 'a movie with another source is still marked');
+  assert.equal(h.calls.deferred.length, 109);
+
+  const blind = harness({ ...confirmed, rows: [row(1, 'a')] });
+  blind.deps.deletionsToday = async () => { throw new Error('db down'); };
+  assert.deepEqual([(await run(blind, 'apply')).deleted, blind.calls.deleted], [0, []], 'an unknown count deletes nothing');
+});
+
+test('a stop before or during the retire step leaves the rest for later', async () => {
+  const h = harness({ ...confirmed, rows: [row(1, 'a'), row(2, 'b')] });
+  let stopping = false;
+  const retire = h.deps.retire;
+  h.deps.retire = async (...args) => { const result = await retire(...args); stopping = true; return result; };
+  const stats = await refreshStaleSources({ mode: 'apply', providers: [h.provider], deps: h.deps, settings, isStopping: () => stopping, log: quiet });
+  assert.deepEqual([stats.deleted, h.calls.deferred], [1, [[2, TRANSIENT_RECHECK_MS]]]);
 });
 
 test('isNotFound only matches HTTP 404', () => {
@@ -163,9 +221,6 @@ test('unique violations are counted apart and the source is deferred', async () 
   assert.deepEqual(h.calls.recorded, []);
 });
 
-const fail404 = async () => { throw Object.assign(new Error('nf'), { status: 404 }); };
-const run = (h, mode) => refreshStaleSources({ mode, providers: [h.provider], deps: h.deps, settings, log: quiet });
-
 test('every failed attempt defers the source by its own delay', async () => {
   let h = harness({ rows: [row(1, 'a')], detail: fail404 });
   await run(h, 'dry-run');
@@ -185,7 +240,7 @@ test('every failed attempt defers the source by its own delay', async () => {
   assert.deepEqual(h.calls.deferred, [[1, TRANSIENT_RECHECK_MS]]);
 
   h = harness({ rows: [row(1, 'a')], detail: fail404, notFoundState: { confirmed: true } });
-  h.deps.markUnavailable = async () => null;
+  h.deps.retire = async () => null;
   await run(h, 'apply');
   assert.deepEqual(h.calls.deferred, [[1, TRANSIENT_RECHECK_MS]]);
 
@@ -208,7 +263,7 @@ test('a failing defer does not break the run', async () => {
 
 const MIN = 60 * 1000;
 const DAY = 24 * 60 * MIN;
-const cycleSettings = { staleMs: 14 * DAY, batch: 150, concurrency: 4 };
+const cycleSettings = { staleMs: 14 * DAY, batch: 150, concurrency: 4, maxDeletesPerDay: 50 };
 
 // In-memory stand-in for movie_provider_sources and its stale-lane queries.
 function simulation({ failure }) {
@@ -240,8 +295,12 @@ function simulation({ failure }) {
       if (r.first_nf == null) { r.first_nf = clock.now; return { confirmed: false }; }
       return { confirmed: clock.now - r.first_nf >= gap };
     },
-    markUnavailable: async (id) => { byId(id).last_success_at = Infinity; return 'slug-' + id; },
-    deleteIfNoSource: async () => null,
+    listControls: async () => [{ provider_slug: 's299' }],
+    deletionsToday: async () => 0,
+    retire: async (movieId, ids) => {
+      for (const id of ids) byId(id).last_success_at = Infinity;
+      return { slug: 'slug-' + movieId, marked: ids, deleted: false, capped: false };
+    },
     defer: async (id, ms) => { byId(id).next_check_at = clock.now + ms; },
     countDeferred: async () => rows.filter((r) => r.next_check_at > clock.now).length,
     countNoSource: async () => 0,

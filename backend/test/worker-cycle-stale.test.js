@@ -107,7 +107,7 @@ cycleTest('case 6a: the first 404 only counts; the source stays available and is
   assert.ok(await movieBySlug(stack.pool, SOLO.slug));
   const stats = logLines(worker, /\[worker\] stale source refresh mode=apply checked=2 /, logMark);
   assert.equal(stats.length, 1, 'one pass checked them; the next skipped the deferred sources');
-  assert.match(stats[0], /notFound=2 .*wouldMark=0 marked=0 deleted=0/);
+  assert.match(stats[0], /notFound=2 .*wouldMark=0 guarded=0 capped=0 marked=0 deleted=0/);
 });
 
 cycleTest('case 6b: the second 404 >= 7 days later marks the sources unavailable and hard-deletes the movie left without one', async () => {
@@ -142,9 +142,13 @@ cycleTest('case 6b: the second 404 >= 7 days later marks the sources unavailable
   }
   assert.equal((await stack.pool.query('SELECT count(*)::int AS n FROM users WHERE id=$1', [userId])).rows[0].n, 1, 'the user stays');
   assert.ok(await movieBySlug(stack.pool, KEEP.slug), 'a fresh movie is untouched');
+  const { rows: [saved] } = await stack.pool.query('SELECT slug, favorites, history FROM movie_deletions WHERE movie_id=$1', [movieIds.solo]);
+  assert.equal(saved.slug, SOLO.slug, 'the delete is snapshotted for the undo script');
+  assert.equal(saved.favorites.length, 1);
+  assert.equal(saved.history.length, 1);
 
   assert.equal(logLines(worker, new RegExp('stale source deleted movie ' + SOLO.slug + ' '), logMark).length, 1);
-  assert.match(logLines(worker, /stale source refresh mode=apply/, logMark)[0], /notFound=2 .*wouldMark=2 marked=2 deleted=1 noSourceMovies=1/);
+  assert.match(logLines(worker, /stale source refresh mode=apply/, logMark)[0], /notFound=2 .*wouldMark=2 guarded=0 capped=0 marked=2 deleted=1 noSourceMovies=1/);
   const tags = revalidationsDuring(fake, cycle).flatMap((post) => post.tags);
   assert.ok(tags.includes('movie:' + SOLO.slug) && tags.includes('movie:' + SHARED.slug), 'both slugs revalidated');
 });

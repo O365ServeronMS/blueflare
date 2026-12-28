@@ -127,7 +127,16 @@ Differences in n8n mode only:
 sources not upserted for `STALE_SOURCE_DAYS`, `STALE_SOURCE_BATCH` per cycle. Every attempt that does
 not end in an upsert, a unique violation included, pushes `stale_next_check_at` back (migration 036).
 The 404 rule and the **hard delete** (cascading to favorites, history incl. the last watched episode,
-reviews and aliases; backup is the only undo): [backend/CLAUDE.md](CLAUDE.md#sync-and-catalog).
+reviews and aliases): [backend/CLAUDE.md](CLAUDE.md#sync-and-catalog). Three things bound it in `apply`:
+
+- **Control titles.** Before a provider's 404s count, the pass asks it for up to 5 titles it served recently;
+  fewer than 60 % answering means that the provider moved its API, not that titles are gone. Nothing is marked
+  (`guarded=N`), the sources wait for the next check, and an [alert](OBSERVABILITY.md#alerts) goes out.
+- **`STALE_DELETE_MAX_PER_DAY`** (50) movies per UTC day; past it a movie stays, its source too (`capped=N`).
+- **Undo.** The delete and its snapshot (movie, sources, aliases, favorites, history; not the re-fetchable
+  reviews and credits) are one transaction. `scripts/movie-deletion-undo.mjs <id>...` puts them back; ids are in
+  `movie_deletions`, and the printed slugs must be invalidated afterwards. Deleting an account takes
+  its rows out of these snapshots.
 
 ## Duplicate merge
 
@@ -213,7 +222,8 @@ Each needs `TMDB_API_KEY` (and `TMDB_ENABLED`) or MDBList keys and is skipped wh
 3. **Rebuild** those pages (the image prewarm's helper, at `INVALIDATE_PAGE_DEPTH` instead of
    `IMAGE_PREWARM_PAGE_DEPTH`).
 4. **Revalidate** the matching Next render tags through `/api/internal/revalidate` in sequential batches
-   of at most 32; the frontend replays each to every worker process (root `CLAUDE.md`).
+   of at most 32; the frontend replays each to every worker process (root `CLAUDE.md`). Tags of a batch that
+   failed are kept in memory and go out with every later call, for up to an hour.
 
 **Detail only** (`{ detailOnly: true }`, phase bucket `detail`): a review summary shows on the movie page and
 nowhere else, so its slugs only lose `movie:<slug>` (key and Next tag). No snapshot, no page key, no rebuild:

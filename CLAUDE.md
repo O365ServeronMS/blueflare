@@ -23,7 +23,7 @@ other by service name. `image-cache-init` at `Exited (0)` and an idle `backup` a
   except the image cache sweep (`api`).
 - Hiding (`catalog_state='unavailable'`) is how a row leaves the catalog, but
   `STALE_SOURCE_MODE=apply` (the default) **hard-deletes** a movie left with no available source,
-  cascading to its user favorites/history; only the backup undoes it. Every delete exception and the
+  cascading to its user favorites/history (logged in `movie_deletions`, undoable). Every delete exception and the
   identity write path: [backend/CLAUDE.md](backend/CLAUDE.md#sync-and-catalog).
 - Each identity pass has a `*_MODE=off|dry-run|apply`. Never delete a non-default `*_MODE` from the
   stack `.env`: the code default may be `off` or `dry-run`.
@@ -36,7 +36,7 @@ other by service name. `image-cache-init` at `Exited (0)` and an idle `backup` a
 | `scripts/verify.sh [--changed] [--full\|--full-only] [--ci]` | the verification checklist ([TESTING.md](TESTING.md#verification)) |
 | `scripts/e2e.sh [--update-snapshots]` | browser E2E in the pinned Playwright container |
 | `scripts/deploy.sh [--dry-run] [--skip-ci] [svc...\|all]` | CI gate, build and recreate changed services, health gate, auto-rollback, n8n import ([OPERATIONS.md](backend/OPERATIONS.md#deploy-and-rollback)) |
-| `scripts/rollback.sh [--dry-run] [svc...]` | swap services back to `:prev` images; migrations and synced stack files stay |
+| `scripts/rollback.sh [--dry-run] [--to <release tag>] [svc...]` | swap services back to `:prev` (or a release's) images; migrations and synced stack files stay |
 
 Both print an `ACTION (by hand)` Cloudflare purge reminder when `frontend` is involved. n8n workflows
 live in `infra/n8n/workflows/`; an import overwrites any UI edit.

@@ -51,6 +51,11 @@ unless asked.
   It records in `.last-deploy` the rev read off the images' `org.opencontainers.image.revision` label
   (deploy.sh builds with `BLUEFLARE_REV=<rev>`; the oldest when services differ), so it stays right
   after a deploy that failed its gate; images built before the label fall back to `prev_rev`.
+- `scripts/rollback.sh --to v5.0.0` goes back to a release: the images tagged `blueflare-<service>:v5.0.0`, all
+  four services unless named. It checks every tag before it moves one; what ran becomes `:prev` (the older
+  `:prev` is dropped), so a plain `rollback.sh` returns. Images from before migration 046 run on its schema, but
+  their stale-source pass deletes without a log, a daily limit or the control titles: set
+  `STALE_SOURCE_MODE=dry-run` while they run.
 - Both print an `ACTION (by hand)` line when `frontend` is involved: purge `phim.bluesia.net`
   ([CLOUDFLARE.md](../infra/CLOUDFLARE.md#cache-boundaries)). Never replace them with a hand-run
   `docker compose up --build`; that skips every gate.
@@ -127,6 +132,8 @@ calls stay in `src/ai`: no n8n AI nodes.
   it, `true` forces it). Off, it idles instead of exiting, so `restart: unless-stopped` neither loops
   nor loses it after a reboot. Changing provider is an env change (`.env.example` lists R2, B2,
   Wasabi, S3, MinIO).
+- Each run writes its result to `ops_state` (key `backup`); the worker [alerts](OBSERVABILITY.md#alerts) on a
+  failed run or none for 26 h. A backup that cannot write it (`could not record the backup state`) still counts.
 - What the dump must carry: [ARCHITECTURE.md](ARCHITECTURE.md#data-stores); the image cache is excluded
   on purpose. Backup outside the schedule: `/opt/stacks/blueflare/deploy/backup-postgres.sh`.
 

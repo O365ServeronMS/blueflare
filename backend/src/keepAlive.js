@@ -10,3 +10,22 @@ export function applyKeepAlive(server) {
   server.headersTimeout = KEEP_ALIVE_TIMEOUT_MS + 1_000;
   return server;
 }
+
+/**
+ * Stop accepting connections and wait until every running request is answered, at most `timeoutMs`; resolves
+ * whether all were. Idle keep-alive sockets are closed all along: one that was busy at the start turns idle only
+ * after its answer and would otherwise hold close() for KEEP_ALIVE_TIMEOUT_MS.
+ */
+export function drainServer(server, timeoutMs, tickMs = 100) {
+  return new Promise((resolve) => {
+    const finish = (drained) => {
+      clearInterval(ticker);
+      clearTimeout(timer);
+      resolve(drained);
+    };
+    const ticker = setInterval(() => server.closeIdleConnections(), tickMs);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    server.close(() => finish(true));
+    server.closeIdleConnections();
+  });
+}

@@ -12,6 +12,8 @@ const source = (file) => readFile(new URL('../src/' + file, import.meta.url), 'u
 test('POOL_PROFILES: the api keeps four clients, the worker none', () => {
   assert.equal(POOL_PROFILES.api.min, 4);
   assert.equal(POOL_PROFILES.worker.min, 0);
+  assert.equal(POOL_PROFILES.api.query_timeout, 10000);
+  assert.equal(POOL_PROFILES.worker.query_timeout, undefined, 'a worker pass may run a long statement');
   assert.equal(POOL_PROFILES.api.application_name, 'blueflare-api');
   assert.equal(POOL_PROFILES.worker.application_name, 'blueflare-worker');
 });

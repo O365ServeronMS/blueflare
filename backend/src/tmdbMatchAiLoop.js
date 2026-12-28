@@ -50,9 +50,10 @@ export async function tmdbMatchAiTick(deps = {}) {
 /**
  * Runs until `signal` aborts. `onChanged(slugs)` receives the canonical slugs an apply-mode
  * pass changed so the worker can invalidate caches. Errors never escape: the loop backs off.
+ * `onTurn(error | null)` hears how each turn ended.
  */
 export async function runTmdbMatchAiLoop(options = {}) {
-  const { signal, onChanged, sleep = waitFor } = options;
+  const { signal, onChanged, onTurn = () => {}, sleep = waitFor } = options;
   const settings = options.config ?? config;
   const log = options.log ?? ((message) => console.log(message));
   const warn = options.warn ?? ((message) => console.warn(message));
@@ -64,6 +65,7 @@ export async function runTmdbMatchAiLoop(options = {}) {
     try {
       const tick = await tmdbMatchAiTick({ ...options, signal, isStopping: () => Boolean(signal?.aborted) });
       failures = 0;
+      onTurn(null);
       if (tick.changed.length && onChanged) {
         await Promise.resolve(onChanged(tick.changed)).catch((error) => warn('[worker] tmdb ai match invalidation failed: ' + error.message));
       }
@@ -76,6 +78,7 @@ export async function runTmdbMatchAiLoop(options = {}) {
       lastStatus = tick.status;
     } catch (error) {
       failures += 1;
+      onTurn(error);
       delay = retryDelayMs(failures, baseMs, MAX_DELAY_MS);
       warn('[worker] tmdb ai match loop tick failed: ' + String(error.message).slice(0, 200));
     }

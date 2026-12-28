@@ -159,6 +159,7 @@ export async function touchHistory(userId, slug, ep = null) {
  */
 export async function importUserData(userId, favorites, history) {
   const client = await pool.connect();
+  let failure;
   try {
     await client.query('BEGIN');
     const counts = { favorites: 0, history: 0 };
@@ -213,10 +214,13 @@ export async function importUserData(userId, favorites, history) {
     await client.query('COMMIT');
     return counts;
   } catch (error) {
+    failure = error;
     await client.query('ROLLBACK').catch(() => {});
     throw error;
   } finally {
-    client.release();
+    // With the error the client is destroyed: after a query timeout its transaction may still be open, and the
+    // next request would write into it and lose the write.
+    client.release(failure);
   }
 }
 
@@ -263,7 +267,14 @@ export async function adminRevokeSessions(userId) {
   return result.rowCount;
 }
 
+/** The cascade takes the account's own rows; its rows in the undo log of deleted movies go here. */
 export async function adminDeleteUser(userId) {
-  const result = await pool.query('DELETE FROM users WHERE id=$1', [userId]);
+  const others = (column) => `${column} = jsonb_path_query_array(${column}, '$[*] ? (@.user_id != $id)', jsonb_build_object('id', $1::uuid))`;
+  const has = (column) => `${column} @> jsonb_build_array(jsonb_build_object('user_id', $1::uuid))`;
+  const result = await pool.query(
+    `WITH logged AS (UPDATE movie_deletions SET ${others('favorites')}, ${others('history')} ` +
+    `WHERE ${has('favorites')} OR ${has('history')}) DELETE FROM users WHERE id=$1::uuid`,
+    [userId]
+  );
   return result.rowCount > 0;
 }

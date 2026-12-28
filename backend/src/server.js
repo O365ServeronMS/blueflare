@@ -1,4 +1,4 @@
-import { applyKeepAlive } from './keepAlive.js';
+import { applyKeepAlive, drainServer } from './keepAlive.js';
 import { timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import {
@@ -8,6 +8,7 @@ import {
   readWorkerHeartbeat,
   redisHealth
 } from './cache.js';
+import { settleWithin } from './concurrency.js';
 import { config } from './config.js';
 import {
   closeDatabase,
@@ -42,7 +43,7 @@ import { LIST_TYPE_FILTERS, listCacheKey, listSort } from './ratingSort.js';
 import { normalizeCreditRole } from './people.js';
 import { createAccountHandler, isAccountPath } from './meApi.js';
 
-// Before migrate(): its connection is the pool's first and must carry the api profile.
+// Before the first query: the pool builds its clients from this profile.
 configurePool('api');
 
 // Account routes are per-user and never cached: no Valkey, no getOrBuild.
@@ -151,13 +152,18 @@ function publicWorkerHeartbeat(heartbeat) {
   };
 }
 
+// Below the 5 s timeout of the container healthchecks: a store that hangs is reported, not waited for.
+const HEALTH_PART_MS = 3000;
+
 async function healthPayload() {
+  const failed = (error) => ({ ok: false, error: error.message });
+  const part = (promise, fallback) => settleWithin(promise, HEALTH_PART_MS, () => fallback(new Error('no answer in ' + HEALTH_PART_MS + ' ms')));
   const [postgres, valkey, providers, version, heartbeat] = await Promise.all([
-    postgresHealth().catch((error) => ({ ok: false, error: error.message })),
-    redisHealth().catch((error) => ({ ok: false, error: error.message })),
-    providerHealth().catch(() => []),
-    cacheVersion(),
-    readWorkerHeartbeat()
+    part(postgresHealth().catch(failed), failed),
+    part(redisHealth().catch(failed), failed),
+    part(providerHealth().catch(() => []), () => []),
+    part(cacheVersion(), () => null),
+    part(readWorkerHeartbeat(), () => null)
   ]);
   const worker = {
     heartbeat: publicWorkerHeartbeat(heartbeat),
@@ -406,10 +412,17 @@ scheduleImageCacheSweep();
 // Search in RAM from the worker's list snapshot (listSnapshot.js); SQL until it loads.
 startSearchIndexPoller();
 
+// Together below Docker's 10 s stop grace. In between the port is closed, so the frontend retries (catalog-server.ts).
+const DRAIN_MS = 5000;
+const CLOSE_STORES_MS = 2000;
+let stopping = false;
+
 async function shutdown(signal) {
+  if (stopping) return;
+  stopping = true;
   console.log('[api] received ' + signal + ', shutting down');
-  server.close();
-  await Promise.allSettled([closeCache(), closeDatabase()]);
+  if (!await drainServer(server, DRAIN_MS)) console.warn('[api] requests still open after ' + DRAIN_MS + ' ms were cut');
+  await settleWithin(Promise.allSettled([closeCache(), closeDatabase()]), CLOSE_STORES_MS, () => {});
   process.exit(0);
 }
 

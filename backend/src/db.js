@@ -4,16 +4,15 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { config } from './config.js';
 
-const { Pool } = pg;
-export const pool = new Pool({
+const { Client, Pool } = pg;
+const CONNECTION = Object.freeze({
   connectionString: config.databaseUrl,
-  max: 12,
-  idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 5000,
   // JIT compiles any plan over jit_above_cost and cost 30-50 ms per catalog query (measured
   // 2026-12-14); off per connection, so the postgres container keeps its own settings.
   options: '-c jit=off'
 });
+export const pool = new Pool({ ...CONNECTION, max: 12, idleTimeoutMillis: 30000 });
 
 pool.on('error', (error) => {
   console.error('[postgres] idle client error', error);
@@ -23,9 +22,14 @@ pool.on('error', (error) => {
  * Per-process pool settings. `min` only stops the idle reaper closing clients below it (pg-pool
  * never opens clients to reach it), so the api keeps four warm connections after warmPool; the
  * worker keeps today's behaviour. `application_name` shows the process in pg_stat_activity.
+ *
+ * `query_timeout` (client side, ms): a frozen postgres must not hold api requests forever; the slowest uncached
+ * catalog read takes about 15 ms. The worker has none: its passes run long statements. A timed-out client may
+ * still be inside a transaction, so code that checks one out must release it with the error (`release(error)`
+ * destroys it); pool.query does so itself.
  */
 export const POOL_PROFILES = Object.freeze({
-  api: Object.freeze({ min: 4, application_name: 'blueflare-api' }),
+  api: Object.freeze({ min: 4, application_name: 'blueflare-api', query_timeout: 10000 }),
   worker: Object.freeze({ min: 0, application_name: 'blueflare-worker' })
 });
 
@@ -58,8 +62,11 @@ export async function warmPool(target, n) {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const migrationsDirectory = path.resolve(here, '../migrations');
 
+/** On a connection of its own: a migration may run longer than the api's query_timeout. */
 export async function migrate() {
-  const client = await pool.connect();
+  const client = new Client({ ...CONNECTION, application_name: 'blueflare-migrate' });
+  client.on('error', (error) => console.error('[postgres] migration client error', error));
+  await client.connect();
   try {
     await client.query('SELECT pg_advisory_lock($1)', [742019]);
     await client.query(
@@ -89,8 +96,8 @@ export async function migrate() {
       }
     }
   } finally {
-    await client.query('SELECT pg_advisory_unlock($1)', [742019]).catch(() => {});
-    client.release();
+    // Ending the session releases the advisory lock.
+    await client.end().catch(() => {});
   }
 }
 

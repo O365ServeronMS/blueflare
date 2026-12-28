@@ -278,7 +278,7 @@ const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
  * the next provider upsert recreates the asset. Only uuid-shaped strings are looked up (a stray value
  * would raise 22P02 on the cast).
  */
-async function withExistingAssets(client, values) {
+export async function withExistingAssets(client, values) {
   if (!values || typeof values !== 'object' || Array.isArray(values)) return values;
   const keys = Object.keys(values).filter((key) => key.endsWith('asset_id') &&
     typeof values[key] === 'string' && UUID_TEXT.test(values[key]));

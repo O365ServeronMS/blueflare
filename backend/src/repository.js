@@ -1876,42 +1876,17 @@ export async function deferStaleSource(id, delayMs) {
   );
 }
 
-export async function markSourceUnavailable(id) {
-  const result = await pool.query(
-    'UPDATE movie_provider_sources SET availability=false, updated_at=now() WHERE id=$1 AND availability ' +
-    'RETURNING (SELECT canonical_slug FROM movies WHERE id=movie_id) AS canonical_slug',
-    [id]
-  );
-  return result.rows[0]?.canonical_slug || null;
-}
-
 /**
- * Hard-delete a movie once no available source is left (stale lane, mode apply).
- * Cascades to its sources, aliases, reviews and user favorites/history/progress.
- * Returns the deleted canonical slug, or null when a source is still available.
+ * Up to `limit` random available sources of `provider` whose detail answered within `windowMs`, without
+ * `excludeIds`: the titles the stale lane asks for to tell a dead title from a broken detail endpoint.
  */
-export async function deleteMovieIfNoAvailableSource(movieId) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const locked = await client.query('SELECT canonical_slug FROM movies WHERE id=$1 FOR UPDATE', [movieId]);
-    const slug = locked.rows[0]?.canonical_slug;
-    const available = slug && await client.query(
-      'SELECT 1 FROM movie_provider_sources WHERE movie_id=$1 AND availability LIMIT 1', [movieId]
-    );
-    if (!slug || available.rowCount > 0) {
-      await client.query('ROLLBACK');
-      return null;
-    }
-    await client.query('DELETE FROM movies WHERE id=$1', [movieId]);
-    await client.query('COMMIT');
-    return slug;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw error;
-  } finally {
-    client.release();
-  }
+export async function listControlSources(provider, windowMs, excludeIds, limit) {
+  const result = await pool.query(
+    'SELECT id, provider, provider_slug FROM movie_provider_sources WHERE provider=$1 AND availability AND not_found_count=0 ' +
+    "AND last_success_at >= now() - ($2::bigint * interval '1 millisecond') AND id <> ALL($3::bigint[]) ORDER BY random() LIMIT $4",
+    [provider, windowMs, excludeIds, limit]
+  );
+  return result.rows;
 }
 
 /** Count of `movieIds` that would have no available source once `excludeSourceIds` are gone (log-only). */

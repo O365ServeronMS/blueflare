@@ -1,3 +1,14 @@
+/** `promise`, or `fallback()` when it has not settled after `ms`. A rejection passes through. */
+export function settleWithin(promise, ms, fallback) {
+  let timer;
+  const late = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      try { resolve(fallback()); } catch (error) { reject(error); }
+    }, ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 /**
  * Run `callback` over `items` with at most `limit` in flight at once.
  *

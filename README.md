@@ -15,3 +15,5 @@ scripts/verify.sh                            # the test checklist
 
 Engineering guide and every rule: [CLAUDE.md](CLAUDE.md). Tests and CI: [TESTING.md](TESTING.md).
 Deploy, backup and VPS rebuild: [backend/OPERATIONS.md](backend/OPERATIONS.md).
+A commit on `main` whose CI is green goes live by itself
+([how](backend/OPERATIONS.md#deploy-and-rollback)).

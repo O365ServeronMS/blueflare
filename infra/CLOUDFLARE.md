@@ -31,7 +31,7 @@ No Cloudflare token is stored on the VPS.
   - A frontend deploy/rollback changes the `/_next/static` hashes, so the cached HTML must be purged:
     `scripts/deploy.sh`/`rollback.sh` print an `ACTION (by hand)` line and the operator purges hostname
     `phim.bluesia.net` in the dashboard (Caching > Configuration > Purge Cache > Custom Purge). Skipped,
-    the edge converges within the 60 s TTL.
+    the edge converges within the 60 s TTL; that is what an automatic deploy relies on (its line is only in the log).
 - `/i/m/*` and `/i/d/*`: owned by `img.bluesia.net`, path-only and keyed by
   `image_assets.id` (`/i/{m,d}/<image_assets.id>.webp`); retain its origin TTL and
   shared two-variant cache contract (rule: `infra/cloudflare/cloudflare-image-cache-rule.json`).
@@ -72,7 +72,8 @@ Valkey and the browser, not at the edge. Neither image nor API rule applies to v
 
 The four cache rules are applied with `scripts/cf-apply-cache-rules.sh [--dry-run]` and a temporary
 write token the user supplies in `CF_API_TOKEN` and revokes afterwards (never stored); the
-rate-limit rule is applied by hand. A changed JSON file takes effect only after it is applied.
+rate-limit rule is applied by hand. A changed JSON file takes effect only after it is applied:
+a deploy, automatic or not, only copies it to the stack.
 
 Verify edge caching with two identical requests; the second should say `CF-Cache-Status: HIT`.
 `DYNAMIC` means the rule is not active (or the token lacked `Zone > Cache Rules > Edit`):

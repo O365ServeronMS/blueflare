@@ -1,0 +1,64 @@
+# Asks the VPS to deploy a commit whose CI passed, and waits for its answer. It holds no secret, checks out
+# nothing and cannot reach the VPS: scripts/autodeploy.sh there polls for a waiting run of this file and
+# answers with the commit status `production` (backend/OPERATIONS.md "Deploy and rollback").
+#   Allow a change that needs a person, or try again: Actions > deploy > Run workflow (branch main).
+#   Off switch: Actions > deploy > ... > Disable workflow.
+# A failure opens an issue assigned to the owner, which lands in the GitHub inbox. Issues here are public: the
+# text is only what autodeploy.sh sends. The issue is locked, so nobody else can write into it.
+name: deploy
+run-name: deploy ${{ github.event.workflow_run.head_sha || github.sha }}
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  statuses: read
+  issues: write
+jobs:
+  production:
+    # `push`: a pull request from a fork whose branch is called main also matches the filter above.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+    steps:
+      - name: Wait for the VPS
+        id: vps
+        run: |
+          end() { text=${2//[$'\r\n']/ }; echo "text=$text" >>"$GITHUB_OUTPUT"; echo "$text" >>"$GITHUB_STEP_SUMMARY"; echo "$text"; exit "$1"; }
+          ack=0
+          while (( SECONDS < 6000 )); do
+            row=$(gh api "repos/$GH_REPO/commits/$SHA/statuses?per_page=100" --jq "[.[] | select(.context == \"production\" and .target_url == \"$RUN\" and .creator.login == \"$GITHUB_REPOSITORY_OWNER\")][0] // empty | [.state, .description] | @tsv") || row=
+            state='' text=''
+            IFS=$'\t' read -r state text <<<"$row" || true
+            case $state in
+              success) end 0 "$text" ;;
+              failure|error) end 1 "$text" ;;
+              pending) if (( ! ack )); then echo "$text"; ack=1; fi ;;
+            esac
+            if (( ! ack && SECONDS > 1500 )); then end 1 "VPS không trả lời sau 25 phút (máy tắt, timer dừng hoặc VPS không gọi được GitHub); chưa deploy, hãy xem site còn chạy không"; fi
+            sleep 30   # the token of a run may ask 1000 times an hour, all runs together
+          done
+          end 1 "VPS đã nhận nhưng không báo kết quả sau 100 phút; cần kiểm tra site"
+      - name: Tell the owner
+        if: failure()
+        env:
+          TEXT: ${{ steps.vps.outputs.text }}
+        run: |
+          body=$(printf '%s\n\n- Commit: %s\n- Lần chạy: %s\n\nThử lại hoặc cho phép: Actions > deploy > Run workflow. Chi tiết đầy đủ nằm trong log trên VPS.' "${TEXT:-job lỗi, xem log}" "$SHA" "$RUN")
+          url=$(gh issue create --title "[deploy] ${SHA:0:7}: ${TEXT:-job lỗi, xem log}" --assignee "$GITHUB_REPOSITORY_OWNER" --body "$body")
+          gh issue lock "$url"
+      - name: Close what this deploy settles
+        if: success() && startsWith(steps.vps.outputs.text, 'đang chạy trên')
+        run: |
+          # Not the issue of a newer run: a version can go green after the one that replaced it was rolled back.
+          gh issue list --app github-actions --state open --limit 50 --json number,title,body --jq '.[] | select(.title | startswith("[deploy] ")) | select([.body | scan("/runs/([0-9]+)/")[0] | tonumber][0] <= (env.GITHUB_RUN_ID | tonumber)) | .number' |
+            while read -r number; do gh issue close "$number"; done

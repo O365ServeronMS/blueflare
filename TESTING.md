@@ -22,7 +22,7 @@ agent runs it and reports only failures.
 | `coverage` | [ratchet](#coverage-ratchet) on `backend` and `frontend` | always (skips a side with no fresh summary) |
 | `compose` | `docker compose … -f infra/compose.yml config --quiet` with `backend/.env.example` | `infra/` or `.env.example` changed |
 | `shell` | `bash -n` on `scripts/`, `scripts/lib/`, `infra/scripts/`, `infra/backup/` | a shell script changed |
-| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, rollback rev helpers, n8n import on deploy/rollback and `apply-env.sh` (fake docker), n8n workflow = phase list, verify summary, coverage ratchet | `scripts/`, `infra/scripts/`, the n8n workflows, `compose.yml`, `.env.example` or `workerPhases.js` changed |
+| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, deploy, rollback and automatic deploy (the real scripts with fake docker, curl and gh: `scripts/lib/deploy-sandbox.mjs`), rollback rev helpers, n8n import on deploy/rollback and `apply-env.sh` (fake docker), n8n workflow = phase list, verify summary, coverage ratchet | `scripts/`, `infra/scripts/`, the n8n workflows, `compose.yml`, `.env.example` or `workerPhases.js` changed |
 | `env-keys` / `env-stray` | live `.env.example` keys exist in the stack `.env` / warning for undocumented stack keys | `.env.example` changed / always; not `--ci` |
 | `docs` | warning: broken links/anchors, CLAUDE.md over budget, doc missing from the map | a `.md` changed |
 | `worker-cycle` / `cycle-cov` / `e2e` | real `worker.js` against fake providers, under c8 / ratchet on `worker-cycle` / `scripts/e2e.sh` | `--full`/`--full-only`, CI |
@@ -50,7 +50,7 @@ Other commands:
 | Worker cycle | `backend/test/worker-cycle-*.test.js` | `--full`, CI | the real `node src/worker.js` against fake NguonC/KKPhim: import, skip-unchanged, invalidation, provider failures, stale sources, SIGTERM, prewarm, identity collisions, a cycle driven over the control server (n8n mode) |
 | Frontend unit/component | `frontend/{lib,src,components}/**/*.test.{ts,tsx}` | fast tier, CI | store/sync, balancer (`cluster.mjs` run for real), route handlers, page props, error retry, image fallback, interactive components (jsdom) |
 | Browser E2E + UI | `frontend/e2e/*.spec.ts`, `scripts/e2e.sh` | `--full`, CI | full journeys in Chrome against a local stack, layout geometry, screenshots, critical a11y |
-| Production | `prod-tester` agent, `verify.sh` smoke; `prod-stress-tester` (`scripts/stress/stress-run.sh`) only on request | after deploy / always | the live stack, read-only |
+| Production | `scripts/prod-check.mjs` ([before and after every deploy](backend/OPERATIONS.md#production-check)), `prod-tester` agent, `verify.sh` smoke; `prod-stress-tester` (`scripts/stress/stress-run.sh`) only on request | after deploy / always | the live stack, read-only |
 
 ## Rules every test follows
 
@@ -133,8 +133,9 @@ Docker for the throwaway services and the Playwright container.
 | `fast-tier` | `scripts/verify.sh --ci` |
 | `full-tier` | `scripts/verify.sh --ci --full-only`: worker-cycle (with its coverage side) and E2E |
 
-- It is the deploy gate: `scripts/deploy.sh` waits for the run of the exact commit it ships
-  ([OPERATIONS.md](backend/OPERATIONS.md#deploy-and-rollback)). So each `main` commit is its own
+- It is the deploy gate: a green run of a push to `main` starts `.github/workflows/deploy.yml`, which has the VPS
+  deploy that commit ([OPERATIONS.md](backend/OPERATIONS.md#automatic-deploy)), and `scripts/deploy.sh` waits for the
+  run of the exact commit it ships. A pull request or a run by hand deploys nothing. So each `main` commit is its own
   concurrency group and no later push cancels it; a run by hand of the same commit can replace one still
   pending, and the gate then fails closed on it. A pull request cancels its own older run.
 - E2E runs here, not on the VPS: it is faster on GitHub, and on the VPS it took about 1 GB of
@@ -144,10 +145,11 @@ Docker for the throwaway services and the Playwright container.
   so a step that hits its timeout still shows the check it stopped in. A failed job uploads
   `fast-tier-logs` / `full-tier-logs` (verify logs; for E2E also traces, screenshot diffs and stack
   logs), kept 14 days. Mail on failure is GitHub's own setting (Settings > Notifications > Actions).
-- A flaky failure: `gh run rerun <id> --failed`, then deploy again. Image pulls retry three times
+- A flaky failure: `gh run rerun <id> --failed`; once green, the commit deploys like any other. Image pulls retry three times
   (`scripts/lib/pull-image.sh`, `backend/testkit/stack.js`).
 - Rules: no secrets, no `pull_request_target`, no self-hosted runner (a fork's pull request would run code
   on the production host), `permissions: contents: read`, checkout with `persist-credentials: false`.
+  `deploy.yml` checks nothing out, uses no action and has only `statuses: read` and `issues: write`.
   GitHub-owned actions stay on their major tag; any other action is pinned to a full commit SHA with a
   version comment.
 - Security scanning is set in the repository settings, not a workflow: CodeQL default setup (JS/TS,

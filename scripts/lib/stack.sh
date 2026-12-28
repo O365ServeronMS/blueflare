@@ -8,25 +8,41 @@ STACK_DIR=${BLUEFLARE_STACK_DIR:-/opt/stacks/blueflare}
 # rev / prev_rev / services / at of the code that is running. Written only after
 # a deploy or rollback passes its health gate, so it always names healthy code.
 STATE_FILE=$STACK_DIR/.last-deploy
+# compose.yml falls back to /home/ubuntu/blueflare: always build the checkout this script runs from.
+export BLUEFLARE_SRC=$ROOT
+# Written by every rollback, with the rev it took off: the next deploy needs a person (scripts/autodeploy.sh).
+# A deploy that passes removes it.
+HOLD_FILE=$STACK_DIR/.deploy-hold
+# The last compose.yml that passed a gate, while a newer one is in the stack and has not. It goes back when a
+# deploy fails; left behind by a deploy that was cut off, it tells the next one that compose.yml is still owed.
+COMPOSE_PREV=$STACK_DIR/.compose.prev.yml
 # Services with a build: section; the others run pinned upstream images.
 BUILT_SERVICES=(frontend api worker backup)
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { printf 'ABORT: %s\n' "$*" >&2; exit 1; }
+# later: nothing was changed and the cause passes by itself; autodeploy.sh tries again on 75.
+later() { printf 'ABORT: %s\n' "$*" >&2; exit 75; }
+# deploy_lock: one deploy or rollback at a time. A child that may outlive the script must not inherit fd 7.
+deploy_lock() {
+  [[ -z ${BLUEFLARE_DEPLOY_LOCKED:-} ]] || return 0   # the caller holds it
+  exec 7>"$STACK_DIR/.deploy.lock"
+  flock -n 7 || later "another deploy or rollback is running"
+}
 compose() { (cd "$STACK_DIR" && docker compose "$@"); }
 http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$@" || true; }
-# Empty output, not a failure, for a missing image: callers run under pipefail.
+# Empty output, not a failure, for a missing image: callers run under pipefail. run_id <service>: of the
+# image its container runs.
 img_id() { docker image inspect --format '{{.Id}}' "$1" 2>/dev/null | cut -c8-19 || true; }
+run_id() { docker inspect --format '{{.Image}}' "blueflare-$1" 2>/dev/null | cut -c8-19 || true; }
 
 # img_rev <image> — the git rev the image was built from: its OCI revision label, which
 # deploy.sh sets through the BLUEFLARE_REV build arg. Empty for a missing image or one built
-# before the label existed (it read "unknown").
-img_rev() {
-  local r
-  r=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$1" 2>/dev/null || true)
-  if [[ $r =~ ^[0-9a-f]{40}$ ]]; then printf '%s\n' "$r"; fi
-  return 0
-}
+# before the label existed (it read "unknown"). run_rev <service> — the same of the image its
+# container runs; the container has a copy of the label.
+REV_LABEL='{{index .Config.Labels "org.opencontainers.image.revision"}}'
+img_rev() { docker image inspect --format "$REV_LABEL" "$1" 2>/dev/null | grep -xE '[0-9a-f]{40}' || true; }
+run_rev() { docker inspect --format "$REV_LABEL" "blueflare-$1" 2>/dev/null | grep -xE '[0-9a-f]{40}' || true; }
 
 # oldest_rev <rev...> — the rev all the others descend from, so a diff from it covers every one.
 # Empty when a rev is empty or unknown to the repo at $ROOT, or two of them are on diverged lines.
@@ -50,10 +66,13 @@ is_built_service() {
   return 1
 }
 
-state_get() {
-  [[ -r $STATE_FILE ]] || return 0
-  sed -n "s/^$1=//p" "$STATE_FILE" | tail -n 1
+# key_get <file> <key>: the last value of a key=value file; empty when the file or the key is missing.
+key_get() {
+  [[ -r $1 ]] || return 0
+  sed -n "s/^$2=//p" "$1" | tail -n 1
 }
+state_get() { key_get "$STATE_FILE" "$1"; }
+hold() { printf 'rev=%s\n' "$1" >"$HOLD_FILE"; }
 
 # state_write <rev> <prev_rev> <services...>
 state_write() {
@@ -84,15 +103,29 @@ wait_healthy() {
   return 1
 }
 
+# page_has <url> <text>
+page_has() {
+  local body
+  body=$(curl -s --max-time 15 "$1" || true)
+  if [[ $body == *"$2"* ]]; then log "  $1 -> has $2"; else log "  $1 -> WITHOUT $2 (${#body} bytes)"; return 1; fi
+}
+
+# prod_check <file>: scripts/prod-check.mjs, the whole read-only check of the live site, into <file>.
+# prod_failing [before] <after>: the public names of the checks that fail in <after>, without those that failed before.
+prod_check() { node "$ROOT/scripts/prod-check.mjs" --out "$1"; }
+prod_failing() { node "$ROOT/scripts/prod-check.mjs" --failing "$@"; }
+
 # smoke — the probes from scripts/verify.sh plus the API and the public origin.
 # Retries because a freshly started Next server renders its first list cold.
 smoke() {
   local attempt p code bad slug person
   for attempt in 1 2 3; do
     bad=0
-    for p in /healthz "/list/phim-le?page=2" "/list/phim-le?page=3"; do
-      code=$(http_code "http://127.0.0.1:3100$p"); [[ $code == 200 ]] || bad=1
-      log "  :3100$p -> $code"
+    code=$(http_code http://127.0.0.1:3100/healthz); [[ $code == 200 ]] || bad=1
+    log "  :3100/healthz -> $code"
+    # Next answers 200 for notFound() and error.tsx too, so a page must hold what it is for.
+    for p in / "/list/phim-le?page=2" "/list/phim-le?page=3"; do
+      page_has "http://127.0.0.1:3100$p" 'href="/movie/' || bad=1
     done
     code=$(http_code -X POST http://127.0.0.1:3100/api/internal/revalidate); [[ $code =~ ^(401|403|404)$ ]] || bad=1
     log "  unauthenticated POST revalidate -> $code (want 401/403/404)"
@@ -107,14 +140,12 @@ smoke() {
     else
       code=$(http_code "http://127.0.0.1:3200/api/movie/$slug"); [[ $code == 200 ]] || bad=1
       log "  :3200/api/movie/$slug -> $code"
-      code=$(http_code "http://127.0.0.1:3100/movie/$slug"); [[ $code == 200 ]] || bad=1
-      log "  :3100/movie/$slug -> $code"
+      page_has "http://127.0.0.1:3100/movie/$slug" '<h1' || bad=1
       # Only a real person slug reaches listPersonMovies; an invented one 404s at the
       # lookup. Absent until the worker's first credits pass has run.
       person=$(curl -s --max-time 15 "http://127.0.0.1:3200/api/movie/$slug" | jq -r '.movie.people.cast[0].slug // empty' || true)
       if [[ -n $person ]]; then
-        code=$(http_code "http://127.0.0.1:3100/person/$person"); [[ $code == 200 ]] || bad=1
-        log "  :3100/person/$person -> $code"
+        page_has "http://127.0.0.1:3100/person/$person" '<h1' || bad=1
       else
         log "  :3100/person skipped: $slug has no credits yet"
       fi
@@ -137,21 +168,22 @@ cf_purge_reminder() {
   return 0
 }
 
-# rollback_image <service> — the image a deploy that replaces the service must be able to go back to.
+# rollback_image <service> — the id of the image a deploy that replaces the service must be able to go back to.
 # The one its container runs, not :latest: a deploy cut off after its build left :latest on code that
 # never passed a gate. An image of a rev that $STATE_FILE does not vouch for (the container of a deploy
-# cut off after its recreate) is passed over for :latest, then for the :prev that deploy kept. Empty
-# when the service has no image yet.
+# cut off after its recreate), or that the last rollback took off, is passed over for :latest, then for the
+# :prev that deploy kept. Empty when the service has no image yet.
 rollback_image() {
-  local svc=$1 rev prev image label first=
-  rev=$(state_get rev) prev=$(state_get prev_rev)
+  local svc=$1 rev prev held image label first=
+  rev=$(state_get rev) prev=$(state_get prev_rev) held=$(key_get "$HOLD_FILE" rev)
+  if [[ $held == "$rev" ]]; then held=; fi   # still the recorded one: its rollback has not come to an end
   for image in "$(docker inspect --format '{{.Image}}' "blueflare-$svc" 2>/dev/null || true)" \
                "blueflare-$svc:latest" "blueflare-$svc:prev"; do
-    if [[ -z $image || -z $(img_id "$image") ]]; then continue; fi
+    image=$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null) || continue
     first=${first:-$image}
     label=$(img_rev "$image")
     # No label (an image from before it existed) or no recorded rev: nothing to judge by.
-    if [[ -z $label || -z $rev || -n $(rev_within "$label" "$rev" "$prev") ]]; then
+    if [[ -z $label || -z $rev || ( $label != "$held" && -n $(rev_within "$label" "$rev" "$prev") ) ]]; then
       printf '%s\n' "$image"
       return 0
     fi
@@ -168,22 +200,31 @@ rev_within() {
   done
 }
 
-# swap_images <service...> — exchange :latest and :prev, so a second call undoes
-# the first. A service with no :prev (its first build, e.g. a service new in
-# compose.yml) has nothing to go back to: it is left on :latest with a warning,
-# so the others still roll back.
-swap_images() {
-  local s swap=()
+# same_code <service> <rev> <rev>: is its image built from the same files at both? No when a rev is unknown here.
+same_code() {
+  local paths
+  case $1 in
+    frontend) paths=(frontend) ;;
+    backup) paths=(infra/backup) ;;
+    *) paths=(backend/src backend/migrations backend/package.json backend/package-lock.json backend/Dockerfile backend/.dockerignore) ;;
+  esac
+  git -C "$ROOT" diff --quiet --no-renames "$2" "$3" -- "${paths[@]}" 2>/dev/null
+}
+
+# undo_images <service...>: :latest goes back to :prev. What it was stays as :undone, not as :prev: rolling back
+# once more must not bring the version back that was just taken off (rollback.sh --to undone does). A service with
+# no :prev (its first build, e.g. a service new in compose.yml) has nothing to go back to: it is left on :latest
+# with a warning, so the others still roll back.
+undo_images() {
+  local s prev
   for s in "$@"; do
-    if docker image inspect "blueflare-$s:prev" >/dev/null 2>&1; then swap+=("$s")
-    else log "  $s: no blueflare-$s:prev image (first build); left on :latest"; fi
-  done
-  for s in ${swap[@]+"${swap[@]}"}; do
-    docker tag "blueflare-$s:latest" "blueflare-$s:swap"
-    docker tag "blueflare-$s:prev" "blueflare-$s:latest"
-    docker tag "blueflare-$s:swap" "blueflare-$s:prev"
-    docker rmi "blueflare-$s:swap" >/dev/null
-    log "  $s: :latest is now $(img_id "blueflare-$s:latest")"
+    prev=$(img_id "blueflare-$s:prev")
+    if [[ -z $prev ]]; then log "  $s: no blueflare-$s:prev image (first build); left on :latest"; continue; fi
+    if [[ $(img_id "blueflare-$s:latest") != "$prev" ]]; then   # else a rollback that was cut off has been here
+      docker tag "blueflare-$s:latest" "blueflare-$s:undone"
+      docker tag "blueflare-$s:prev" "blueflare-$s:latest"
+    fi
+    log "  $s: :latest is now $prev"
   done
 }
 
@@ -193,7 +234,7 @@ swap_images() {
 recreate() {
   local s stale=()
   for s in "$@"; do
-    [[ $(docker inspect --format '{{.Image}}' "blueflare-$s" 2>/dev/null | cut -c8-19) == "$(img_id "blueflare-$s:latest")" ]] || stale+=("$s")
+    [[ $(run_id "$s") == "$(img_id "blueflare-$s:latest")" ]] || stale+=("$s")
   done
   if (( ${#stale[@]} == 0 )); then log "  already on their current images: $*"; return 0; fi
   compose up -d --no-build --no-deps --force-recreate "${stale[@]}"

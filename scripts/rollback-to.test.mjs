@@ -1,9 +1,10 @@
 // scripts/rollback.sh --to <release tag>: the real script against a fake docker that keeps image tags and
-// containers as files, so each case can say exactly which image every tag names afterwards.
+// containers as files, so each case can say exactly which image every tag names afterwards. An image without
+// a tag is gone, as on the VPS.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +13,7 @@ const ROLLBACK = path.join(path.dirname(fileURLToPath(import.meta.url)), 'rollba
 const SERVICES = ['frontend', 'api', 'worker', 'backup'];
 const FAKE_DOCKER = `#!/usr/bin/env bash
 last=\${!#}
-image() { if [[ $1 == sha256:* ]]; then echo "\${1#sha256:}"; else cat "$FAKE/tags/$1" 2>/dev/null; fi; }
+image() { if [[ $1 == sha256:* ]]; then grep -qF "\${1#sha256:}" "$FAKE"/tags/* && echo "\${1#sha256:}"; else cat "$FAKE/tags/$1" 2>/dev/null; fi; }
 case "$1 $2" in
   "image inspect")
     id=$(image "$last") || exit 1
@@ -33,7 +34,7 @@ case "$1 $2" in
 esac
 `;
 const FAKE_CURL = `#!/usr/bin/env bash
-case "$*" in *revalidate*) printf 401 ;; *http_code*) printf 200 ;; */api/list*) echo '{"data":{"items":[{"slug":"x"}]}}' ;; *) echo '{"movie":{}}' ;; esac
+case "$*" in *revalidate*) printf 401 ;; *http_code*) printf 200 ;; */api/list*) echo '{"data":{"items":[{"slug":"x"}]}}' ;; *127.0.0.1:3100*) echo '<h1>x</h1><a href="/movie/x">' ;; *) echo '{"movie":{}}' ;; esac
 `;
 
 let work;
@@ -76,9 +77,16 @@ test('--to moves all four services to the release, keeps what ran as :prev, and 
     assert.equal(read('containers')['blueflare-' + service], id(service, 'v5'));
   }
   assert.match(readFileSync(at('.last-deploy'), 'utf8'), /^services=frontend api worker backup$/m);
+  const all = (name) => { for (const service of SERVICES) assert.equal(read('containers')['blueflare-' + service], id(service, name)); };
   const back = run();
   assert.equal(back.status, 0, back.out);
-  for (const service of SERVICES) assert.equal(read('containers')['blueflare-' + service], id(service, 'new'));
+  all('new');
+  // Once more brings nothing back; what was taken off is one command away.
+  const again = run();
+  assert.deepEqual([again.status, /nothing to do/.test(again.out)], [0, true], again.out);
+  all('new');
+  assert.equal(run('--to', 'undone').status, 0);
+  all('v5');
 });
 
 test('--to changes nothing when one service has no image of that release', () => {
@@ -109,9 +117,11 @@ test('--to leaves a service that already runs the release alone, its :prev inclu
   assert.equal(image('api', 'latest'), id('api', 'v5'));
   assert.equal(image('worker', 'latest'), id('worker', 'new'), 'not named');
   assert.doesNotMatch(r.out, /ACTION \(by hand\)/, 'the frontend did not move: nothing to purge');
+  rmSync(at('.deploy-hold'));
   const again = run('--to', 'v5.0.0', 'api');
   assert.equal(again.status, 0);
   assert.match(again.out, /nothing to do/);
+  assert.ok(!existsSync(at('.deploy-hold')), 'nothing was taken off: the next deploy needs nobody');
   assert.equal(image('api', 'prev'), id('api', 'new'));
 });
 
@@ -149,6 +159,7 @@ test('--to run again finishes what was cut off, at any step, and still goes back
 
 test('--to keeps the image that ran as :prev, not a :latest that was built and never started', () => {
   setTag('api', 'latest', 'unborn');
+  setTag('api', 'running', 'new'); // deploy.sh holds it during a build
   assert.equal(run('--to', 'v5.0.0', 'api').status, 0);
   assert.equal(image('api', 'prev'), id('api', 'new'));
 });

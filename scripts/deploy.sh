@@ -3,17 +3,24 @@
 # change touches, recreate them, wait for health, smoke-test, and put the
 # previous images back if that gate fails.
 #
-#   scripts/deploy.sh [--dry-run] [--force] [--skip-ci] [--skip-tests] [--no-rollback] [service...|all]
+#   scripts/deploy.sh [flags] [service...|all]
 #
-# With no service names, they come from `git diff <deployed rev>..HEAD`, the
-# rev recorded in $STACK_DIR/.last-deploy. The first deploy has no record, so
-# name the services (`all` = every built service).
+# With no service names, they are the ones whose container runs other code than
+# HEAD has for them (the rev label of its image, else the rev recorded in
+# $STACK_DIR/.last-deploy), or not its :latest image. The first deploy has no
+# record, so name the services (`all` = every built service).
 #
 #   --dry-run      print the plan, every check and the sync preview; change nothing
 #   --force        deploy despite CPU steal, low RAM, or an already-unhealthy API
+#   --fix          deploy although api/health is not 200: this deploy is the fix
 #   --skip-ci      do not wait for the GitHub CI result of HEAD; run node --test / vitest here instead
 #   --skip-tests   skip node --test / vitest (the image build still runs next build)
+#   --no-check     skip the production check before and after (scripts/prod-check.mjs); the smoke test stays
 #   --no-rollback  leave the new containers running when the health gate fails
+#   --allow-older  deploy a HEAD that does not contain the live rev
+#
+# Exit status: 0 deployed; 75 nothing changed and the cause passes by itself; 10 failed and rolled back, the
+# old version is fine; 11 failed and the site still is not; 1 any other stop (see the ABORT line).
 #
 # n8n (scripts/lib/n8n.sh) comes last, once the worker it drives is healthy: its container, then the
 # import and publish of its workflows. It is no part of the health gate: a failure there fails the script
@@ -25,11 +32,14 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/stack.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/ci-gate.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/n8n.sh"
 
-dry=0 force=0 ci=1 tests=1 rollback=1 services=()
+older=0 prod=1 fix=0 dry=0 force=0 ci=1 tests=1 rollback=1 services=()
 for a in "$@"; do
   case $a in
     --dry-run) dry=1 ;;
     --force) force=1 ;;
+    --fix) fix=1 ;;
+    --allow-older) older=1 ;;
+    --no-check) prod=0 ;;
     --skip-ci) ci=0 ;;
     --skip-tests) tests=0 ;;
     --no-rollback) rollback=0 ;;
@@ -40,10 +50,11 @@ for a in "$@"; do
 done
 
 # In a dry run every failed check is reported and the preview continues.
-gate() { if (( dry )); then printf 'WOULD ABORT: %s\n' "$1"; else die "$1"; fi; }
+gate() { if (( dry )); then printf 'WOULD ABORT: %s\n' "$1"; else ${2:-die} "$1"; fi; }
 has() { [[ " ${services[*]} " == *" $1 "* ]]; }
 
 cd "$ROOT"
+(( dry )) || deploy_lock
 
 # 1. The images are built from this working tree, so it must be exactly a
 #    pushed commit — anything else ships code nobody can find in git.
@@ -52,34 +63,42 @@ cd "$ROOT"
   || gate "uncommitted changes would be baked into the image; commit them first"
 untracked=$(git ls-files -o --exclude-standard -- frontend backend/src backend/migrations infra)
 [[ -z $untracked ]] || gate "untracked files inside the build context: $(tr '\n' ' ' <<<"$untracked")"
-git fetch -q origin main || gate "git fetch origin main failed"
+timeout --foreground 120 git fetch -q origin main 7>&- || gate "git fetch origin main failed" later   # its gc may outlive us
 git merge-base --is-ancestor HEAD origin/main || gate "HEAD $(git rev-parse --short HEAD) is not on origin/main; push first"
 rev=$(git rev-parse HEAD)
 prev_rev=$(state_get rev)
 n8n_before=$(n8n_container_id)
+if [[ -n $prev_rev && $prev_rev != "$rev" ]] && (( ! older )) && git cat-file -e "$prev_rev^{commit}" 2>/dev/null \
+   && ! git merge-base --is-ancestor "$prev_rev" "$rev"; then
+  gate "HEAD ${rev:0:7} does not contain the live rev ${prev_rev:0:7}: this would take production back. git pull first (scripts/rollback.sh goes back; --allow-older deploys it anyway)"
+fi
 
 # 2. What changed since the running rev.
-changed=
+compose_changed=0
+[[ ! -e $COMPOSE_PREV ]] && diff -q infra/compose.yml "$STACK_DIR/compose.yml" >/dev/null 2>&1 || compose_changed=1
+changed= known=0
 if [[ -n $prev_rev ]] && git cat-file -e "$prev_rev^{commit}" 2>/dev/null; then
-  changed=$(git diff --name-only "$prev_rev" "$rev")
+  known=1
+  changed=$(git diff --no-renames --name-only "$prev_rev" "$rev")   # a file that moved changes both places
 fi
 if (( ${#services[@]} == 0 )); then
   [[ -n $prev_rev ]] || die "no $STATE_FILE yet: name the services, e.g. scripts/deploy.sh all"
-  [[ -n $changed || $prev_rev == "$rev" ]] || die "recorded rev $prev_rev is unknown to this repo; name the services"
-  if [[ $prev_rev == "$rev" ]]; then
+  (( known )) || die "recorded rev $prev_rev is unknown to this repo; name the services"   # no change at all is a revert
+  # What each container really runs decides, not the record alone: a deploy or a rollback that was cut off leaves them
+  # apart, and then code nobody has checked would be called live. An image without a rev label: the recorded rev.
+  for s in "${BUILT_SERVICES[@]}"; do
+    r=$(run_rev "$s")
+    if [[ -n $r && -z $(rev_within "$r" "$prev_rev") ]]; then log "$s runs ${r:0:7}, which no deploy recorded: replacing it"; services+=("$s")
+    elif ! same_code "$s" "${r:-$prev_rev}" "$rev"; then services+=("$s")
+    elif [[ $(run_id "$s") != "$(img_id "blueflare-$s:latest")" ]]; then   # the next compose up would start whatever that is
+      log "$s does not run its :latest image, a deploy or rollback was cut off: building it again"; services+=("$s")
+    fi
+  done
+  if [[ $prev_rev == "$rev" ]] && (( ${#services[@]} == 0 && ! compose_changed )); then   # a rollback of images leaves compose.yml
     if ! n8n_up_needed && ! n8n_pending "$n8n_before"; then log "HEAD ${rev:0:7} is already deployed"; exit 0; fi
     log "HEAD ${rev:0:7} is already deployed, its n8n part is not: finishing that"
   fi
-  if grep -Eq '^frontend/' <<<"$changed"; then
-    services+=(frontend)
-  fi
-  if grep -Eq '^backend/(src/|migrations/|package(-lock)?\.json$|Dockerfile$|\.dockerignore$)' <<<"$changed"; then
-    services+=(api worker)
-  fi
-  if grep -q '^infra/backup/' <<<"$changed"; then services+=(backup); fi
 fi
-compose_changed=0
-diff -q infra/compose.yml "$STACK_DIR/compose.yml" >/dev/null 2>&1 || compose_changed=1
 n8n_up=$compose_changed
 if n8n_up_needed; then n8n_up=1; fi
 # `compose up --no-build` below cannot start a service whose image was never built
@@ -110,7 +129,10 @@ if (( ci )); then
     log "$CI_GATE_MSG"
     ci_passed=1
   else
-    gate "$CI_GATE_MSG"
+    case $CI_GATE_MSG in
+      "cannot read"*|"CI still"*) gate "$CI_GATE_MSG" later ;;   # GitHub's trouble, not a red CI
+      *) gate "$CI_GATE_MSG" ;;
+    esac
   fi
 else
   log "WARNING --skip-ci: deploying ${rev:0:7} without its CI result; the local tests run instead"
@@ -133,13 +155,13 @@ if (( ${#services[@]} || compose_changed || n8n_up )); then
   steal=$(( total > 0 ? 100 * (st2 - st1) / total : 0 ))
   log "host: MemAvailable ${mem_avail} MiB (need ${need}), CPU steal ${steal}% over 3s"
   if (( (mem_avail < need || steal > 40) && ! force )); then
-    gate "host under pressure; wait, or rerun with --force"
+    gate "host under pressure; wait, or rerun with --force" later
   fi
 
   # 5. The gate below cannot tell a bad deploy from a fault that was already there.
   code=$(http_code http://127.0.0.1:3200/api/health)
-  if [[ $code != 200 ]] && (( ! force )); then
-    gate "api/health is already $code before deploying; run the prod-health skill first, or --force if this deploy is the fix"
+  if [[ $code != 200 ]] && (( ! force && ! fix )); then
+    gate "api/health is already $code (prod-health skill). If this deploy is the fix: --fix, on GitHub Run workflow" later
   fi
 fi
 
@@ -184,14 +206,23 @@ if (( compose_changed )); then
     || die "infra/compose.yml does not validate"
 fi
 
+# 6b. What already fails is not this deploy's fault: only a check that gets worse rolls back.
+before=$STACK_DIR/.check-before.json after=$STACK_DIR/.check-after.json
+if (( prod && (${#services[@]} || compose_changed) )); then
+  log "production check, before"
+  prod_check "$before" || later "the production check could not run"
+fi
+
 # 7. Stack files first, so the build and the recreate read the new compose.yml. The n8n image even
 #    before that, by the repo's compose.yml and the stack's .env: when the registry fails, the stack is
 #    as it was and the next deploy still sees the change.
 if (( n8n_up )); then
   compose --project-directory "$STACK_DIR" -f "$ROOT/infra/compose.yml" pull --quiet --policy missing n8n \
-    || die "pulling the n8n image failed; nothing was changed"
+    || later "pulling the n8n image failed; nothing was changed"
   touch "$N8N_RECONCILE_FILE"
 fi
+if (( compose_changed )) && [[ ! -e $COMPOSE_PREV && -e $STACK_DIR/compose.yml ]]; then cp -p "$STACK_DIR/compose.yml" "$COMPOSE_PREV"; fi
+compose_back() { if [[ -e $COMPOSE_PREV ]]; then mv -f "$COMPOSE_PREV" "$STACK_DIR/compose.yml"; fi; }
 sync_out=$(infra/scripts/sync-stack.sh)
 log "synced $(grep -c '^synced:' <<<"$sync_out") stack files"
 
@@ -221,8 +252,11 @@ sync_n8n() {
 
 # Finishing the n8n part of a rev that is already recorded must not replace what rollback.sh reads there.
 record_deploy() {
+  rm -f "$COMPOSE_PREV"
   if (( ${#services[@]} == 0 )) && [[ $prev_rev == "$rev" ]]; then return 0; fi
   state_write "$rev" "$prev_rev" ${services[@]+"${services[@]}"}
+  rm -f "$HOLD_FILE"
+  for s in "${BUILT_SERVICES[@]}"; do docker rmi "blueflare-$s:undone" >/dev/null 2>&1 || true; done   # what a rollback before this took off
 }
 
 if (( ${#services[@]} == 0 && ! compose_changed )); then
@@ -232,15 +266,24 @@ if (( ${#services[@]} == 0 && ! compose_changed )); then
   exit 0
 fi
 
-# 8. Build while the old containers keep serving. :prev is the rollback target.
+# 8. Build while the old containers keep serving. What they run is held as :running (an image without a tag is gone,
+#    even while a container runs it) and becomes :prev, the rollback target, only once the build is done. A build
+#    that fails, or half of it, puts :latest back and leaves :prev as it was.
 if (( ${#services[@]} )); then
+  tag=prev
   for s in "${services[@]}"; do
-    back=$(rollback_image "$s")
-    if [[ -n $back ]]; then docker tag "$back" "blueflare-$s:prev"; fi
+    image=$(rollback_image "$s")
+    if [[ -n $image ]]; then docker tag "$image" "blueflare-$s:running"; fi
   done
   log "building ${services[*]}"
   # BLUEFLARE_REV becomes each image's org.opencontainers.image.revision label (rollback.sh reads it).
-  compose build --build-arg BLUEFLARE_REV="$rev" "${services[@]}" || die "build failed; nothing was recreated"
+  compose build --build-arg BLUEFLARE_REV="$rev" "${services[@]}" || tag=latest
+  for s in "${services[@]}"; do
+    if [[ -z $(img_id "blueflare-$s:running") ]]; then continue; fi   # its first build
+    docker tag "blueflare-$s:running" "blueflare-$s:$tag"
+    docker rmi "blueflare-$s:running" >/dev/null || true
+  done
+  if [[ $tag == latest ]]; then compose_back; die "build failed; nothing was recreated"; fi
 fi
 
 # 9. Recreate. A compose.yml change may touch any service, so reconcile all (image-cache-init comes with
@@ -263,18 +306,40 @@ if (( ok )); then
   for s in "${check[@]}"; do wait_healthy "$s" || ok=0; done
 fi
 if (( ok )); then log "smoke"; smoke || ok=0; fi
+if (( ok && prod )); then
+  log "production check, after"
+  # It ran before the deploy, so a check that cannot run now counts against the new version.
+  if ! prod_check "$after" || ! worse=$(prod_failing "$before" "$after"); then worse="bộ kiểm production không chạy được"; fi
+  if [[ -n $worse ]]; then ok=0; echo "REGRESSED: $worse"
+  elif still=$(prod_failing "$after") && [[ -n $still ]]; then echo "STILL FAILING: $still"; fi
+fi
 
 if (( ! ok )); then
-  if (( rollback && ${#services[@]} )); then
-    log "health gate failed — putting ${services[*]} back on their previous images"
-    swap_images "${services[@]}"
-    recreate "${services[@]}" || log "recreate failed during the rollback: not every service is back on its previous image"
-    for s in "${services[@]}"; do wait_healthy "$s" || true; done
-    smoke || log "still failing after the rollback: the fault is not only this change (run the prod-health skill)"
-    (( compose_changed )) && log "compose.yml stays at the new version; revert that commit and deploy to undo it"
+  status=1
+  if (( rollback )); then
+    hold "$rev"
+    if (( ${#services[@]} )); then
+      log "health gate failed — putting ${services[*]} back on their previous images"
+      undo_images "${services[@]}"
+    fi
+    if (( compose_changed )); then
+      log "health gate failed — putting compose.yml back"
+      compose_back
+      compose up -d --no-build "${check[@]}" || log "compose up failed during the rollback"
+    fi
+    if (( ${#services[@]} )); then
+      recreate "${services[@]}" || log "recreate failed during the rollback: not every service is back on its previous image"
+    fi
+    for s in "${check[@]}"; do wait_healthy "$s" || true; done
+    status=10
+    if ! smoke || { (( prod )) && { ! prod_check "$after" || ! worse=$(prod_failing "$before" "$after") || [[ -n $worse ]]; }; }; then
+      status=11
+      log "still failing after the rollback: the fault is not only this change (run the prod-health skill)"
+    fi
     if has frontend; then cf_purge_reminder; fi
   fi
-  die "deploy of ${rev:0:7} failed its health gate; $STATE_FILE still names ${prev_rev:0:7}"
+  printf 'ABORT: deploy of %s failed its health gate; %s still names %s\n' "${rev:0:7}" "$STATE_FILE" "${prev_rev:0:7}" >&2
+  exit "$status"
 fi
 
 record_deploy

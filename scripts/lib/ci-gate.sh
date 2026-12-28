@@ -34,7 +34,7 @@ ci_latest_run() {
   # its databaseId and reports the newest attempt's status and conclusion. stderr goes to its own
   # file: a warning gh prints there must not corrupt the JSON on stdout.
   err=$(mktemp) || { CI_ERR="mktemp failed"; return 1; }
-  if ! json=$("$CI_GH" run list --workflow "$CI_WORKFLOW" --commit "$sha" --branch main --limit 20 \
+  if ! json=$(timeout --foreground 60 "$CI_GH" run list --workflow "$CI_WORKFLOW" --commit "$sha" --branch main --limit 20 \
       --json databaseId,status,conclusion,url,createdAt,headSha,event 2>"$err"); then
     CI_ERR="gh run list failed: $(tail -n 1 "$err")"
     rm -f "$err"
@@ -56,7 +56,7 @@ ci_latest_run() {
 # ci_failed_jobs <run-id>: names of the jobs that did not succeed, comma separated (best effort).
 ci_failed_jobs() {
   local json
-  json=$("$CI_GH" run view "$1" --json jobs 2>/dev/null) || return 0
+  json=$(timeout --foreground 60 "$CI_GH" run view "$1" --json jobs 2>/dev/null) || return 0
   jq -r '[.jobs[]? | select(.conclusion != "success" and .conclusion != "skipped") | .name] | join(", ")' \
     <<<"$json" 2>/dev/null || true
 }

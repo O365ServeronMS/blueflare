@@ -1,0 +1,12 @@
+# User unit of the VPS (backend/OPERATIONS.md "Deploy and rollback"). One tick of scripts/autodeploy.sh.
+[Unit]
+Description=FilmBluesia: deploy the commit GitHub asks for
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/ubuntu/blueflare-deploy
+ExecStart=/home/ubuntu/blueflare-deploy/scripts/autodeploy.sh
+# CI wait 15 min + build + open cycle 5 min + health gate, twice. No UMask here: images are built from this
+# checkout, and a 0600 source file has taken the site down (2026-12-18).
+TimeoutStartSec=90min
+NoNewPrivileges=yes

@@ -12,12 +12,22 @@ unless asked.
 | | Path | Holds |
 | --- | --- | --- |
 | Codebase | `/home/ubuntu/blueflare` | the git clone: the only source of Dockerfiles, code, migrations, `infra/compose.yml`, `infra/scripts/*` |
-| Runtime | `/opt/stacks/blueflare` (path chosen so Dockhand finds it) | `compose.yml`, `.env` (chmod 600, secrets, never in git), `deploy/`, `data/images/`, `backups/`, `.last-deploy` |
+| Automatic deploy | `/home/ubuntu/blueflare-deploy` | a second clone that only [`scripts/autodeploy.sh`](#automatic-deploy) uses |
+| Runtime | `/opt/stacks/blueflare` (path chosen so Dockhand finds it) | `compose.yml`, `.env` (chmod 600, secrets, never in git), `deploy/`, `data/images/`, `backups/`, and the state of the deploy scripts (next table) |
 
-- Compose builds from the codebase through `BLUEFLARE_SRC` (contexts `${BLUEFLARE_SRC}/backend` for
-  `api` and `worker`, `/frontend`, `/infra/backup`, each with its own `Dockerfile`). No registry:
-  images are built on this host (a registry only pays with a second host); GitHub CI only tests and
-  gates the deploy ([TESTING.md](../TESTING.md#ci)).
+| State file in the stack | Means |
+| --- | --- |
+| `.last-deploy` | rev, previous rev and services of the last deploy or rollback that passed its gate |
+| `.deploy-hold` | the last deploy was rolled back (or its end is unclear): the next automatic one needs a person |
+| `.deploy.lock` | lock file, always there; held only while a deploy or rollback runs |
+| `.compose.prev.yml` | the last `compose.yml` that passed a gate, while a newer one has not |
+| `.check-before.json`, `.check-after.json` | results of the last [production check](#production-check) |
+| `.n8n-reconcile`, `.n8n-workflows` | what [n8n](#n8n) still needs, what it last imported |
+
+- Compose builds from the codebase through `BLUEFLARE_SRC`, which the deploy scripts set to their own checkout
+  (contexts `${BLUEFLARE_SRC}/backend` for `api` and `worker`, `/frontend`, `/infra/backup`, each with its
+  own `Dockerfile`). No registry: images are built on this host (a registry only pays with a second host);
+  GitHub CI only tests and gates the deploy ([TESTING.md](../TESTING.md#ci)).
 - `infra/compose.yml`, `infra/scripts/*`, `infra/cloudflare/*.json` and `infra/n8n/workflows/*.json` are the
   source of truth;
   `infra/scripts/sync-stack.sh [--dry-run]` copies `compose.yml` and `backend/.env.example` to the stack
@@ -29,14 +39,25 @@ unless asked.
 
 ## Deploy and rollback
 
-- `scripts/deploy.sh [--dry-run] [--force] [--skip-ci] [--skip-tests] [--no-rollback] [svc...|all]`
-  (flags in the script header) ships only a clean, pushed `main`. It picks the changed services from
-  `git diff <.last-deploy>..HEAD`, waits for the CI gate, checks env keys, host pressure and
-  pre-health, syncs the stack, tags each running image `:prev`, builds, waits up to 5 min for an open n8n
-  cycle to end when the worker is replaced, recreates only what changed,
-  health-gates (containers + smoke x3) and rolls back by itself on failure. On success it writes
-  `.last-deploy`, then starts n8n if needed and imports and publishes its workflows ([n8n](#n8n)); n8n is
-  outside the health gate.
+A push to `main` deploys itself once its CI is green ([below](#automatic-deploy)); the scripts here are what it
+runs, and work by hand from `/home/ubuntu/blueflare` (`git pull` first: production may be ahead of it).
+
+- `scripts/deploy.sh [flags] [svc...|all]` (every flag in the script header) ships only a clean, pushed `main`
+  that contains the live rev (`--allow-older` ships an older one). It picks each service whose container runs other
+  code than HEAD has for it (the image's rev label, not only `.last-deploy`) or is not on its `:latest` image.
+  In order: CI gate, env keys, host pressure, API health (`--fix` when this deploy is the repair),
+  [production check](#production-check), stack sync, build, a wait of up to 5 min for an open n8n cycle to end when
+  the worker is replaced, recreate, health gate. On success it writes `.last-deploy`, then starts n8n if needed
+  and imports and publishes its workflows ([n8n](#n8n)); n8n is outside the health gate.
+- Health gate: containers healthy, smoke x3, then the production check again (`--no-check` skips both of its runs).
+  When it fails, the images and `compose.yml` go back and the gate runs again on the old version;
+  `--no-rollback` leaves the new one up. Migrations, the other synced stack files and data the new code
+  wrote stay.
+- `:prev` moves only when the build is done: a failed build leaves every image tag and `compose.yml` as they were.
+- Exit status: `0` deployed; `75` nothing changed and the cause passes by itself (another deploy, GitHub, host
+  pressure, an unhealthy API); `10` failed and rolled back, the old version is fine; `11` failed and the site is
+  still broken after the rollback; `1` any other stop, named in the `ABORT` line.
+- `.deploy.lock` lets one deploy or rollback run at a time, by hand or automatic; the second one exits `75`.
 - CI gate (`scripts/lib/ci-gate.sh`): the `ci.yml` run on GitHub for exactly HEAD must have concluded
   `success`. A run still going is polled every 20 s for up to 15 min; a failed or cancelled one aborts
   with its URL and failed jobs (`gh run rerun <id> --failed` for a flaky test). A commit pushed
@@ -44,19 +65,23 @@ unless asked.
   for up to 90 s to appear). Anything unreadable (gh missing or logged out, GitHub down) fails closed.
   Passing the gate replaces the local `node --test`/`vitest`; `--skip-ci` is for an emergency only (no
   gate, the local tests run instead).
-- `scripts/rollback.sh [--dry-run] [svc...]` swaps services back to `:prev` and runs deploy's health
-  gate (containers + smoke); it never waits for CI. It moves images only: migrations and synced stack
-  files stay. One exception: it unpublishes n8n workflows that do not match the worker's rev, even when the
-  gate fails ([n8n](#n8n)). A deploy that changed `infra/compose.yml` is undone by reverting the commit and deploying.
+- `scripts/rollback.sh [--dry-run] [svc...]` puts services back on `:prev` and runs the containers and smoke part
+  of the gate; it never waits for CI. What it takes off stays as `:undone`. A second run only finishes one that
+  was cut off, otherwise it does nothing; `--to undone` rolls forward again, until the next good deploy drops that tag.
+  It moves images only: migrations and synced stack files stay, so after a deploy that changed
+  `infra/compose.yml`, revert the commit and deploy. One exception: it unpublishes n8n workflows that do not match
+  the worker's rev, even when the gate fails ([n8n](#n8n)).
   It records in `.last-deploy` the rev read off the images' `org.opencontainers.image.revision` label
-  (deploy.sh builds with `BLUEFLARE_REV=<rev>`; the oldest when services differ), so it stays right
-  after a deploy that failed its gate; images built before the label fall back to `prev_rev`.
+  (deploy.sh builds with `BLUEFLARE_REV=<rev>`), so it stays right after a deploy that failed its gate; images
+  built before the label fall back to `prev_rev`.
 - `scripts/rollback.sh --to v5.0.0` goes back to a release: the images tagged `blueflare-<service>:v5.0.0`, all
   four services unless named. It checks every tag before it moves one; what ran becomes `:prev` (the older
   `:prev` is dropped), so a plain `rollback.sh` returns. Images from before migration 046 run on its schema, but
   their stale-source pass deletes without a log, a daily limit or the control titles: set
   `STALE_SOURCE_MODE=dry-run` while they run.
-- Both print an `ACTION (by hand)` line when `frontend` is involved: purge `phim.bluesia.net`
+- Every rollback, also the one inside `deploy.sh`, leaves `.deploy-hold`: the next automatic deploy
+  [needs a person](#what-needs-run-workflow). A good deploy removes it.
+- Both scripts print an `ACTION (by hand)` line when `frontend` is involved: purge `phim.bluesia.net`
   ([CLOUDFLARE.md](../infra/CLOUDFLARE.md#cache-boundaries)). Never replace them with a hand-run
   `docker compose up --build`; that skips every gate.
 - Every blueflare Dockerfile sets `LABEL dockhand.prune=false`: the host's Dockhand "prune all unused
@@ -67,6 +92,75 @@ unless asked.
   in both Dockerfiles together, and keep their runtime steps identical so the images share layers.
 - Migrations run when `api` or `worker` boots (one advisory lock serializes them), forward-only; the
   previous image must work on the new schema.
+
+### Production check
+
+`scripts/prod-check.mjs` reads the live site, directly and through Cloudflare: pages, API, images, JS/CSS files,
+code errors in the logs, container restarts, what must stay refused, and four pages in a real browser. No account,
+no write, no provider or model call. The browser part is skipped when memory is short or the Playwright image
+of `scripts/e2e.sh` is not on the host. A check fails only when it fails twice, 5 s apart, and rolls a deploy back
+only when it did not fail before it; one that did is printed as `STILL FAILING`. `deploy.sh` leaves both results
+in the stack (`.check-before.json`, `.check-after.json`).
+
+### Automatic deploy
+
+1. CI passes for a push to `main`. `.github/workflows/deploy.yml` starts and waits; it only names the commit and
+   cannot reach the VPS.
+2. `blueflare-autodeploy.timer` (systemd, user `ubuntu`) runs `scripts/autodeploy.sh` every minute from its own clone,
+   `/home/ubuntu/blueflare-deploy`. It finds the waiting run, checks that the commit is on `main` and contains the
+   live rev, and runs `deploy.sh` there. Of several waiting commits the newest that may go ships; the older ones
+   are in it.
+3. The answer goes back as the commit status `production`, and the `deploy` run turns green or red. Green means the
+   production check has run and nothing in it fails, also when there was nothing to build.
+
+- **First worker cycle**: when the worker was replaced, the run stays open until that worker has finished a cycle,
+  at most 40 min. A service of this deploy that restarts by itself, cycles that fail, or none finished in time
+  roll the images back, unless the worker was already in trouble before the deploy. `compose.yml` does not go back here;
+  when it was the only change, nothing does, and the answer says so. The next push waits for this; Run workflow for
+  other code does not. A deploy by hand has no such watch.
+- **Failure**: the run is red and an issue assigned to the owner, locked, says why; the next green deploy closes it. Both
+  are public, so a failed security check shows only as `bảo mật`. What was broken before the deploy and still
+  is, is red too, without a rollback. Trouble that passes by itself (exit `75`) is tried again for 20 min. A VPS that
+  does not answer turns the run red after 25 min.
+- **Applied by hand**: a deploy only ships `infra/cloudflare/`, `infra/systemd/` and
+  `infra/scripts/bootstrap-vps.sh` as files; the answer names the first one (`còn phải áp tay: …`). A new live env
+  key goes into the stack `.env` before the push, or the deploy stops.
+- **Logs**: `~/.local/state/blueflare-deploy/<run>.<attempt>.log`, the full output of one deploy, kept 30 days, with
+  its record next to it (same name without `.log`); the ticks are in
+  `journalctl --user -u blueflare-autodeploy.service`.
+- **Off**: on GitHub, Actions > deploy > `…` > Disable workflow. On the VPS,
+  `systemctl --user disable --now blueflare-autodeploy.timer`; with only the timer off, every green push still ends in
+  a red run. Deploys by hand work either way.
+
+#### What needs Run workflow
+
+Actions > deploy > Run workflow, branch `main`, ships the tip of `main` when its CI is green, also while the API is
+unhealthy (`--fix`). A push waits for it when:
+
+- the files changed since the live rev include one that an image rollback does not undo, or that belongs to the safety
+  net: `backend/migrations/`, `infra/` except `infra/cloudflare/`, `.github/`, `scripts/` except tests and
+  measuring tools, or anything outside `backend/` and `frontend/`. `*.md` never counts. The exact list is
+  `needs_person` in `scripts/autodeploy.sh`. Later pushes wait too, until that commit is live;
+- the last deploy was rolled back, by itself or by hand. A revert to exactly what runs goes by itself.
+
+This guards against accidents, not against someone who holds the GitHub account.
+
+#### First installation
+
+As `ubuntu`, with lingering on (`loginctl enable-linger ubuntu`), `gh` logged in as the repository owner (`deploy.yml`
+believes no other account) and one deploy by hand done, so that `.last-deploy` exists:
+
+    (umask 0002 && git clone https://github.com/O365ServeronMS/blueflare.git /home/ubuntu/blueflare-deploy)
+    touch /home/ubuntu/blueflare-deploy/.git/blueflare-autodeploy
+    mkdir -p ~/.config/systemd/user
+    cp /home/ubuntu/blueflare-deploy/infra/systemd/blueflare-autodeploy.* ~/.config/systemd/user/
+    systemctl --user daemon-reload
+    systemctl --user enable --now blueflare-autodeploy.timer
+
+- Images are built from this clone: a umask that makes source files 0600 breaks the containers.
+- Every deploy resets the clone to the commit it ships and deletes local files, so never work there. `autodeploy.sh`
+  refuses a checkout without the marker file.
+- Changed units are copied again by hand, then `daemon-reload`.
 
 ## Environment
 
@@ -148,6 +242,7 @@ calls stay in `src/ai`: no n8n AI nodes.
 3. Start PostgreSQL alone and restore:
    `pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists <dump>`.
 4. Start the rest; check `/api/health`, `/healthz`, one list and one detail page.
+5. Deploy once by hand, then turn [automatic deploy](#first-installation) back on.
 
 Skipping the restore is not a shortcut: the site comes up empty and the worker re-crawls for weeks,
 silently losing every title the providers have dropped since.

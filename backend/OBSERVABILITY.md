@@ -20,7 +20,7 @@ below is read-only. Never print the stack `.env`; give `docker inspect` a `--for
 | images missing / 404 | prewarm and sweep lines; `image_host_health` | [SYNC.md](SYNC.md#images) |
 | Valkey down, API slower or `/api/health` 503 | `/api/health` (`valkey`), `docker logs --since 15m blueflare-api \| grep '\[valkey\]'` | the API keeps answering from PostgreSQL (`x-blueflare-cache: POSTGRES`); restart Valkey only on request |
 | AI match or audit idle | `tmdb ai match loop: blocked`, `[ai] attempt` lines | [AI.md](AI.md#routing-and-fallback), `ai_quota_ledger` |
-| after a deploy | agent `prod-tester` (`quick`) | `scripts/rollback.sh` only on request |
+| after a deploy, or a red `deploy` run on GitHub | agent `prod-tester` (`quick`); an automatic deploy: `~/.local/state/blueflare-deploy/<run>.<attempt>.log`, `journalctl --user -u blueflare-autodeploy.service` | [what the answers mean](OPERATIONS.md#automatic-deploy); `scripts/rollback.sh` only on request |
 
 Causes seen before (check them first): host CPU steal from the hypervisor freezing the worker; RAM
 exhaustion from other sessions on the VPS; a provider CDN move leaving dead image links; a unique-index

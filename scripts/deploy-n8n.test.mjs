@@ -14,13 +14,14 @@ const WORKFLOW = 'infra/n8n/workflows/blueflare-sync-cycle.json';
 const IMPORT = 'import:workflow --input=/workflows/blueflare-sync-cycle.json';
 const PUBLISH = 'publish:workflow --id=blueflare-sync-cycle';
 
-// State files in $FAKE: n8n-id (the container exists), n8n-volume (its creation time), worker-mode, rev-latest / rev-prev /
-// rev-running-worker (labels of the worker images; build, tag and recreate move them), and the faults
-// worker-sick, n8n-sick, recreate-fails, pull-fails, n8n-up-fails, import-fails. cycle: what the worker answers
+// State files in $FAKE: n8n-id (the container exists), n8n-volume (its creation time), worker-mode, rev-<tag> and
+// rev-running-worker (a worker image is the rev it was built from; build, tag and recreate move them), and the faults
+// worker-sick, n8n-sick, recreate-fails (after as many as it holds), pull-fails, n8n-up-fails, import-fails. cycle: what the worker answers
 // about its open cycle, one line per question (a phase name; empty or no line: none open; `down`: no answer).
 const FAKE_DOCKER = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"$FAKE/calls"
 last=\${!#}
+worker_rev() { case $1 in sha256:*built) ;; sha256:*) grep -qsxF "\${1#sha256:}" "$FAKE"/rev-{latest,prev,running,undone} && echo "\${1#sha256:}" ;; blueflare-worker:*) cat "$FAKE/rev-\${1#*:}" 2>/dev/null ;; esac; }
 case "$1 $2" in
   "inspect --format")
     if [[ $last == blueflare-n8n ]]; then
@@ -30,20 +31,25 @@ case "$1 $2" in
     fi
     case $3 in
       '{{.State.Status}}'*) if [[ $last == blueflare-worker && -f $FAKE/worker-sick ]]; then echo running/unhealthy/0; else echo running/healthy/0; fi ;;
-      '{{.Image}}') echo "sha256:running-\${last#blueflare-}" ;;
+      '{{.Image}}') if [[ $last == blueflare-worker ]]; then echo "sha256:$(cat "$FAKE/rev-running-worker")"; else echo sha256:111111111111built; fi ;;
+      *revision*) if [[ $last == blueflare-worker ]]; then cat "$FAKE/rev-running-worker"; fi ;;
     esac ;;
   "volume inspect") echo "blueflare_n8n-data@$(cat "$FAKE/n8n-volume" 2>/dev/null)" ;;
   "image inspect")
+    rev=$(worker_rev "$last")
+    [[ -n $rev || $last == *built || ! $last =~ ^(blueflare-worker|sha256): ]] || exit 1
     case "$*" in
-      *revision*blueflare-worker:*|*revision*:running-worker) cat "$FAKE/rev-\${last#*:}" 2>/dev/null ;;
-      *revision*) ;;
-      *) echo sha256:111111111111built ;;
+      *revision*) echo "$rev" ;;
+      *) echo "sha256:\${rev:-111111111111built}" ;;
     esac ;;
-  "tag blueflare-worker:"*|"tag sha256:running-worker") cp "$FAKE/rev-\${2#*:}" "$FAKE/rev-\${3#*:}" 2>/dev/null ;;
+  "tag "*) if [[ $3 == blueflare-worker:* ]]; then rev=$(worker_rev "$2"); echo "$rev" >"$FAKE/rev-\${3#*:}"; fi ;;
+  "rmi blueflare-worker:"*) rm "$FAKE/rev-\${2#*:}" ;;
   "compose --project-directory") [[ ! -f $FAKE/pull-fails ]]; exit ;;
   "compose build") [[ " $* " == *" worker "* ]] && grep -oE '[0-9a-f]{40}' <<<"$*" >"$FAKE/rev-latest"; exit 0 ;;
   "compose up")
-    [[ $* == *--force-recreate* && -f $FAKE/recreate-fails ]] && exit 1
+    if [[ $* == *--force-recreate* && -f $FAKE/recreate-fails ]]; then
+      left=$(cat "$FAKE/recreate-fails"); (( left > 0 )) || exit 1; echo $((left - 1)) >"$FAKE/recreate-fails"
+    fi
     [[ $* == *--force-recreate*worker* ]] && cp "$FAKE/rev-latest" "$FAKE/rev-running-worker"
     if [[ $last == n8n ]]; then
       [[ -f $FAKE/n8n-up-fails ]] && { echo "port is already allocated" >&2; exit 1; }
@@ -70,6 +76,7 @@ case "$*" in
   *revalidate*) printf 401 ;;
   *http_code*) printf 200 ;;
   */api/list*) echo '{"data":{"items":[{"slug":"x"}]}}' ;;
+  *127.0.0.1:3100*) [[ -f $FAKE/page-broken ]] && echo '<title>Blueflare</title>' || echo '<h1>x</h1><a href="/movie/x">' ;;
   *) echo '{"movie":{}}' ;;
 esac
 `;
@@ -131,7 +138,7 @@ function run(script, args, extra) {
   const calls = existsSync(path.join(fake, 'calls')) ? readFileSync(path.join(fake, 'calls'), 'utf8').trim().split('\n') : [];
   return { status: r.status, out: r.stdout + r.stderr, calls, cli: calls.filter((call) => call.startsWith('run ')).map((call) => call.split('n8nio/n8n:test ')[1]) };
 }
-const deploy = (args = [], extra = {}) => run('deploy.sh', ['--skip-ci', '--skip-tests', '--force', ...args], extra);
+const deploy = (args = [], extra = {}) => run('deploy.sh', ['--skip-ci', '--skip-tests', '--no-check', '--force', ...args], extra);
 const state = () => readFileSync(path.join(stack, '.last-deploy'), 'utf8').match(/^rev=(.*)$/m)[1];
 const marker = () => existsSync(path.join(stack, '.n8n-workflows'));
 const owed = () => existsSync(path.join(stack, '.n8n-reconcile'));
@@ -321,9 +328,10 @@ test('the workflows are not imported for a worker that runs other code', () => {
   assert.equal(named.status, 0, named.out);
   assert.match(named.out, /the worker does not run HEAD's code/);
   assert.deepEqual(named.cli, []);
-  // Same HEAD: still owed, still not for this worker; naming the worker settles it.
-  assert.deepEqual(deploy().cli, []);
-  assert.deepEqual(deploy(['worker']).cli, [IMPORT, PUBLISH]);
+  // The same HEAD without a name: the worker is what it still lacks.
+  const rest = deploy();
+  assert.match(rest.calls.find((call) => call.startsWith('compose build')), / worker$/);
+  assert.deepEqual(rest.cli, [IMPORT, PUBLISH]);
 });
 
 test('nor for a worker whose new image was built but never started', () => {
@@ -368,15 +376,17 @@ test('the rollback goes back to healthy code wherever an earlier deploy was cut 
   const cut = commit('cut off');
   const cases = {
     'after the build': { running: good, latest: cut, prev: good },
-    'after the build, with an older :prev': { running: good, latest: cut, prev: git('rev-parse', good + '~1') },
+    'after the build, before the tags': { running: good, latest: cut, prev: git('rev-parse', good + '~1'), held: good },
     'after the recreate': { running: cut, latest: cut, prev: good },
-    'in its own rollback, before the recreate': { running: cut, latest: good, prev: cut },
+    'in its own rollback, before the recreate': { running: cut, latest: good, prev: good },
+    'after the recreate, of a version that a rollback had taken off': { running: cut, latest: cut, prev: good, off: cut },
   };
   for (const next of ['the same HEAD', 'a later HEAD']) {
     if (next === 'a later HEAD') { editWorker(); commit('later'); }
-    for (const [name, { running, latest, prev }] of Object.entries(cases)) {
+    for (const [name, { running, latest, prev, held, off }] of Object.entries(cases)) {
       deployed(good);
-      for (const [file, rev] of [['rev-running-worker', running], ['rev-latest', latest], ['rev-prev', prev]]) fault(file, rev);
+      if (off) for (const [file, text] of [['.last-deploy', `rev=${good}\nprev_rev=${off}\nservices=worker\nat=\n`], ['.deploy-hold', `rev=${off}\n`]]) writeFileSync(path.join(stack, file), text);
+      for (const [file, rev] of [['rev-running-worker', running], ['rev-latest', latest], ['rev-prev', prev], ['rev-running', held]]) if (rev) fault(file, rev);
       fault('worker-sick');
       const r = deploy();
       assert.notEqual(r.status, 0);
@@ -390,7 +400,8 @@ test('a recreate that fails during the rollback still reports the failed deploy'
   const before = state();
   editWorker();
   commit('worker');
-  fault('recreate-fails');
+  fault('worker-sick');
+  fault('recreate-fails', '1');
   const r = deploy();
   assert.notEqual(r.status, 0);
   assert.match(r.out, /recreate failed during the rollback/);
@@ -447,8 +458,10 @@ test('rollback: the workflow is unpublished also when the health gate or the rec
     assert.match(r.out, /rollback failed its health gate/);
     assert.deepEqual(r.cli, [UNPUBLISH], name);
     assert.equal(state(), head);
-    // .last-deploy still names HEAD, but the worker is on the old image: no import for it.
+    // .last-deploy still names HEAD: a deploy of it brings back what is missing, the worker or only its workflow.
     fixed(name);
-    assert.deepEqual(deploy().cli, []);
+    const again = deploy();
+    assert.deepEqual(again.cli, [IMPORT, PUBLISH], again.out);
+    assert.equal(readFileSync(path.join(fake, 'rev-running-worker'), 'utf8').trim(), head);
   }
 });

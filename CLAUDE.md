@@ -35,8 +35,8 @@ other by service name. `image-cache-init` at `Exited (0)` and an idle `backup` a
 | `npm --prefix frontend test` / `cd backend && node --test` | vitest / backend suite |
 | `scripts/verify.sh [--changed] [--full\|--full-only] [--ci]` | the verification checklist ([TESTING.md](TESTING.md#verification)) |
 | `scripts/e2e.sh [--update-snapshots]` | browser E2E in the pinned Playwright container |
-| `scripts/deploy.sh [--dry-run] [--skip-ci] [svc...\|all]` | CI gate, build and recreate changed services, health gate, auto-rollback, n8n import ([OPERATIONS.md](backend/OPERATIONS.md#deploy-and-rollback)) |
-| `scripts/rollback.sh [--dry-run] [--to <release tag>] [svc...]` | swap services back to `:prev` (or a release's) images; migrations and synced stack files stay |
+| `scripts/deploy.sh [--dry-run] [--fix] [--skip-ci] [svc...\|all]` | CI gate, build and recreate changed services, health gate and production check, auto-rollback, n8n import ([OPERATIONS.md](backend/OPERATIONS.md#deploy-and-rollback)) |
+| `scripts/rollback.sh [--dry-run] [--to <release tag>\|undone] [svc...]` | put services back on their `:prev` (or a release's) images; `--to undone` rolls forward; migrations and synced stack files stay |
 
 Both print an `ACTION (by hand)` Cloudflare purge reminder when `frontend` is involved. n8n workflows
 live in `infra/n8n/workflows/`; an import overwrites any UI edit.
@@ -44,6 +44,9 @@ live in `infra/n8n/workflows/`; an import overwrites any UI edit.
 Repo `/home/ubuntu/blueflare`; stack `/opt/stacks/blueflare`, filled only by
 `infra/scripts/sync-stack.sh` from `infra/`, the source of truth.
 **Do not run a production restart, a sync, or a Caddy reload unless explicitly requested.**
+**A push to `main` is a production deploy**: it goes live by itself once CI is green, or waits for Run workflow
+([OPERATIONS.md](backend/OPERATIONS.md#automatic-deploy)). Push only when explicitly asked, as for a deploy. Never work in
+`/home/ubuntu/blueflare-deploy`, the clone it deploys from.
 
 ## Invariants
 
@@ -94,9 +97,9 @@ Repo `/home/ubuntu/blueflare`; stack `/opt/stacks/blueflare`, filled only by
 
 `scripts/verify.sh` runs the fast tier; GitHub CI runs it plus worker-cycle and E2E, and `deploy.sh`
 waits for that run. `node --test` must be fully green; if `providers.test.js` fails with
-`Cannot find package 'pg'`, run `npm ci` in `backend/`, never skip or delete the test. Production
-checks are read-only local agents: `prod-tester` (`quick` after each deploy, `full` on request),
-`prod-stress-tester` only when the user asks.
+`Cannot find package 'pg'`, run `npm ci` in `backend/`, never skip or delete the test. Production checks
+are read-only: `scripts/prod-check.mjs` inside every deploy, and the local agents `prod-tester` (`quick` after
+a deploy, `full` on request) and `prod-stress-tester` (only when the user asks).
 
 ## Documentation map
 

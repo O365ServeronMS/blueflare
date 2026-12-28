@@ -60,5 +60,6 @@ jobs:
         if: success() && startsWith(steps.vps.outputs.text, 'đang chạy trên')
         run: |
           # Not the issue of a newer run: a version can go green after the one that replaced it was rolled back.
-          gh issue list --app github-actions --state open --limit 50 --json number,title,body --jq '.[] | select(.title | startswith("[deploy] ")) | select([.body | scan("/runs/([0-9]+)/")[0] | tonumber][0] <= (env.GITHUB_RUN_ID | tonumber)) | .number' |
+          # Over REST: `gh issue list --app github-actions` answers with an empty list.
+          gh api "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=50" --jq '.[] | select(.title | startswith("[deploy] ")) | select([.body | scan("/runs/([0-9]+)/")[0] | tonumber][0] <= (env.GITHUB_RUN_ID | tonumber)) | .number' |
             while read -r number; do gh issue close "$number"; done

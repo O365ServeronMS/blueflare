@@ -150,7 +150,7 @@ test('deploy.yml waits for its own answer only', () => {
 test('a failure opens a locked issue for the owner; a green deploy closes it and the older ones', () => {
   base();
   mkdirSync(path.join(fake, 'b'));
-  writeFileSync(inFake('b/gh'), '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$FAKE/gh-calls"\n[[ $2 == create ]] && echo https://github.com/o/r/issues/7\n[[ $2 == list ]] && jq -r "${!#}" "$FAKE/issues.json"\nexit 0\n');
+  writeFileSync(inFake('b/gh'), '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$FAKE/gh-calls"\n[[ $2 == create ]] && echo https://github.com/o/r/issues/7\n[[ $1 == api && $2 == "repos/o/r/issues?"*"creator=github-actions%5Bbot%5D"* ]] && jq -r "${!#}" "$FAKE/issues.json"\nexit 0\n');
   chmodSync(inFake('b/gh'), 0o755);
   const told = runStep(step('Tell the owner'), { TEXT: 'đã lùi; $(touch "$FAKE/pwned") `id`' });
   assert.equal(told.status, 0, told.stderr);

@@ -146,7 +146,7 @@ services:
       context: ${BLUEFLARE_SRC:-/home/ubuntu/blueflare}/frontend
     restart: unless-stopped
     # Next SSR là service phình to nhất khi có tải — cho nó trần rộng nhất.
-    # 3 worker Node (FRONTEND_WORKERS) × heap 512m + balancer ⇒ 2048m.
+    # 2 worker Node (FRONTEND_WORKERS) × heap 512m + balancer, còn dư cho bộ nhớ ngoài heap ⇒ 2048m.
     mem_limit: 2048m
     mem_reservation: 256m
     cpus: 3.0
@@ -165,8 +165,9 @@ services:
       NODE_OPTIONS: --max-old-space-size=512
       # cluster.mjs: một Node chỉ dùng được ~1 core, nên chạy N worker sau một
       # balancer ở :3000; revalidate được phát tới mọi worker (cache "use cache"
-      # nằm trong từng tiến trình). Đặt N ≈ số CPU của `cpus` bên trên.
-      FRONTEND_WORKERS: "3"
+      # nằm trong từng tiến trình). N = 2: đủ để một worker chết mà trang vẫn chạy; CPU còn
+      # rất rảnh, thêm worker chỉ tốn thêm RAM.
+      FRONTEND_WORKERS: "2"
       # The frontend has no env_file, so .env's PORT (the api's) never reaches
       # it; keep this explicit so Next binds the 3000 the healthcheck/port
       # mapping below expect.

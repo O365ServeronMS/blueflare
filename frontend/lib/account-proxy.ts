@@ -73,8 +73,8 @@ export function originAllowed(request: Request) {
 
 /*
  * Client IP for the API's rate limits. Chain: browser -> Cloudflare -> Caddy
- * -> Next. deploy/bootstrap-vps.sh sets no `trusted_proxies`, so Caddy discards
- * any inbound X-Forwarded-For and writes the direct peer only. Behind
+ * -> Next. infra/scripts/bootstrap-vps.sh sets no `trusted_proxies`, so Caddy
+ * discards any inbound X-Forwarded-For and writes the direct peer only. Behind
  * Cloudflare that peer is a Cloudflare edge address, useless as a per-client
  * key. CF-Connecting-IP carries the real visitor, but anyone who reaches the
  * origin directly could forge it. So: trust CF-Connecting-IP only when the

@@ -268,6 +268,7 @@ test('git cleans up in the background after the fetch: the locks are free as soo
   write(hook, '#!/bin/sh\n: >"$FAKE/gc-runs"\n/bin/sleep 2\nexit 1\n');
   chmodSync(inRepo(hook), 0o755);
   git('config', 'gc.auto', '1');
+  git('config', 'maintenance.strategy', 'gc'); // newer git defaults to one that never asks this hook
   const free = (lock) => spawnSync('flock', ['-n', lock, 'true']).status === 0;
   waiting(push(change('.github/workflows/x.yml')));
   const refused = tick();
@@ -276,6 +277,7 @@ test('git cleans up in the background after the fetch: the locks are free as soo
   const r = tick();
   const deployLock = free(path.join(stack, '.deploy.lock'));
   git('config', 'gc.auto', '0');
+  git('config', '--unset', 'maintenance.strategy');
   for (const file of [...objects, hook]) rmSync(inRepo(file));
   assert.match(refused.end, /cần bạn duyệt/);
   assert.ok(r.built, r.out);

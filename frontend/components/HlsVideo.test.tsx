@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-type Listener = (event: string, data: { fatal?: boolean; type?: string }) => void;
+type Listener = (event: string, data?: { fatal?: boolean; type?: string; details?: string }) => void;
 const hls = vi.hoisted(() => ({
   supported: true,
   instances: [] as { listeners: Map<string, Listener>; startLoad: ReturnType<typeof vi.fn>; recoverMediaError: ReturnType<typeof vi.fn>; destroy: ReturnType<typeof vi.fn>; off: ReturnType<typeof vi.fn>; config: Record<string, unknown> }[],
@@ -10,7 +10,7 @@ const hls = vi.hoisted(() => ({
 vi.mock("hls.js/dist/hls.light.js", () => {
   class Hls {
     static ErrorTypes = { MEDIA_ERROR: "mediaError", NETWORK_ERROR: "networkError" };
-    static Events = { ERROR: "hlsError" };
+    static Events = { ERROR: "hlsError", FRAG_BUFFERED: "hlsFragBuffered" };
     static isSupported = () => hls.supported;
     listeners = new Map<string, Listener>();
     loadSource = vi.fn();
@@ -48,13 +48,15 @@ async function mse(onPlaybackFailure = vi.fn()) {
   const view = render(<HlsVideo mode="hls-js" src={SRC} onPlaybackFailure={onPlaybackFailure} />);
   await waitFor(() => expect(hls.instances).toHaveLength(1));
   const instance = hls.instances[0];
-  const emit = (data: { fatal?: boolean; type?: string }) => act(() => instance.listeners.get("hlsError")!("hlsError", data));
-  return { view, instance, emit, onPlaybackFailure };
+  const emit = (data: { fatal?: boolean; type?: string; details?: string }) => act(() => instance.listeners.get("hlsError")!("hlsError", data));
+  const buffered = () => act(() => instance.listeners.get("hlsFragBuffered")!("hlsFragBuffered"));
+  return { view, instance, emit, buffered, onPlaybackFailure };
 }
 
 describe("HlsVideo (hls.js path)", () => {
   test("network and media errors are recovered in place; non-fatal errors are ignored", async () => {
-    const { instance, emit, onPlaybackFailure } = await mse();
+    const { instance, emit, buffered, onPlaybackFailure } = await mse();
+    buffered();
     emit({ fatal: false, type: "networkError" });
     expect(instance.startLoad).not.toHaveBeenCalled();
     emit({ fatal: true, type: "networkError" });
@@ -62,6 +64,67 @@ describe("HlsVideo (hls.js path)", () => {
     emit({ fatal: true, type: "mediaError" });
     expect(instance.recoverMediaError).toHaveBeenCalledTimes(1);
     expect(onPlaybackFailure).not.toHaveBeenCalled();
+  });
+
+  test.each(["manifestLoadError", "manifestLoadTimeOut", "manifestParsingError", "levelLoadError"])("a dead playlist (%s) fails at once: hls.js has already retried it", async (details) => {
+    const { instance, emit, onPlaybackFailure } = await mse();
+    emit({ fatal: true, type: "networkError", details });
+    expect(instance.startLoad).not.toHaveBeenCalled();
+    expect(instance.destroy).toHaveBeenCalledTimes(1);
+    expect(onPlaybackFailure).toHaveBeenCalledTimes(1);
+  });
+
+  test("a source whose segments never loaded fails at the first fatal error", async () => {
+    const { instance, emit, onPlaybackFailure } = await mse();
+    emit({ fatal: true, type: "networkError", details: "fragLoadError" });
+    expect(instance.startLoad).not.toHaveBeenCalled();
+    expect(onPlaybackFailure).toHaveBeenCalledTimes(1);
+  });
+
+  test("segments that stop loading fail after two reloads; a buffered segment starts the count again", async () => {
+    const { instance, emit, buffered, onPlaybackFailure } = await mse();
+    const dead = { fatal: true, type: "networkError", details: "fragLoadError" };
+    buffered();
+    emit(dead);
+    emit(dead);
+    buffered();
+    emit(dead);
+    emit(dead);
+    expect(instance.startLoad).toHaveBeenCalledTimes(4);
+    expect(onPlaybackFailure).not.toHaveBeenCalled();
+    emit(dead);
+    expect(instance.startLoad).toHaveBeenCalledTimes(4);
+    expect(instance.destroy).toHaveBeenCalledTimes(1);
+    expect(onPlaybackFailure).toHaveBeenCalledTimes(1);
+  });
+
+  test("a network drop does not stop a video that still has buffer to play", async () => {
+    const { view, instance, emit, onPlaybackFailure } = await mse();
+    const dead = { fatal: true, type: "networkError", details: "fragLoadError" };
+    const video = view.container.querySelector("video")!;
+    const readyState = vi.spyOn(video, "readyState", "get").mockReturnValue(HTMLMediaElement.HAVE_ENOUGH_DATA);
+    for (let i = 0; i < 6; i += 1) emit(dead);
+    expect(instance.startLoad).toHaveBeenCalledTimes(6);
+    expect(onPlaybackFailure).not.toHaveBeenCalled();
+    readyState.mockReturnValue(HTMLMediaElement.HAVE_CURRENT_DATA);
+    emit(dead);
+    expect(onPlaybackFailure).toHaveBeenCalledTimes(1);
+  });
+
+  test("media errors: two recoveries within a minute, then a failure; later ones count afresh", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    const { instance, emit, onPlaybackFailure } = await mse();
+    const broken = { fatal: true, type: "mediaError", details: "bufferAppendError" };
+    emit(broken);
+    emit(broken);
+    now.mockReturnValue(1_000_000 + 61_000);
+    emit(broken);
+    emit(broken);
+    expect(instance.recoverMediaError).toHaveBeenCalledTimes(4);
+    expect(onPlaybackFailure).not.toHaveBeenCalled();
+    emit(broken);
+    expect(instance.recoverMediaError).toHaveBeenCalledTimes(4);
+    expect(onPlaybackFailure).toHaveBeenCalledTimes(1);
   });
 
   test("an unrecoverable error destroys hls.js and reports the failure", async () => {
@@ -76,6 +139,7 @@ describe("HlsVideo (hls.js path)", () => {
     const { view, instance } = await mse();
     view.unmount();
     expect(instance.off).toHaveBeenCalledWith("hlsError", expect.any(Function));
+    expect(instance.off).toHaveBeenCalledWith("hlsFragBuffered", expect.any(Function));
     expect(instance.destroy).toHaveBeenCalled();
   });
 

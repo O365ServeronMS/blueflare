@@ -19,7 +19,26 @@ export interface PrecompressedEntry {
 }
 
 export function indexPrecompressed(staticDir: string): Map<string, PrecompressedEntry>;
-export function createBalancer(upstreams: Upstream[], options?: { precompressed?: Map<string, PrecompressedEntry> }): http.Server;
+export interface BalancerOptions {
+  precompressed?: Map<string, PrecompressedEntry>;
+  headerTimeoutMs?: number;
+  revalidateTimeoutMs?: number;
+  log?: (message: string) => void;
+}
+
+export function createBalancer(upstreams: Upstream[], options?: BalancerOptions): http.Server;
+export function probeWorker(upstream: Upstream, timeoutMs?: number): Promise<boolean>;
+
+export interface RunningWorker {
+  index: number;
+  upstream: Upstream;
+  child: { kill: (signal: "SIGKILL") => unknown };
+}
+
+export function createWatchdog(
+  running: () => RunningWorker[],
+  options?: { probe?: (upstream: Upstream) => Promise<boolean>; maxFailures?: number; log?: (message: string) => void }
+): () => Promise<void>;
 
 export interface WaitOptions {
   intervalMs?: number;

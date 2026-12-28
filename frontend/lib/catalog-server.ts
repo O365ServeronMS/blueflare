@@ -2,6 +2,7 @@ import { cacheLife, cacheTag } from "next/cache";
 import { normalizedEpisodeName, normalizedEpisodeSlug } from "@/lib/episodes";
 import { normalizeCard, normalizeReviewSummary } from "@/lib/catalog";
 import { listSortFromQuery, normalizePage } from "@/lib/navigation";
+import { discardBody } from "@/lib/utils";
 import type { EpisodeServer, HomePayload, ListPayload, MovieCard, MovieDetail, PersonCredit, PersonPayload } from "@/lib/types";
 
 const INTERNAL_CATALOG_BASE = (process.env.INTERNAL_CATALOG_URL || process.env.CATALOG_BASE_URL || "https://img.bluesia.net").replace(/\/$/, "");
@@ -13,25 +14,59 @@ export class CatalogHttpError extends Error {
   }
 }
 
-async function catalogResponse(path: string, init?: RequestInit): Promise<Response> {
-  return fetch(`${INTERNAL_CATALOG_BASE}${path}`, {
-    ...init,
-    headers: { Accept: "application/json", ...(init?.headers || {}) }
-  });
+// One deadline for every attempt and the body, so a hung API ends in error.tsx instead of a page that never answers.
+const REQUEST_DEADLINE_MS = 15_000;
+// An api deploy closes the port for a few seconds; waiting it out keeps the page (and Cloudflare's copy) right.
+const CONNECT_RETRY_MS = 500;
+const CONNECT_RETRY_BUDGET_MS = 12_000;
+const CONNECTION_ERRORS = new Set(["ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "UND_ERR_SOCKET"]);
+
+// generateMetadata and the page read the same movie, and Next repeats a failed cached read for the second caller:
+// for a moment a failure is shared, so one page does not wait out the deadline twice.
+const FAILURE_SHARED_MS = 250;
+const failures = new Map<string, unknown>();
+
+function isConnectionError(error: unknown) {
+  const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
+  return typeof cause?.code === "string" && CONNECTION_ERRORS.has(cause.code);
 }
 
-async function fetchCatalog<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await catalogResponse(path, init);
-  if (!response.ok) throw new CatalogHttpError(response.status, path);
-  return response.json() as Promise<T>;
+// GET only: a retried request must be safe to repeat. `body` is null on any non-ok status.
+async function catalogRequest<T>(path: string, init?: { cache?: RequestCache }): Promise<{ status: number; body: T | null }> {
+  if (failures.has(path)) throw failures.get(path);
+  const started = performance.now();
+  const signal = AbortSignal.timeout(REQUEST_DEADLINE_MS);
+  for (;;) {
+    try {
+      const response = await fetch(`${INTERNAL_CATALOG_BASE}${path}`, { ...init, headers: { Accept: "application/json" }, signal });
+      if (response.ok) return { status: response.status, body: (await response.json()) as T };
+      await discardBody(response);
+      return { status: response.status, body: null };
+    } catch (cause) {
+      // A plain Error: Next logs every field of the DOMException, 30 lines each time.
+      const error = signal.aborted ? new Error(`Catalog API gave no answer in ${REQUEST_DEADLINE_MS / 1000}s: ${path}`) : cause;
+      if (!isConnectionError(error) || performance.now() - started + CONNECT_RETRY_MS > CONNECT_RETRY_BUDGET_MS) {
+        failures.set(path, error);
+        setTimeout(() => failures.delete(path), FAILURE_SHARED_MS);
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, CONNECT_RETRY_MS));
+    }
+  }
+}
+
+async function fetchCatalog<T>(path: string, init?: { cache?: RequestCache }): Promise<T> {
+  const { status, body } = await catalogRequest<T>(path, init);
+  if (status < 200 || status >= 300) throw new CatalogHttpError(status, path);
+  return body as T;
 }
 
 // null on 404, CatalogHttpError on any other non-ok status.
-async function fetchCatalogOrNull<T>(path: string, init?: RequestInit): Promise<T | null> {
-  const response = await catalogResponse(path, init);
-  if (response.status === 404) return null;
-  if (!response.ok) throw new CatalogHttpError(response.status, path);
-  return response.json() as Promise<T>;
+async function fetchCatalogOrNull<T>(path: string): Promise<T | null> {
+  const { status, body } = await catalogRequest<T>(path);
+  if (status === 404) return null;
+  if (status < 200 || status >= 300) throw new CatalogHttpError(status, path);
+  return body;
 }
 
 function listData(payload: any) {

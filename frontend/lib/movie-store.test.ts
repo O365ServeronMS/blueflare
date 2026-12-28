@@ -160,11 +160,169 @@ describe("guest favorites and history (localStorage)", () => {
     expect(stored("blueflare:favorites").map((m: MovieCard) => m.slug)).toEqual(["z"]);
   });
 
-  test("a network failure on /api/me falls back to guest mode", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("offline"); }));
+  test("a network failure on /api/me falls back to guest mode after two more tries", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => { throw new TypeError("offline"); });
+    vi.stubGlobal("fetch", fetchMock);
+    const store = await loadStore();
+    const done = store.refreshAccountStore();
+    await vi.advanceTimersByTimeAsync(4_000);
+    await done;
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(store.parseSnapshot(store.getSnapshot("favorites")).mode).toBe("guest");
+  });
+});
+
+describe("the API fails while someone may be signed in", () => {
+  /** /api/me answers `status()`; the account's first import is long done. */
+  function account(status: () => number) {
+    const accountFavorites: string[] = [];
+    mockFetch({
+      "GET /api/me": () => (status() === 200 ? json(200, { user: { id: 1 }, imported: true }) : json(status(), {})),
+      "GET /api/me/favorites": () => json(200, { items: accountFavorites.map((slug) => ({ slug, savedAt: 1 })) }),
+      "GET /api/me/history": () => json(200, { items: [] }),
+      "PUT /api/me/favorites/*": () => json(200, {}),
+      "POST /api/me/import": (call) => {
+        accountFavorites.push(...(call.body as { favorites: { slug: string }[] }).favorites.map((item) => item.slug));
+        return json(200, { ok: true });
+      },
+      "GET /api/cards": () => json(503, {}),
+    });
+  }
+  const imports = () => calls.filter((call) => call.url === "/api/me/import");
+  const modeOf = (store: Store) => store.parseSnapshot(store.getSnapshot("favorites")).mode;
+
+  test("a 502 keeps a signed-in user signed in: the next favorite goes to the account", async () => {
+    let status = 200;
+    account(() => status);
     const store = await loadStore();
     await store.refreshAccountStore();
-    expect(store.parseSnapshot(store.getSnapshot("favorites")).mode).toBe("guest");
+    status = 502;
+    await store.refreshAccountStore();
+    expect(modeOf(store)).toBe("user");
+    await store.toggleFavorite(card("a"));
+    expect(calls.at(-1)).toMatchObject({ method: "PUT", url: "/api/me/favorites/a" });
+    expect(localStorage.getItem("blueflare:favorites")).toBeNull();
+    status = 401;
+    await store.refreshAccountStore();
+    expect(modeOf(store)).toBe("guest");
+  });
+
+  test("signed in, but the lists cannot be loaded: still the account, not a guest", async () => {
+    mockFetch({
+      "GET /api/me": () => json(200, { user: { id: 1 }, imported: true }),
+      "GET /api/me/favorites": () => { throw new TypeError("offline"); },
+      "GET /api/me/history": () => json(503, {}),
+      "PUT /api/me/favorites/*": () => json(200, {}),
+    });
+    const store = await loadStore();
+    await store.toggleFavorite(card("a"));
+    expect(modeOf(store)).toBe("user");
+    expect(calls.at(-1)).toMatchObject({ method: "PUT", url: "/api/me/favorites/a" });
+  });
+
+  test("what was saved during the failure reaches the account later; older guest entries stay in the browser", async () => {
+    vi.useFakeTimers();
+    localStorage.setItem("blueflare:favorites", JSON.stringify([{ ...card("someone-else"), savedAt: 1 }]));
+    let status = 502;
+    account(() => status);
+    let store = await loadStore();
+    const loading = store.refreshAccountStore();
+    await vi.advanceTimersByTimeAsync(4_000);
+    await loading;
+    expect(modeOf(store)).toBe("guest");
+    vi.useRealTimers();
+    const saving = store.toggleFavorite(card("a")); // start() asks once more; the state is already known
+    await saving;
+    expect(stored("blueflare:favorites").map((m: MovieCard) => m.slug)).toEqual(["a", "someone-else"]);
+
+    // The session had expired as well: a guest in between, then a login on a new page.
+    status = 401;
+    await store.refreshAccountStore();
+    await store.toggleFavorite(card("as-guest"));
+    status = 200;
+    store = await loadStore();
+    await store.refreshAccountStore();
+    expect(imports().map((call) => (call.body as { favorites: { slug: string }[] }).favorites.map((item) => item.slug))).toEqual([["a"]]);
+    expect(store.parseSnapshot(store.getSnapshot("favorites")).items.map((m) => m.slug)).toEqual(["a"]);
+    expect(stored("blueflare:favorites").map((m: MovieCard) => m.slug)).toEqual(["as-guest", "someone-else"]);
+    expect(localStorage.getItem("blueflare:unsynced")).toBeNull();
+    await store.refreshAccountStore();
+    expect(imports()).toHaveLength(1);
+  });
+
+  test("history saved during the failure is imported with its episode; a full storage changes and throws nothing", async () => {
+    vi.useFakeTimers();
+    let status = 502;
+    account(() => status);
+    let store = await loadStore();
+    const loading = store.refreshAccountStore();
+    await vi.advanceTimersByTimeAsync(4_000);
+    await loading;
+    vi.useRealTimers();
+    const ep = { server: "S", key: "tap-2", name: "Tập 2" };
+    await store.recordHistory(card("h"), ep);
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("quota", "QuotaExceededError");
+    });
+    await expect(store.toggleFavorite(card("lost"))).resolves.toBeUndefined();
+    full.mockRestore();
+    expect(stored("blueflare:unsynced")).toEqual({ history: ["h"] });
+
+    status = 200;
+    store = await loadStore();
+    await store.refreshAccountStore();
+    expect(imports()).toHaveLength(1);
+    expect(imports()[0].body).toMatchObject({ favorites: [], history: [{ slug: "h", ep: { serverName: "S", episodeKey: "tap-2", episodeName: "Tập 2" } }] });
+    expect(localStorage.getItem("blueflare:history")).toBeNull();
+  });
+
+  test("what is saved while the import request runs is kept and sent with the next one", async () => {
+    vi.useFakeTimers();
+    let status = 502;
+    account(() => status);
+    const store = await loadStore();
+    const loading = store.refreshAccountStore();
+    await vi.advanceTimersByTimeAsync(4_000);
+    await loading;
+    vi.useRealTimers();
+    await store.recordHistory(card("a"), { server: "S", key: "tap-1", name: "Tập 1" });
+
+    let answer!: () => void;
+    const inFlight = new Promise<void>((resolve) => { answer = resolve; });
+    const send = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await send(input, init);
+      if (String(input) === "/api/me/import" && imports().length === 1) await inFlight;
+      return response;
+    }));
+    status = 200;
+    const refreshing = store.refreshAccountStore();
+    await vi.waitFor(() => expect(imports()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 5)); // a later savedAt
+    await store.toggleFavorite(card("z"));
+    await store.recordHistory(card("a"), { server: "S", key: "tap-2", name: "Tập 2" });
+    answer();
+    await refreshing;
+    expect(stored("blueflare:favorites").map((m: MovieCard) => m.slug)).toEqual(["z"]);
+    expect(stored("blueflare:unsynced")).toEqual({ favorites: ["z"], history: ["a"] });
+
+    await store.refreshAccountStore();
+    expect(imports()).toHaveLength(2);
+    expect(imports()[1].body).toMatchObject({ favorites: [{ slug: "z" }], history: [{ slug: "a", ep: { episodeKey: "tap-2" } }] });
+    for (const key of ["favorites", "history", "unsynced"]) expect(localStorage.getItem(`blueflare:${key}`)).toBeNull();
+  });
+
+  test("a guest list of a plain guest is still never imported into an account that has imported before", async () => {
+    let status = 401;
+    account(() => status);
+    let store = await loadStore();
+    await store.toggleFavorite(card("someone-else"));
+    status = 200;
+    store = await loadStore();
+    await store.refreshAccountStore();
+    expect(imports()).toHaveLength(0);
+    expect(stored("blueflare:favorites").map((m: MovieCard) => m.slug)).toEqual(["someone-else"]);
   });
 });
 

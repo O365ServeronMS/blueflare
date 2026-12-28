@@ -47,6 +47,33 @@ test.describe("API down", () => {
   });
 });
 
+test("a title without a source says so: no play button, and ?play=1 opens no player", async ({ page }) => {
+  await gotoSettled(page, "/movie/seed-le-no-stream?play=1");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Phim Chưa Có Tập");
+  await expect(page.getByText("Chưa có nguồn phim")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Phát", exact: true })).toHaveCount(0);
+  await expect(page.locator("#player, #movie-player")).toHaveCount(0);
+});
+
+test.describe("a dead stream (real hls.js)", () => {
+  test.use({ allowConsole: /stream\.seed\.test/ });
+  const PLAYLIST = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg0.ts\n#EXTINF:6,\nseg1.ts\n#EXT-X-ENDLIST\n";
+  const cors = { "access-control-allow-origin": "*" };
+
+  for (const [name, playlist] of [["playlist", null], ["segments", PLAYLIST]] as const) {
+    test(`dead ${name}: the player says so instead of loading forever`, async ({ page }) => {
+      await page.route("https://stream.seed.test/**", (route) =>
+        playlist && route.request().url().endsWith(".m3u8")
+          ? route.fulfill({ status: 200, headers: cors, contentType: "application/vnd.apple.mpegurl", body: playlist })
+          : route.fulfill({ status: 404, headers: cors, body: "" }));
+      // Source 1 (KKPhim) of this title has no embed, so the desktop player takes the HLS path.
+      await page.goto("/movie/seed-le-two-sources?server=1&ep=full&play=1");
+      await expect(page.locator("#movie-player video")).toBeVisible();
+      await expect(page.locator("#movie-player")).toContainText("Nguồn này không phát được. Hãy chọn nguồn hoặc tập khác.", { timeout: 20_000 });
+    });
+  }
+});
+
 test("revalidation reaches both workers", async ({ request }) => {
   expect(WORKER_PORTS.length).toBe(2);
   const slug = "seed-le-040";

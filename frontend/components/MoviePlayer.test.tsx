@@ -152,10 +152,10 @@ describe("MoviePlayer", () => {
     expect(view.container.querySelector("iframe, video")).toBeNull();
   });
 
-  test("unsafe or missing sources show 'No playable source.'", async () => {
+  test("unsafe or missing sources say so", async () => {
     device(DESKTOP_UA, false);
     player({ embedSrc: "javascript:alert(1)", hlsSrc: "ftp://x/y.m3u8" });
-    expect(await screen.findByText("No playable source.")).toBeTruthy();
+    expect(await screen.findByText("Nguồn này không phát được. Hãy chọn nguồn hoặc tập khác.")).toBeTruthy();
   });
 
   test("native HLS failure falls back to the embed facade", async () => {

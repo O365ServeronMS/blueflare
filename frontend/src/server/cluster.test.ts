@@ -1,13 +1,13 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import net from "node:net";
 import zlib from "node:zlib";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
 import { execFileSync } from "node:child_process";
-import { createBalancer, indexPrecompressed, makeUpstream, pickEncoding, pickUpstream, waitUntilListening } from "./cluster.mjs";
+import { createBalancer, createWatchdog, indexPrecompressed, makeUpstream, pickEncoding, pickUpstream, probeWorker, waitUntilListening } from "./cluster.mjs";
 
 const servers: http.Server[] = [];
 
@@ -116,9 +116,14 @@ describe("frontend balancer", () => {
   it("returns 502 when the upstream is unreachable", async () => {
     const dead = makeUpstream(1);
     dead.up = true;
-    const port = await listen(createBalancer([dead]));
-    const res = await request(port, "GET", "/");
+    const log = vi.fn();
+    const port = await listen(createBalancer([dead], { log }));
+    const res = await request(port, "GET", "/list/phim-le");
     expect(res.status).toBe(502);
+    await request(port, "GET", "/");
+    // One line per 10 s however many requests fail.
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0][0]).toMatch(/failed: 502 GET \/list\/phim-le \(ECONNREFUSED\)/);
   });
 
   it("replays revalidation to every worker", async () => {
@@ -191,6 +196,135 @@ describe("frontend balancer", () => {
     const res = await request(port, "POST", "/api/internal/revalidate", "{}");
     expect(res.status).toBe(503);
     expect(a.seen).toHaveLength(0);
+  });
+});
+
+/** Accepts requests and never answers, like a stopped (SIGSTOP) worker. */
+async function hungWorker() {
+  const server = http.createServer(() => {});
+  const upstream = makeUpstream(await listen(server));
+  upstream.up = true;
+  return { upstream, server };
+}
+
+describe("a worker that hangs", () => {
+  it("costs a request 504 no-store after the header timeout and frees its slot", async () => {
+    const { upstream, server } = await hungWorker();
+    const log = vi.fn();
+    const port = await listen(createBalancer([upstream], { headerTimeoutMs: 80, log }));
+    const res = await request(port, "GET", "/");
+    expect(res.status).toBe(504);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(upstream.inflight).toBe(0);
+    expect(log.mock.calls).toEqual([[expect.stringMatching(/sent no response in 0s: 504 GET \/$/)]]);
+    server.closeAllConnections();
+  });
+
+  it("a slow body is not cut: the timeout only covers the headers", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.write("a");
+      setTimeout(() => res.end("b"), 160);
+    });
+    const upstream = makeUpstream(await listen(server));
+    upstream.up = true;
+    const port = await listen(createBalancer([upstream], { headerTimeoutMs: 80 }));
+    expect(await request(port, "GET", "/")).toMatchObject({ status: 200, body: "ab" });
+  });
+
+  it("a client that leaves early is not logged as a worker failure", async () => {
+    const { upstream, server } = await hungWorker();
+    const log = vi.fn();
+    const port = await listen(createBalancer([upstream], { headerTimeoutMs: 150, log }));
+    const req = http.get({ host: "127.0.0.1", port, path: "/", agent: false });
+    req.on("error", () => {});
+    await vi.waitFor(() => expect(upstream.inflight).toBe(1));
+    req.destroy();
+    await vi.waitFor(() => expect(upstream.inflight).toBe(0));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(log).not.toHaveBeenCalled();
+    server.closeAllConnections();
+  });
+
+  it("fails the revalidation with 504 in time, the other worker still gets it", async () => {
+    const a = await fakeWorker("a");
+    const { upstream, server } = await hungWorker();
+    const port = await listen(createBalancer([a.upstream, upstream], { revalidateTimeoutMs: 80 }));
+    const res = await request(port, "POST", "/api/internal/revalidate", "{}", { "content-type": "application/json" });
+    expect(res.status).toBe(504);
+    expect(a.seen).toHaveLength(1);
+    server.closeAllConnections();
+  });
+
+  it("probeWorker: true for a live worker; false for a hung, refused or failing one", async () => {
+    const { upstream } = await fakeWorker("a");
+    expect(await probeWorker(upstream, 1_000)).toBe(true);
+    const hung = await hungWorker();
+    expect(await probeWorker(hung.upstream, 80)).toBe(false);
+    hung.server.closeAllConnections();
+    expect(await probeWorker(makeUpstream(1), 1_000)).toBe(false);
+    const broken = http.createServer((_req, res) => res.writeHead(500).end());
+    expect(await probeWorker(makeUpstream(await listen(broken)), 1_000)).toBe(false);
+  });
+});
+
+describe("watchdog", () => {
+  function setup(count = 2) {
+    const workers = Array.from({ length: count }, (_, index) => ({ index, upstream: makeUpstream(index + 1), child: { kill: vi.fn() } }));
+    const answers: boolean[] = workers.map(() => true);
+    const up = workers.map(() => true);
+    const log = vi.fn();
+    const round = createWatchdog(() => workers.filter((_, index) => up[index]), { probe: async (upstream) => answers[upstream.port - 1], log });
+    return { workers, answers, up, log, round };
+  }
+
+  it("kills a worker after three missed rounds in a row while another one answers", async () => {
+    const { workers, answers, round, log } = setup();
+    answers[1] = false;
+    await round();
+    await round();
+    expect(workers[1].child.kill).not.toHaveBeenCalled();
+    await round();
+    expect(workers[1].child.kill).toHaveBeenCalledExactlyOnceWith("SIGKILL");
+    expect(workers[0].child.kill).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledExactlyOnceWith("frontend worker 1 missed 3 health checks in a row; killing it");
+  });
+
+  it("one answer resets the count", async () => {
+    const { workers, answers, round } = setup();
+    for (const alive of [false, false, true, false, false]) {
+      answers[1] = alive;
+      await round();
+    }
+    expect(workers[1].child.kill).not.toHaveBeenCalled();
+  });
+
+  it("never kills when nobody answers: the host is starved, and those rounds do not count later", async () => {
+    const { workers, answers, round } = setup();
+    answers.fill(false);
+    for (let i = 0; i < 10; i += 1) await round();
+    answers[0] = true;
+    await round();
+    await round();
+    for (const { child } of workers) expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  it("leaves a worker that is still starting alone, and a restarted one starts from zero", async () => {
+    const { workers, answers, up, round } = setup();
+    answers[1] = false;
+    up[1] = false;
+    for (let i = 0; i < 6; i += 1) await round(); // 90 s of starting
+    expect(workers[1].child.kill).not.toHaveBeenCalled();
+    up[1] = true;
+    await round();
+    await round();
+    const fresh = { kill: vi.fn() };
+    workers[1].child = fresh;
+    await round();
+    await round();
+    expect(fresh.kill).not.toHaveBeenCalled();
+    await round();
+    expect(fresh.kill).toHaveBeenCalledOnce();
   });
 });
 

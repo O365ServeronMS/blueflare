@@ -7,6 +7,13 @@ import { pathToFileURL } from "node:url";
 
 const REVALIDATE_PATH = "/api/internal/revalidate";
 const MAX_REVALIDATE_BODY = 64 * 1024;
+// No page needs this long: catalog-server.ts gives up on the API after 15 s.
+const HEADER_TIMEOUT_MS = 60_000;
+// Below the worker's own limit (REVALIDATE_TIMEOUT_MS, 5 s), so it gets this answer and keeps the tags for a retry.
+const REVALIDATE_TIMEOUT_MS = 4_000;
+const PROBE_INTERVAL_MS = 15_000;
+const PROBE_TIMEOUT_MS = 5_000;
+const PROBE_MAX_FAILURES = 3;
 const HOP_BY_HOP = ["connection", "keep-alive", "proxy-connection", "upgrade"];
 const COMPRESSIBLE_TYPE = /^(text\/|application\/(json|javascript|manifest\+json|xml)|image\/svg\+xml)/i;
 const MIN_COMPRESS_BYTES = 1024;
@@ -166,8 +173,32 @@ function readBody(req, limit) {
   });
 }
 
-function sendBuffered(upstream, req, body) {
-  return new Promise((resolve) => {
+// At most one line per interval; the next one says how many were left out.
+function throttledLog(log, intervalMs = 10_000) {
+  let nextAt = 0;
+  let skipped = 0;
+  return (message) => {
+    const now = Date.now();
+    if (now < nextAt) {
+      skipped += 1;
+      return;
+    }
+    nextAt = now + intervalMs;
+    log(skipped ? `${message} (${skipped} more since the last line)` : message);
+    skipped = 0;
+  };
+}
+
+function sendBuffered(upstream, req, body, timeoutMs) {
+  return new Promise((settle) => {
+    const timer = setTimeout(() => {
+      settle({ status: 504, headers: {}, body: Buffer.from('{"error":"worker timeout"}') });
+      proxyReq.destroy();
+    }, timeoutMs);
+    const resolve = (result) => {
+      clearTimeout(timer);
+      settle(result);
+    };
     const proxyReq = http.request(
       { host: upstream.host, port: upstream.port, method: req.method, path: req.url, headers: stripHopByHop({ ...req.headers, "content-length": body.length }), agent: upstream.agent },
       (proxyRes) => {
@@ -185,7 +216,7 @@ function sendBuffered(upstream, req, body) {
 // Next's "use cache" store lives in each process, so a tag expired in one
 // worker would stay stale in the others. The revalidation request is
 // therefore replayed to every worker and only succeeds if all of them do.
-async function fanOutRevalidate(upstreams, req, res) {
+async function fanOutRevalidate(upstreams, req, res, timeoutMs) {
   let body;
   try {
     body = await readBody(req, MAX_REVALIDATE_BODY);
@@ -194,7 +225,7 @@ async function fanOutRevalidate(upstreams, req, res) {
     res.end('{"error":"Payload Too Large"}');
     return;
   }
-  const results = await Promise.all(upstreams.map((upstream) => sendBuffered(upstream, req, body)));
+  const results = await Promise.all(upstreams.map((upstream) => sendBuffered(upstream, req, body, timeoutMs)));
   const failed = results.find((result) => result.status < 200 || result.status >= 300);
   const chosen = failed || results[0];
   const headers = stripHopByHop(chosen.headers);
@@ -204,10 +235,17 @@ async function fanOutRevalidate(upstreams, req, res) {
   res.end(chosen.body);
 }
 
-function proxy(upstream, req, res) {
+function proxy(upstream, req, res, { headerTimeoutMs, log }) {
   upstream.inflight += 1;
   let released = false;
+  const headerTimer = setTimeout(() => {
+    log(`frontend worker on :${upstream.port} sent no response in ${Math.round(headerTimeoutMs / 1000)}s: 504 ${req.method} ${req.url}`);
+    res.writeHead(504, { "content-type": "text/plain", "cache-control": "no-store" });
+    res.end("Gateway Timeout");
+    proxyReq.destroy();
+  }, headerTimeoutMs);
   const release = () => {
+    clearTimeout(headerTimer);
     if (released) return;
     released = true;
     upstream.inflight -= 1;
@@ -215,6 +253,7 @@ function proxy(upstream, req, res) {
   const proxyReq = http.request(
     { host: upstream.host, port: upstream.port, method: req.method, path: req.url, headers: stripHopByHop(req.headers), agent: upstream.agent },
     (proxyRes) => {
+      clearTimeout(headerTimer);
       // A 304 carries the Vary its 200 would have (RFC 9110 15.4.5).
       const varies = compressible(proxyRes) || proxyRes.statusCode === 304;
       const encoding = varies && req.method !== "HEAD" && proxyRes.statusCode !== 304 ? pickEncoding(req.headers["accept-encoding"]) : null;
@@ -230,12 +269,14 @@ function proxy(upstream, req, res) {
       });
     }
   );
-  proxyReq.on("error", () => {
+  proxyReq.on("error", (error) => {
     release();
+    if (res.writableEnded || res.destroyed) return; // answered with the 504 above, or the client left
     if (res.headersSent) {
       res.destroy();
       return;
     }
+    log(`frontend worker on :${upstream.port} failed: 502 ${req.method} ${req.url} (${error.code || error.message})`);
     res.writeHead(502, { "content-type": "text/plain", "cache-control": "no-store" });
     res.end("Bad Gateway");
   });
@@ -258,7 +299,14 @@ export function pickUpstream(upstreams, start = 0) {
   return best;
 }
 
-export function createBalancer(upstreams, { precompressed = new Map() } = {}) {
+export function createBalancer(upstreams, options = {}) {
+  const {
+    precompressed = new Map(),
+    headerTimeoutMs = HEADER_TIMEOUT_MS,
+    revalidateTimeoutMs = REVALIDATE_TIMEOUT_MS,
+    log = (message) => console.error(message)
+  } = options;
+  const proxyOptions = { headerTimeoutMs, log: throttledLog(log) };
   let cursor = 0;
   return http.createServer((req, res) => {
     const path = (req.url || "").split("?")[0];
@@ -269,7 +317,7 @@ export function createBalancer(upstreams, { precompressed = new Map() } = {}) {
         res.end('{"error":"worker restarting"}');
         return;
       }
-      void fanOutRevalidate(upstreams, req, res);
+      void fanOutRevalidate(upstreams, req, res, revalidateTimeoutMs);
       return;
     }
     // The app defines no Server Actions; a Next-Action call is a scanner, and Next would log
@@ -286,12 +334,51 @@ export function createBalancer(upstreams, { precompressed = new Map() } = {}) {
       res.end("No worker available");
       return;
     }
-    proxy(upstream, req, res);
+    proxy(upstream, req, res, proxyOptions);
   });
 }
 
 export function makeUpstream(port, host = "127.0.0.1") {
   return { host, port, up: false, inflight: 0, agent: new http.Agent({ keepAlive: true }) };
+}
+
+// One bounded GET /healthz: true on a 200.
+export function probeWorker(upstream, timeoutMs = PROBE_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const request = http.get({ host: upstream.host, port: upstream.port, path: "/healthz", agent: false }, (response) => {
+      response.on("error", () => {});
+      response.resume();
+      done(response.statusCode === 200);
+    });
+    const timer = setTimeout(() => done(false), timeoutMs);
+    const done = (alive) => {
+      clearTimeout(timer);
+      resolve(alive);
+      if (!alive) request.destroy();
+    };
+    request.on("error", () => done(false));
+  });
+}
+
+// A worker that hangs without exiting keeps its share of the traffic and blocks every revalidation, and
+// nothing restarts it. `round()` probes the running workers ({ index, upstream, child }, only those already
+// up: waitUntilListening owns a starting one) and kills one after `maxFailures` missed rounds; its exit handler
+// starts it again. A round nobody answers counts for no one: then the host is starved, not a worker.
+export function createWatchdog(running, options = {}) {
+  const { probe = probeWorker, maxFailures = PROBE_MAX_FAILURES, log = (message) => console.error(message) } = options;
+  const failures = new WeakMap(); // per child, so a restarted worker starts from zero
+  return async function round() {
+    const workers = running();
+    const alive = await Promise.all(workers.map(({ upstream }) => probe(upstream)));
+    if (!alive.some(Boolean)) return;
+    workers.forEach(({ index, child }, i) => {
+      const count = alive[i] ? 0 : (failures.get(child) || 0) + 1;
+      failures.set(child, count);
+      if (count < maxFailures) return;
+      log(`frontend worker ${index} missed ${count} health checks in a row; killing it`);
+      child.kill("SIGKILL");
+    });
+  };
 }
 
 // Polls the worker's /healthz until it answers 200, backing off from 200 ms to
@@ -377,6 +464,9 @@ function main() {
   };
 
   upstreams.forEach((_, index) => start(index, 0));
+
+  const watchdog = createWatchdog(() => upstreams.flatMap((upstream, index) => (upstream.up && !stopping ? [{ index, upstream, child: children.get(index) }] : [])));
+  setInterval(() => void watchdog(), PROBE_INTERVAL_MS).unref();
 
   const staticDir = nodePath.resolve(process.env.FRONTEND_STATIC_DIR || ".next/static");
   const precompressed = indexPrecompressed(staticDir);

@@ -2,8 +2,6 @@ import type { MovieDetail } from "@/lib/types";
 
 export const NAV_SOURCE_KEYS = ["home", "phim-le", "phim-bo", "tv-shows", "hoat-hinh"] as const;
 
-export type NavSourceKey = typeof NAV_SOURCE_KEYS[number];
-
 export const LIST_RATING_SORT = "rating";
 // Mirrors RATING_SORT_TYPES in backend/src/ratingSort.js.
 export const LIST_RATING_SORT_TYPES = ["phim-le", "phim-bo", "tv-shows"] as const;

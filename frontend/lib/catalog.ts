@@ -11,26 +11,16 @@
  * only by `sha256(upstreamUrl)+variant`, so phim.bluesia.net and film.bluesia.net
  * reuse the exact same `/m` and `/d` objects.
  */
-import type { CardView, HomePayload, ListPayload, MovieCard, ReviewSummary } from "@/lib/types";
+import type { CardView, ListPayload, MovieCard, ReviewSummary } from "@/lib/types";
 import { normalizePage } from "@/lib/navigation";
 
 export const CATALOG_BASE = "https://img.bluesia.net";
 type RawItem = Record<string, any>;
 
-const cache = new Map<string, { data: unknown; time: number }>();
-const CACHE_TTL = 5 * 60 * 1000;
-
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const noStore = init?.cache === "no-store";
-  if (!noStore) {
-    const entry = cache.get(url);
-    if (entry && Date.now() - entry.time < CACHE_TTL) return entry.data as T;
-  }
   const res = await fetch(url, { headers: { Accept: "application/json" }, ...init });
   if (!res.ok) throw new Error(`Catalog API ${res.status}: ${url}`);
-  const data = (await res.json()) as T;
-  if (!noStore) cache.set(url, { data, time: Date.now() });
-  return data;
+  return (await res.json()) as T;
 }
 
 function num(value: unknown) {
@@ -140,12 +130,6 @@ function listPayload(payload: any, fallbackTitle: string, page: number): ListPay
   };
 }
 
-export async function getList(type: string, page = 1): Promise<ListPayload> {
-  const safePage = normalizePage(page);
-  const payload = await fetchJson(`${CATALOG_BASE}/api/list?type=${encodeURIComponent(type)}&page=${safePage}`);
-  return listPayload(payload, "Danh sách phim", safePage);
-}
-
 export async function searchMovies(keyword: string, page = 1): Promise<ListPayload> {
   const q = keyword.trim();
   const safePage = normalizePage(page);
@@ -156,25 +140,6 @@ export async function searchMovies(keyword: string, page = 1): Promise<ListPaylo
   );
   const result = listPayload(payload, `Tìm kiếm: ${q}`, safePage);
   return { ...result, title: `Tìm kiếm: ${q}` };
-}
-
-export async function getHome(): Promise<HomePayload> {
-  const data = await fetchJson<any>(`${CATALOG_BASE}/api/home-data`);
-  const hero = (Array.isArray(data?.heroMovies) ? data.heroMovies : []).map(normalizeCard);
-  const section = (raw: any, title: string, href: string) => ({
-    title,
-    href,
-    items: (Array.isArray(raw?.items) ? raw.items : []).map(normalizeCard) as MovieCard[]
-  });
-  return {
-    hero,
-    sections: [
-      section(data?.newMovies, "Phim mới cập nhật", "/list/phim-moi-cap-nhat"),
-      section(data?.phimLe, "Phim lẻ", "/list/phim-le"),
-      section(data?.phimBo, "Phim bộ", "/list/phim-bo"),
-      section(data?.hoatHinh, "Hoạt hình", "/list/hoat-hinh")
-    ].filter((entry) => entry.items.length)
-  };
 }
 
 const textItems = (value: unknown) =>

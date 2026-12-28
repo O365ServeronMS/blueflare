@@ -46,6 +46,92 @@ describe("getMovieServer", () => {
   });
 });
 
+describe("API connection and deadline", () => {
+  const refused = (code = "ECONNREFUSED") => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
+  const ok = () => reply(200, { movie: { name: "A", slug: "a" }, episodes: [] });
+  afterEach(() => vi.useRealTimers());
+
+  it("waits out an API restart: connection errors are retried every 500 ms", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      calls += 1;
+      if (calls <= 10) throw refused(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "EHOSTUNREACH", "UND_ERR_SOCKET"][calls % 6]);
+      return ok();
+    }));
+    const movie = getMovieServer("restart");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await movie)?.slug).toBe("a");
+    expect(calls).toBe(11);
+  });
+
+  it("gives up after 12 s of connection errors", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => { throw refused(); });
+    vi.stubGlobal("fetch", fetchMock);
+    let failed = 0;
+    const started = performance.now();
+    const done = getMovieServer("gone").catch(() => { failed = performance.now() - started; });
+    await vi.advanceTimersByTimeAsync(13_000);
+    await done;
+    expect(failed).toBeGreaterThan(11_000);
+    expect(failed).toBeLessThanOrEqual(12_000);
+    expect(cacheLife).not.toHaveBeenCalled();
+  });
+
+  it("retries neither an HTTP error nor any other failure", async () => {
+    const http = vi.fn(async () => reply(503));
+    vi.stubGlobal("fetch", http);
+    await expect(getMovieServer("http")).rejects.toMatchObject({ status: 503 });
+    expect(http).toHaveBeenCalledTimes(1);
+    const other = vi.fn(async () => { throw new DOMException("timed out", "TimeoutError"); });
+    vi.stubGlobal("fetch", other);
+    await expect(getMovieServer("http")).rejects.toThrow("timed out");
+    expect(other).toHaveBeenCalledTimes(1);
+  });
+
+  it("a hung API ends in one short error naming the path", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(AbortSignal.abort(new DOMException("timed out", "TimeoutError")));
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => { throw init.signal!.reason; }));
+    const error = await getMovieServer("hung").catch((e) => e);
+    expect(error).not.toBeInstanceOf(DOMException);
+    expect(error.message).toBe("Catalog API gave no answer in 15s: /api/movie/hung");
+    timeout.mockRestore();
+  });
+
+  it("one signal bounds every attempt, the body included", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const signals: unknown[] = [];
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      signals.push(init.signal);
+      calls += 1;
+      if (calls === 1) throw refused();
+      return ok();
+    }));
+    await getMovieServer("deadline");
+    expect(timeout).toHaveBeenCalledTimes(1);
+    expect(timeout).toHaveBeenCalledWith(15_000);
+    expect(signals).toHaveLength(2);
+    expect(signals[0]).toBe(signals[1]);
+    timeout.mockRestore();
+  });
+
+  it("shares a failure with the next reader of the same path for a moment, then asks again", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => { throw new DOMException("timed out", "TimeoutError"); });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(getMovieServer("shared")).rejects.toThrow("timed out");
+    await expect(getMovieServer("shared")).rejects.toThrow("timed out");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await expect(getMovieServer("other-path")).rejects.toThrow("timed out");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(300);
+    vi.stubGlobal("fetch", vi.fn(async () => ok()));
+    expect((await getMovieServer("shared"))?.slug).toBe("a");
+  });
+});
+
 describe("getPersonServer", () => {
   it("returns data and the long profile on 200", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => reply(200, { data: { items: [], person: { name: "P", slug: "p" } } })));

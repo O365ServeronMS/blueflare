@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { fetchMe, resetMeForTests } from "@/lib/account-me";
+import { fetchMe, loginState, resetMeForTests } from "@/lib/account-me";
 
 const replies: Response[] = [];
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -46,15 +46,51 @@ describe("fetchMe", () => {
     expect(replies[0].bodyUsed).toBe(true);
   });
 
-  test("a network failure is not cached", async () => {
+  test.each([["a network failure", 0], ["a 502", 502]])("%s is reported, not thrown, and not cached", async (_name, status) => {
     let fail = true;
     stub(() => {
-      if (fail) throw new TypeError("offline");
-      return new Response("{}", { status: 200 });
+      if (!fail) return new Response("{}", { status: 200 });
+      if (!status) throw new TypeError("offline");
+      return new Response("{}", { status });
     });
-    await expect(fetchMe()).rejects.toThrow("offline");
+    expect(await fetchMe()).toEqual({ ok: false, status, body: null });
     fail = false;
     expect((await fetchMe()).ok).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  test("retry asks again after 1 s and 3 s, shared by every caller, and stops at the first real answer", async () => {
+    vi.useFakeTimers();
+    const statuses = [502, 502, 200];
+    stub(() => new Response(JSON.stringify({ user: { id: 1 } }), { status: statuses.shift() }));
+    const nav = fetchMe({ retry: true });
+    const store = fetchMe({ retry: true });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect((await nav).body).toEqual({ user: { id: 1 } });
+    expect(await store).toBe(await nav);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    vi.useRealTimers();
+  });
+
+  test("a guest is never asked twice", async () => {
+    stub(() => new Response("{}", { status: 401 }));
+    expect((await fetchMe({ retry: true })).status).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+test.each([
+  ["user", { ok: true, status: 200, body: { user: { id: 1 } } }],
+  ["guest", { ok: true, status: 200, body: { user: null } }],
+  ["guest", { ok: false, status: 401, body: null }],
+  ["unknown", { ok: true, status: 200, body: null }],
+  ["unknown", { ok: false, status: 502, body: null }],
+  ["unknown", { ok: false, status: 429, body: null }],
+  ["unknown", { ok: false, status: 0, body: null }],
+] as const)("loginState: %s for %j", (expected, me) => {
+  expect(loginState(me)).toBe(expected);
 });

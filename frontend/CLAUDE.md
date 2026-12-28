@@ -12,8 +12,11 @@ Not obvious from the file names:
   one means removing that guard); br/gzip-compresses text responses that arrive uncompressed
   (`no-transform` makes Next, Caddy and Cloudflare skip it); serves the q11 `.br` files the Docker build
   writes (`scripts/precompress-static.mjs`).
+  It kills a worker that misses three `/healthz` rounds (15 s apart) while another answers, and answers 504
+  when a worker sends no headers for 60 s.
 - `src/app/error.tsx` retries itself once per path per 30 s.
-- `lib/catalog-server.ts` is the cached server client (`"use cache"`, tags, `CatalogHttpError`);
+- `lib/catalog-server.ts` is the cached server client (`"use cache"`, tags, `CatalogHttpError`; one 15 s
+  deadline per read, connection errors retried for 12 s so an api deploy does not show the error page);
   `lib/catalog.ts` the browser one (calls `img.bluesia.net`).
 - `lib/features.ts`: server-only runtime flags; never import it from a `"use client"` file.
 - `lib/playback.ts`: device/source ordering; keep it centralized.
@@ -55,12 +58,15 @@ scrolling, a fixed 10-page window or bare prev/next.
   `infra/compose.yml`) inside the container `mem_limit`.
 - Refresh `CLOUDFLARE_RANGES` together with the Caddy `@authdirect` rule from cloudflare.com/ips; stale
   ranges only make the proxy fall back to the peer address.
+- Only a 401 (or a 200 without a user) from `/api/me` means logged out (`loginState`, `lib/account-me.ts`); any
+  other failure keeps the known state, and what is saved meanwhile is imported later (`blueflare:unsynced`).
 - The signup page reads the public `TURNSTILE_SITE_KEY` at runtime.
 
 ## Playback and loading
 
 - Desktop/Android prefer iframe/embed; iOS prefers native HLS. The MSE fallback dynamically imports
   only `hls.js/dist/hls.light.js`.
+- A title without a playable link shows "Chưa có nguồn phim" instead of Play and mounts no player.
 - Never mount an embed iframe or autoplay media before an explicit Play action.
 - Eager/high-priority images: the first home hero, the movie backdrop and the first two `/list`
   posters (the LCP); all others are lazy and keep their aspect ratio. Hero and backdrop take `/i/m/`

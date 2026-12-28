@@ -1,6 +1,6 @@
 import type { MovieCard } from "@/lib/types";
 import { CATALOG_BASE } from "@/lib/catalog";
-import { fetchMe } from "@/lib/account-me";
+import { fetchMe, loginState } from "@/lib/account-me";
 import { discardBody } from "@/lib/utils";
 import {
   buildImportPayload,
@@ -41,12 +41,16 @@ const KEYS: Record<ListKey, string> = {
 };
 const CARDS_KEY = "blueflare:cards";
 const IMPORT_LOCK_KEY = "blueflare:import-lock";
+// Slugs saved in this browser while the API could not say who is logged in. Only these are imported into an
+// account whose first import is done: the rest of the guest lists may belong to someone else.
+const UNSYNCED_KEY = "blueflare:unsynced";
 const UPDATED_EVENT = "blueflare:local-movies-updated";
 
 let mode: StoreMode = "loading";
 let server: Record<ListKey, SlugEntry[]> = { favorites: [], history: [] };
 let started: Promise<void> | null = null;
 let importing = false;
+let loginUnknown = false;
 const listeners = new Set<() => void>();
 
 function emit() {
@@ -137,28 +141,58 @@ async function resolveMissingCards(): Promise<void> {
   );
 }
 
-function toGuest() {
+function storeOrRemove(key: string, value: unknown) {
+  if (value) localStorage.setItem(key, JSON.stringify(value));
+  else localStorage.removeItem(key);
+}
+
+type Unsynced = Partial<Record<ListKey, string[]>>;
+
+function noteUnsynced(list: ListKey, slug: string) {
+  if (!loginUnknown && !importing) return;
+  const unsynced = readJson<Unsynced>(UNSYNCED_KEY, {});
+  try {
+    localStorage.setItem(UNSYNCED_KEY, JSON.stringify({ ...unsynced, [list]: [...new Set([slug, ...(unsynced[list] ?? [])])].slice(0, LIST_LIMIT) }));
+  } catch {
+    // storage full or blocked: the entry stays in the guest list only
+  }
+}
+
+function toGuest(unknown = false) {
   mode = "guest";
+  loginUnknown = unknown;
   server = { favorites: [], history: [] };
   emit();
 }
 
-async function runImport(): Promise<void> {
+/**
+ * Sends the guest lists to the account; with `only`, just those entries. What was sent leaves the browser; what
+ * was saved while the request ran stays, noted for the next import.
+ */
+async function runImport(only?: Unsynced): Promise<void> {
   importing = true;
   const owner = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   try {
     if (!tryAcquireLock(localStorage, IMPORT_LOCK_KEY, owner, Date.now())) return;
-    const favorites = readGuestList("favorites");
-    const history = readGuestList("history");
-    rememberCards([...favorites, ...history]);
-    const res = await api("POST", "/api/me/import", buildImportPayload(favorites, history));
-    if (!res.ok) {
-      await discardBody(res);
-      return; // keep guest data; retried on the next refresh
+    const toSend = (list: ListKey) => readGuestList(list).filter((movie) => !only || only[list]?.includes(movie.slug));
+    const sent = { favorites: toSend("favorites"), history: toSend("history") };
+    if (!only || sent.favorites.length || sent.history.length) {
+      rememberCards([...sent.favorites, ...sent.history]);
+      const res = await api("POST", "/api/me/import", buildImportPayload(sent.favorites, sent.history));
+      if (!res.ok) {
+        await discardBody(res);
+        return; // keep guest data; retried on the next refresh
+      }
     }
+    const noted = readJson<Unsynced>(UNSYNCED_KEY, {});
+    const later: Unsynced = {};
     for (const list of ["favorites", "history"] as const) {
-      localStorage.removeItem(KEYS[list]);
+      const kept = readGuestList(list).filter((movie) => !sent[list].some((item) => item.slug === movie.slug && item.savedAt === movie.savedAt));
+      const slugs = (noted[list] ?? []).filter((slug) => kept.some((movie) => movie.slug === slug));
+      if (slugs.length) later[list] = slugs;
+      storeOrRemove(KEYS[list], kept.length ? kept : null);
     }
+    storeOrRemove(UNSYNCED_KEY, later.favorites || later.history ? later : null);
     window.dispatchEvent(new Event(UPDATED_EVENT));
   } catch {
     // network failure: guest data stays untouched
@@ -168,27 +202,35 @@ async function runImport(): Promise<void> {
   }
 }
 
+/** null when the API fails: the list already shown stays, and so does the login. */
 async function fetchList(list: ListKey): Promise<SlugEntry[] | null> {
-  const res = await api("GET", `/api/me/${list}`);
-  if (!res.ok) return discardBody(res).then(() => null);
-  return parseServerItems(await res.json().catch(() => null));
+  try {
+    const res = await api("GET", `/api/me/${list}`);
+    if (!res.ok) return discardBody(res).then(() => null);
+    return parseServerItems(await res.json().catch(() => null));
+  } catch {
+    return null;
+  }
 }
 
 // `fresh` is false only for the first load, which shares GlobalNav's request.
 async function refresh(fresh = true): Promise<void> {
-  try {
-    const me = await fetchMe({ fresh });
-    const body = me.ok ? me.body : null;
-    if (!body?.user) return toGuest();
-    if (shouldImport(body.imported, importing)) await runImport();
-    const [favorites, history] = await Promise.all([fetchList("favorites"), fetchList("history")]);
-    server = { favorites: favorites ?? server.favorites, history: history ?? server.history };
-    mode = "user";
-    emit();
-    void resolveMissingCards();
-  } catch {
-    if (mode === "loading") toGuest();
+  const me = await fetchMe({ fresh, retry: mode === "loading" });
+  const login = loginState(me);
+  if (login === "unknown") {
+    if (mode === "loading") toGuest(true);
+    return;
   }
+  if (login === "guest") return toGuest();
+  const unsynced = readJson<Unsynced | null>(UNSYNCED_KEY, null);
+  if (shouldImport(me.body.imported, importing)) await runImport();
+  else if (unsynced && !importing) await runImport(unsynced);
+  const [favorites, history] = await Promise.all([fetchList("favorites"), fetchList("history")]);
+  server = { favorites: favorites ?? server.favorites, history: history ?? server.history };
+  mode = "user";
+  loginUnknown = false;
+  emit();
+  void resolveMissingCards();
 }
 
 function start(): Promise<void> {
@@ -260,9 +302,11 @@ export async function toggleFavorite(movie: MovieCard): Promise<void> {
     return;
   }
   const current = readGuestList("favorites");
+  const saved = current.some((item) => item.slug === movie.slug);
+  if (!saved) noteUnsynced("favorites", movie.slug);
   writeGuestList(
     "favorites",
-    current.some((item) => item.slug === movie.slug)
+    saved
       ? current.filter((item) => item.slug !== movie.slug)
       : [{ ...movie, savedAt: Date.now() }, ...current]
   );
@@ -284,6 +328,7 @@ export async function recordHistory(movie: MovieCard, ep?: EpisodeRef): Promise<
     );
     return;
   }
+  noteUnsynced("history", movie.slug);
   writeGuestList("history", pushGuestHistory(readGuestList("history"), movie, Date.now(), ep));
 }
 

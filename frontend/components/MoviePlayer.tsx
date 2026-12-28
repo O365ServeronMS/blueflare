@@ -144,7 +144,7 @@ export function MoviePlayer({
             ) : playbackSource === null ? (
               <div className="grid h-full place-items-center p-6 text-center text-body text-silver">Đang chuẩn bị player…</div>
             ) : (
-              <div className="grid h-full place-items-center p-6 text-center text-body text-silver">No playable source.</div>
+              <div className="grid h-full place-items-center p-6 text-center text-body text-silver">Nguồn này không phát được. Hãy chọn nguồn hoặc tập khác.</div>
             )}
           </div>
         </div>

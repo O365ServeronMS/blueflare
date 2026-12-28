@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { canPlayNativeHls, type PlaybackMode } from "@/lib/playback";
 
 type HlsErrorData = {
+  details?: string;
   fatal?: boolean;
   type?: string;
 };
@@ -28,6 +29,7 @@ type HlsConstructor = {
   };
   Events: {
     ERROR: string;
+    FRAG_BUFFERED: string;
   };
   isSupported: () => boolean;
 };
@@ -51,6 +53,10 @@ const DEFAULT_HLS_BUFFER_CONFIG = {
   fragLoadingMaxRetry: 4,
   fragLoadingRetryDelay: 1000,
 };
+
+// A fatal error means hls.js has already used up its own retries.
+const MAX_RECOVERIES = 2;
+const MEDIA_RECOVERY_WINDOW_MS = 60_000;
 
 let hlsModulePromise: Promise<{ default: HlsConstructor }> | null = null;
 
@@ -143,25 +149,45 @@ export function HlsVideo({
         }
 
         const hls = new Hls(getHlsBufferConfig());
+        let played = false;
+        let networkRecoveries = 0;
+        let mediaRecoveries = 0;
+        let lastMediaRecovery = 0;
         const onHlsError: HlsListener = (_event, data) => {
           if (!data.fatal || disposed) return;
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            hls.startLoad();
-            return;
-          }
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
-            return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !/^(manifest|level)/.test(data.details || "")) {
+            networkRecoveries += 1;
+            // A source that never delivered a segment is dead. One that did may be a dropped connection,
+            // which has time to come back while the buffer still plays.
+            if ((played && networkRecoveries <= MAX_RECOVERIES) || video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
+              hls.startLoad();
+              return;
+            }
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            const now = Date.now();
+            if (now - lastMediaRecovery > MEDIA_RECOVERY_WINDOW_MS) mediaRecoveries = 0;
+            lastMediaRecovery = now;
+            mediaRecoveries += 1;
+            if (mediaRecoveries <= MAX_RECOVERIES) {
+              hls.recoverMediaError();
+              return;
+            }
           }
           hls.destroy();
           hlsInstance = null;
           fail("Không thể phục hồi phiên phát HLS.");
         };
+        const onFragBuffered = () => {
+          played = true;
+          networkRecoveries = 0;
+        };
 
         hlsInstance = hls;
         hls.on(Hls.Events.ERROR, onHlsError as (...args: never[]) => void);
+        hls.on(Hls.Events.FRAG_BUFFERED, onFragBuffered);
         cleanupListeners.push(() => {
           hls.off(Hls.Events.ERROR, onHlsError as (...args: never[]) => void);
+          hls.off(Hls.Events.FRAG_BUFFERED, onFragBuffered);
         });
         hls.loadSource(src);
         hls.attachMedia(video);

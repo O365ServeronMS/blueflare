@@ -49,9 +49,9 @@ const payload = {
   episodes: [{ server_name: "KKPhim · Vietsub", server_data: [{ name: "Full", slug: "full", link_m3u8: "https://cdn.test/a.m3u8", link_embed: "https://player.test/?url=a" }] }]
 };
 
-async function renderMovie() {
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 })));
-  return MoviePage({ params: Promise.resolve({ slug: "one-last-shot" }), searchParams: Promise.resolve({}) });
+async function renderMovie(episodes: unknown[] = payload.episodes, query: Record<string, string> = {}) {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ...payload, episodes }), { status: 200 })));
+  return MoviePage({ params: Promise.resolve({ slug: "one-last-shot" }), searchParams: Promise.resolve(query) });
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -100,5 +100,28 @@ describe("movie page stored card", () => {
     const [actions] = findAll(tree, MovieActions);
     const [player] = findAll(tree, MoviePlayer);
     expect(player.props.movie).toBe(actions.props.movie);
+  });
+});
+
+describe("movie page without a source", () => {
+  const playLinks = (tree: ReactNode) => findAll(tree, "a").filter((link) => String(link.props.href).includes("play=1"));
+  const label = (tree: ReactNode) => findAll(tree, "p").filter((p) => p.props.children === "Chưa có nguồn phim");
+
+  test("a playable title has the play button and the player, not the label", async () => {
+    const tree = await renderMovie();
+    expect(playLinks(tree).length).toBeGreaterThan(0);
+    expect(findAll(tree, MoviePlayer)).toHaveLength(1);
+    expect(label(tree)).toHaveLength(0);
+  });
+
+  test.each([
+    ["no episode", []],
+    ["an episode without links (trailer rows)", [{ server_name: "KKPhim", server_data: [{ name: "", slug: "", link_m3u8: "", link_embed: "" }] }]]
+  ])("%s: the label replaces the button, and ?play=1 opens no player", async (_name, episodes) => {
+    const tree = await renderMovie(episodes, { play: "1" });
+    expect(label(tree)).toHaveLength(1);
+    expect(playLinks(tree)).toHaveLength(0);
+    expect(findAll(tree, MoviePlayer)).toHaveLength(0);
+    expect(findAll(tree, MovieActions)).toHaveLength(1);
   });
 });

@@ -96,6 +96,7 @@ export default async function MoviePage({ params, searchParams }: { params: Para
     : serverParam !== null
       ? (Number.isInteger(requestedServer) && requestedServer >= 0 ? requestedServer : 0)
       : resolveServerIndex(movie.episodes, undefined, urlParams.get("ep") || undefined);
+  const playable = movie.episodes.some((item) => item.serverData.some((entry) => entry.linkEmbed || entry.linkM3u8));
   const server = movie.episodes[serverIndex] || movie.episodes[0];
   const episode = findEpisodeByWatchKey(server, urlParams.get("ep") || undefined);
   const activeEpisodeKey = episode ? episodeWatchKey(episode, server?.serverData.indexOf(episode) ?? 0) : "";
@@ -140,7 +141,9 @@ export default async function MoviePage({ params, searchParams }: { params: Para
               copyClassName="text-body leading-6 text-silver"
             />
             <div className="bf-hero-actions mt-6 flex flex-wrap items-center gap-3">
-              <a href={playerHref} className="bf-play-cta"><Play className="h-5 w-5 fill-current" aria-hidden="true" />Phát</a>
+              {playable
+                ? <a href={playerHref} className="bf-play-cta"><Play className="h-5 w-5 fill-current" aria-hidden="true" />Phát</a>
+                : <p className="flex min-h-12 items-center text-body font-bold text-silver">Chưa có nguồn phim</p>}
               <MovieActions movie={movieCard} />
             </div>
           </div>
@@ -149,23 +152,25 @@ export default async function MoviePage({ params, searchParams }: { params: Para
 
       <ReviewVerdict summary={movie.reviewSummary} />
 
-      <section id="player" className="bf-content-width bf-page-gutter scroll-mt-16 pt-4">
-        <MoviePlayer
-          embedSrc={episode?.linkEmbed}
-          episodeKey={activeEpisodeKey}
-          episodeLabel={`${server?.serverName || "Server"} · ${episode?.name || "Tập phim"}`}
-          episodeName={episode?.name}
-          hlsSrc={episode?.linkM3u8}
-          initialOpen={urlParams.get("play") === "1"}
-          movie={movieCard}
-          poster={movie.thumb || movie.poster}
-          serverName={server?.serverName}
-          title={`${movie.name} - ${episode?.name || "Tập phim"}`}
-        />
-      </section>
+      {playable ? (
+        <section id="player" className="bf-content-width bf-page-gutter scroll-mt-16 pt-4">
+          <MoviePlayer
+            embedSrc={episode?.linkEmbed}
+            episodeKey={activeEpisodeKey}
+            episodeLabel={`${server?.serverName || "Server"} · ${episode?.name || "Tập phim"}`}
+            episodeName={episode?.name}
+            hlsSrc={episode?.linkM3u8}
+            initialOpen={urlParams.get("play") === "1"}
+            movie={movieCard}
+            poster={movie.thumb || movie.poster}
+            serverName={server?.serverName}
+            title={`${movie.name} - ${episode?.name || "Tập phim"}`}
+          />
+        </section>
+      ) : null}
 
       <div className="bf-content-width bf-page-gutter">
-        {movie.episodes.length ? (
+        {playable ? (
           <section className="mt-10" aria-labelledby="episodes-heading">
             <h2 id="episodes-heading" className="text-heading font-bold text-white">Chọn nguồn Phát</h2>
             <div className="mt-5 space-y-5">

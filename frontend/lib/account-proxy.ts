@@ -1,3 +1,5 @@
+import { isConnectionError } from "@/lib/utils";
+
 /**
  * Same-origin proxy from the browser to the internal account API
  * (/api/auth/*, /api/me/*). The browser never sees the session token: it lives
@@ -6,7 +8,11 @@
 
 export const SESSION_COOKIE = "bf_session";
 export const BODY_LIMIT_BYTES = 32 * 1024;
+// One deadline for every try of a call.
 const UPSTREAM_TIMEOUT_MS = 10_000;
+// An api deploy closes the port for a few seconds; a click on a favorite waits it out instead of being undone.
+const CONNECT_RETRY_MS = 500;
+const CONNECT_RETRY_BUDGET_MS = 8_000;
 const SLUG_MAX = 200;
 
 function apiBase() {
@@ -242,14 +248,25 @@ async function callApi(request: Request, path: string, method: string, opts: { t
   if (ip) headers["X-Forwarded-For"] = ip;
   // Headers are built from scratch: nothing the client sent (authorization,
   // forwarded, x-forwarded-for, cookie...) is passed through.
-  return fetch(`${apiBase()}${path}`, {
+  const init: RequestInit = {
     method,
     headers,
     body: opts.body ?? undefined,
     cache: "no-store",
     redirect: "manual",
     signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
-  });
+  };
+  // A connection can also break after the API did the work, so only what may be done twice is sent again.
+  const repeatable = (method === "PUT" || method === "DELETE") && path.startsWith("/api/me/");
+  const started = performance.now();
+  for (;;) {
+    try {
+      return await fetch(`${apiBase()}${path}`, init);
+    } catch (error) {
+      if (!repeatable || !isConnectionError(error) || performance.now() - started + CONNECT_RETRY_MS > CONNECT_RETRY_BUDGET_MS) throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, CONNECT_RETRY_MS));
+  }
 }
 
 function passthroughHeaders(upstream: Response) {

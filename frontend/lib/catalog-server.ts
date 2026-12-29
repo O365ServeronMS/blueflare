@@ -2,7 +2,7 @@ import { cacheLife, cacheTag } from "next/cache";
 import { normalizedEpisodeName, normalizedEpisodeSlug } from "@/lib/episodes";
 import { normalizeCard, normalizeReviewSummary } from "@/lib/catalog";
 import { listSortFromQuery, normalizePage } from "@/lib/navigation";
-import { discardBody } from "@/lib/utils";
+import { discardBody, isConnectionError } from "@/lib/utils";
 import type { EpisodeServer, HomePayload, ListPayload, MovieCard, MovieDetail, PersonCredit, PersonPayload } from "@/lib/types";
 
 const INTERNAL_CATALOG_BASE = (process.env.INTERNAL_CATALOG_URL || process.env.CATALOG_BASE_URL || "https://img.bluesia.net").replace(/\/$/, "");
@@ -19,17 +19,11 @@ const REQUEST_DEADLINE_MS = 15_000;
 // An api deploy closes the port for a few seconds; waiting it out keeps the page (and Cloudflare's copy) right.
 const CONNECT_RETRY_MS = 500;
 const CONNECT_RETRY_BUDGET_MS = 12_000;
-const CONNECTION_ERRORS = new Set(["ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "UND_ERR_SOCKET"]);
 
 // generateMetadata and the page read the same movie, and Next repeats a failed cached read for the second caller:
 // for a moment a failure is shared, so one page does not wait out the deadline twice.
 const FAILURE_SHARED_MS = 250;
 const failures = new Map<string, unknown>();
-
-function isConnectionError(error: unknown) {
-  const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
-  return typeof cause?.code === "string" && CONNECTION_ERRORS.has(cause.code);
-}
 
 // GET only: a retried request must be safe to repeat. `body` is null on any non-ok status.
 async function catalogRequest<T>(path: string, init?: { cache?: RequestCache }): Promise<{ status: number; body: T | null }> {

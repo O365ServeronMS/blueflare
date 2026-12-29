@@ -12,6 +12,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest"
 
 const CLUSTER = resolve(__dirname, "cluster.mjs");
 const FAKE_WORKER = resolve(__dirname, "__fixtures__/fake-worker.mjs");
+const FAST_TIMERS = resolve(__dirname, "__fixtures__/fast-timers.mjs");
 const WORKERS = 2;
 
 type Reply = { status: number; headers: http.IncomingHttpHeaders; body: string };
@@ -55,8 +56,8 @@ async function freeRun(count: number): Promise<number> {
   throw new Error("no free port run");
 }
 
-function spawnCluster(port: number, workerBase: number, env: Record<string, string> = {}): ChildProcess {
-  const cluster = spawn(process.execPath, [CLUSTER], {
+function spawnCluster(port: number, workerBase: number, env: Record<string, string> = {}, nodeArgs: string[] = []): ChildProcess {
+  const cluster = spawn(process.execPath, [...nodeArgs, CLUSTER], {
     env: {
       ...process.env,
       PORT: String(port),
@@ -84,6 +85,17 @@ function request(method: string, path: string, body?: string, extraHeaders: Reco
     });
     req.on("error", fail);
     req.end(body);
+  });
+}
+
+/** Sends these bytes as they are and resolves with the status line of the answer ("" when there was none). */
+function raw(bytes: string): Promise<string> {
+  return new Promise((done) => {
+    let answer = "";
+    const socket = net.connect(publicPort, "127.0.0.1", () => socket.write(bytes));
+    socket.on("data", (chunk) => (answer += chunk));
+    socket.on("error", () => {});
+    socket.on("close", () => done(answer.split("\r\n")[0]));
   });
 }
 
@@ -233,6 +245,60 @@ describe("cluster.mjs as a process", () => {
         expect(replies.map((reply) => reply.status).sort()).toEqual([200, 502]);
         expect(seen).toEqual(["/phim/a", "/phim/b"]);
       }
+    }
+  }, 30_000);
+
+  test("a Trailer header on a request without a chunked body does not take the balancer down", async () => {
+    await waitForAllWorkers();
+    const head = "Host: x\r\nConnection: close\r\nTrailer: x\r\nTE: trailers\r\n";
+    expect(await raw(`GET / HTTP/1.1\r\n${head}\r\n`)).toBe("HTTP/1.1 200 OK");
+    expect(await raw(`POST / HTTP/1.1\r\n${head}Content-Length: 3\r\n\r\nabc`)).toBe("HTTP/1.1 200 OK");
+    expect(child.exitCode).toBeNull();
+  }, 30_000);
+
+  test("does not exit while one worker hangs and the other is still starting", async () => {
+    const port = await freeRun(1);
+    const workerBase = await freeRun(WORKERS);
+    const stall = join(logDir, `stall-boot-${workerBase + 1}`);
+    writeFileSync(stall, "");
+    const cluster = spawnCluster(port, workerBase, {}, ["--import", FAST_TIMERS]);
+    extra.push(cluster);
+    const { pid } = await until("the first worker up", async () => JSON.parse((await request("GET", "/", undefined, {}, port)).body));
+    try {
+      const hung = request("GET", "/__hang", undefined, {}, port).catch(() => {});
+      await new Promise((done) => setTimeout(done, 7_000)); // eleven rounds
+      expect(cluster.exitCode).toBeNull();
+      process.kill(pid, "SIGKILL");
+      await hung;
+    } finally {
+      try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      rmSync(stall, { force: true });
+    }
+  }, 30_000);
+
+  test("exits, workers included, when every worker hangs, so that Docker starts the container again", async () => {
+    const port = await freeRun(1);
+    const workerBase = await freeRun(WORKERS);
+    const cluster = spawnCluster(port, workerBase, {}, ["--import", FAST_TIMERS]);
+    extra.push(cluster);
+    const exit = new Promise<number | null>((done) => cluster.once("exit", (code) => done(code)));
+    const pids = new Set<number>();
+    await until("both workers up", async () => {
+      pids.add(JSON.parse((await request("GET", "/", undefined, {}, port)).body).pid);
+      return pids.size === WORKERS ? true : undefined;
+    });
+    try {
+      // The least busy worker gets the next request, so this blocks both.
+      const hung = Array.from({ length: WORKERS }, () => request("GET", "/__hang", undefined, {}, port).catch(() => {}));
+      expect(await Promise.race([exit, new Promise((done) => setTimeout(() => done("still running"), 15_000))])).toBe(1);
+      await Promise.all(hung);
+      expect(output).toMatch(/no frontend worker answered a visitor or 8 health checks in a row/);
+      for (let i = 0; i < WORKERS; i += 1) {
+        await until(`worker ${i} port closed`, async () => ((await portFree(workerBase + i)) ? true : undefined), 3_000);
+      }
+    } finally {
+      // A worker that hangs ignores the SIGTERM that afterAll causes.
+      for (const pid of pids) try { process.kill(pid, "SIGKILL"); } catch { /* gone, as it should be */ }
     }
   }, 30_000);
 

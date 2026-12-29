@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { MovieCard } from "@/lib/types";
 
 type Store = typeof import("@/lib/movie-store");
-type Call = { method: string; url: string; body?: unknown; credentials?: RequestCredentials };
+type Call = { method: string; url: string; body?: unknown; credentials?: RequestCredentials; signal?: AbortSignal | null };
 type Handler = (call: Call) => Response | Promise<Response>;
 
 const card = (slug: string): MovieCard => ({ slug, name: `Phim ${slug}`, poster: `https://img.test/i/d/${slug}.webp`, thumb: `https://img.test/i/m/${slug}.webp` });
@@ -17,7 +17,7 @@ function mockFetch(routes: Record<string, Handler>) {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = String(input);
     const method = (init.method || "GET").toUpperCase();
-    const call: Call = { method, url, credentials: init.credentials, body: init.body ? JSON.parse(String(init.body)) : undefined };
+    const call: Call = { method, url, credentials: init.credentials, signal: init.signal, body: init.body ? JSON.parse(String(init.body)) : undefined };
     calls.push(call);
     const path = url.replace(/^https:\/\/img\.bluesia\.net/, "").split("?")[0];
     const handler = routes[`${method} ${path}`] ?? routes[`${method} ${path.replace(/\/[^/]+$/, "/*")}`];
@@ -520,6 +520,64 @@ describe("signed-in user (server lists)", () => {
     await store.toggleFavorite(card("a")); // the heart was still empty; the account already has it
     expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
     expect(store.isInList("favorites", "a")).toBe(true);
+  });
+
+  test("the writes of one list are sent one after another, whether the one before worked or not; the other list does not wait", async () => {
+    const answers: ((response: Response | Promise<Response>) => void)[] = [];
+    const held = () => new Promise<Response>((resolve) => answers.push(resolve));
+    mockFetch({
+      ...me(),
+      "GET /api/me/favorites": () => json(200, { items: [] }),
+      "GET /api/me/history": () => json(200, { items: [] }),
+      "PUT /api/me/favorites/*": held,
+      "DELETE /api/me/favorites/*": held,
+      "PUT /api/me/history/*": () => json(200, {}),
+      "GET /api/cards": () => json(503, {}),
+    });
+    const store = await loadStore();
+    await store.refreshAccountStore();
+    const sent = () => calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${c.url}`);
+    const clicks: Promise<void>[] = [];
+    for (const [slug, save] of [["a", true], ["a", false], ["b", true]] as const) {
+      clicks.push(store.toggleFavorite(card(slug), save));
+      await new Promise((resolve) => setTimeout(resolve)); // each click is its own event
+    }
+    await store.recordHistory(card("c"));
+    expect(store.isInList("favorites", "b")).toBe(true); // the page does not wait
+    expect(sent()).toEqual(["PUT /api/me/favorites/a", "PUT /api/me/history/c"]);
+    answers[0](Promise.reject(new TypeError("fetch failed")));
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    expect(sent()[2]).toBe("DELETE /api/me/favorites/a");
+    answers[1](json(200, {}));
+    await vi.waitFor(() => expect(answers).toHaveLength(3));
+    answers[2](json(200, {}));
+    await Promise.all(clicks);
+    expect(sent()).toHaveLength(4);
+    expect([store.isInList("favorites", "a"), store.isInList("favorites", "b")]).toEqual([false, true]);
+  });
+
+  test("a write that gets no answer is given up after a while, so the next one is sent and the list is read again", async () => {
+    const lost = ({ signal }: Call) => new Promise<Response>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+    mockFetch({
+      ...me(),
+      "GET /api/me/favorites": () => json(200, { items: calls.some((c) => c.url.endsWith("/b")) ? [{ slug: "b", savedAt: 2 }, { slug: "other-device", savedAt: 1 }] : [] }),
+      "GET /api/me/history": () => json(200, { items: [] }),
+      "PUT /api/me/favorites/a": lost,
+      "PUT /api/me/favorites/b": () => json(200, {}),
+      "GET /api/cards": () => json(503, {}),
+    });
+    const store = await loadStore();
+    await store.refreshAccountStore();
+    vi.useFakeTimers();
+    const clicks = ["a", "b"].map((slug) => store.toggleFavorite(card(slug)));
+    const sent = () => calls.filter((c) => c.method === "PUT").map((c) => c.url);
+    await vi.advanceTimersByTimeAsync(20_000); // longer than the account proxy needs to give its answer
+    expect(sent()).toEqual(["/api/me/favorites/a"]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(sent()).toEqual(["/api/me/favorites/a", "/api/me/favorites/b"]);
+    await Promise.all(clicks);
+    await store.refreshAccountStore();
+    expect([store.isInList("favorites", "b"), store.isInList("favorites", "other-device")]).toEqual([true, true]);
   });
 
   test("a list answer that overlaps a write is dropped, whichever of the two ends first; the next one counts", async () => {

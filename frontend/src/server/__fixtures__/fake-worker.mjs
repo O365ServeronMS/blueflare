@@ -4,8 +4,9 @@
 // makes the revalidate endpoint answer 500; GET /__exit kills the worker; a file
 // named crash-<port> kills it (once) on the next request, before any answer;
 // /__slow?ms= answers after that long, /__stream?ms= sends its headers at once and
-// ends after that long. $FAKE_WORKER_BOOT_MS delays the listen; a file named
-// crash-boot-<port> kills the worker (once) as it starts.
+// ends after that long; /__hang blocks the event loop for good.
+// $FAKE_WORKER_BOOT_MS delays the listen; a file named crash-boot-<port> kills
+// the worker (once) as it starts; one named stall-boot-<port> keeps it from listening until it is removed.
 import http from "node:http";
 import { appendFileSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -45,6 +46,7 @@ const server = http.createServer((req, res) => {
       setTimeout(() => res.end("last"), Number(searchParams.get("ms")));
       return;
     }
+    if (pathname === "/__hang") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
     if (req.url === "/__exit") {
       res.writeHead(200, { "content-type": "application/json", connection: "close" });
       res.end(JSON.stringify({ port }), () => process.exit(1));
@@ -60,5 +62,9 @@ const server = http.createServer((req, res) => {
   });
 });
 
-setTimeout(() => server.listen(port, process.env.HOSTNAME || "127.0.0.1"), Number(process.env.FAKE_WORKER_BOOT_MS || 0));
+const listen = () => {
+  if (existsSync(join(dir, `stall-boot-${port}`))) setTimeout(listen, 50);
+  else server.listen(port, process.env.HOSTNAME || "127.0.0.1");
+};
+setTimeout(listen, Number(process.env.FAKE_WORKER_BOOT_MS || 0));
 process.on("SIGTERM", () => server.close(() => process.exit(0)));

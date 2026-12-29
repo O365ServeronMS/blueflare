@@ -128,3 +128,11 @@ export function normalizeEpisodeName(value?: string, index = 0) {
 export async function discardBody(res: Response): Promise<void> {
   await res.arrayBuffer().catch(() => undefined);
 }
+
+const CONNECTION_ERRORS = new Set(["ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "UND_ERR_SOCKET"]);
+
+/** What fetch throws when there was no connection, or it broke before the response: an api that restarts. */
+export function isConnectionError(error: unknown) {
+  const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
+  return typeof cause?.code === "string" && CONNECTION_ERRORS.has(cause.code);
+}

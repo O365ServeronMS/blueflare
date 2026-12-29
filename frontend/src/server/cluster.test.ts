@@ -97,8 +97,25 @@ describe("frontend balancer", () => {
     const port = await listen(createBalancer([worker.upstream]));
     const res = await request(port, "GET", "/list/phim-le?page=2", undefined, { "x-forwarded-for": "1.2.3.4" });
     expect(res.status).toBe(200);
+    expect(worker.upstream.answeredAt).toBeGreaterThan(0); // what the watchdog reads
     expect(res.body).toBe("a");
     expect(worker.seen[0].url).toBe("/list/phim-le?page=2");
+  });
+
+  it("keeps Trailer and TE to itself: they only concern this connection", async () => {
+    let seen: http.IncomingHttpHeaders = {};
+    const worker = http.createServer((req, res) => {
+      seen = req.headers;
+      req.resume().on("end", () => res.end("ok"));
+    });
+    const upstream = makeUpstream(await listen(worker));
+    upstream.up = true;
+    const port = await listen(createBalancer([upstream]));
+    const headers = { "transfer-encoding": "chunked", trailer: "x-sum", te: "trailers", "x-kept": "1" };
+    expect((await request(port, "POST", "/", "abc", headers)).status).toBe(200);
+    expect(seen).toMatchObject({ "transfer-encoding": "chunked", "x-kept": "1" });
+    expect(seen).not.toHaveProperty("trailer");
+    expect(seen).not.toHaveProperty("te");
   });
 
   it("answers 404 to a Server Action call without reaching a worker", async () => {
@@ -400,6 +417,100 @@ describe("watchdog", () => {
     expect(fresh.kill).not.toHaveBeenCalled();
     await round();
     expect(fresh.kill).toHaveBeenCalledOnce();
+  });
+});
+
+describe("watchdog, when nobody answers", () => {
+  function setup() {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    const workers = [0, 1].map((index) => ({ index, upstream: makeUpstream(index + 1), child: { kill: vi.fn() } }));
+    const state = { running: workers, alive: [false, false] };
+    const onSilent = vi.fn();
+    const log = vi.fn();
+    const watchdog = createWatchdog(() => state.running, { probe: async (upstream) => state.alive[upstream.port - 1], total: 2, onSilent, log });
+    // One round of the balancer's 15 s timer, whose probes take their whole 5 s and a little. `before` and `during`: how late it ran.
+    let next = performance.now();
+    const round = async ({ before = 0, during = 0, meanwhile = () => {} } = {}) => {
+      vi.advanceTimersByTime(next - performance.now() + before);
+      next = performance.now() + 15_000;
+      const done = watchdog();
+      vi.advanceTimersByTime(5_050 + during);
+      meanwhile();
+      await done;
+    };
+    const rounds = async (count: number) => {
+      for (let i = 0; i < count; i += 1) await round();
+    };
+    return { workers, state, onSilent, log, round, rounds };
+  }
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("gives up after eight rounds in a row that ran on time, and says why", async () => {
+    const { workers, onSilent, log, rounds } = setup();
+    await rounds(1); // the first one has no earlier round to measure from
+    await rounds(7);
+    expect(onSilent).not.toHaveBeenCalled();
+    await rounds(1);
+    expect(onSilent).toHaveBeenCalledOnce();
+    expect(log.mock.calls).toEqual([[expect.stringMatching(/no frontend worker answered a visitor or 8 health checks in a row/)]]);
+    for (const { child } of workers) expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  it("one answer from any worker starts the count again", async () => {
+    const { state, onSilent, round, rounds } = setup();
+    await rounds(8);
+    state.alive = [false, true];
+    await round();
+    state.alive = [false, false];
+    await rounds(7);
+    expect(onSilent).not.toHaveBeenCalled();
+    await rounds(1);
+    expect(onSilent).toHaveBeenCalledOnce();
+  });
+
+  it("a visitor who got a page since the last round is an answer too: workers too busy for a probe do not hang", async () => {
+    const { workers, onSilent, round, rounds } = setup();
+    for (let i = 0; i < 20; i += 1) await round({ meanwhile: () => { workers[i % 2].upstream.answeredAt = performance.now(); } });
+    expect(onSilent).not.toHaveBeenCalled();
+    await rounds(8); // the first of these still sees the page of the round before it
+    expect(onSilent).not.toHaveBeenCalled();
+    await rounds(1);
+    expect(onSilent).toHaveBeenCalledOnce();
+  });
+
+  it.each([{ before: 4_000 }, { during: 4_000 }])("a round that itself ran late means a stalled host: the count starts again (%o)", async (late) => {
+    const { onSilent, round, rounds } = setup();
+    for (let i = 0; i < 4; i += 1) {
+      await rounds(7);
+      await round(late);
+    }
+    await rounds(7);
+    expect(onSilent).not.toHaveBeenCalled();
+    await rounds(1);
+    expect(onSilent).toHaveBeenCalledOnce();
+  });
+
+  it("does not count while a worker is starting (boot, a replaced worker)", async () => {
+    const { workers, state, onSilent, rounds } = setup();
+    state.running = [];
+    await rounds(20);
+    state.running = [workers[0]];
+    await rounds(20);
+    expect(onSilent).not.toHaveBeenCalled();
+    state.running = workers;
+    await rounds(7);
+    expect(onSilent).not.toHaveBeenCalled();
+  });
+
+  it("asks again after the probes: a stop or a replaced worker in the last round is no reason to give up", async () => {
+    const { workers, state, onSilent, round, rounds } = setup();
+    await rounds(8);
+    await round({ meanwhile: () => { state.running = []; } }); // SIGTERM
+    state.running = workers;
+    await rounds(7);
+    await round({ meanwhile: () => { state.running = [workers[0], { ...workers[1], child: { kill: vi.fn() } }]; } });
+    await rounds(7);
+    expect(onSilent).not.toHaveBeenCalled();
   });
 });
 

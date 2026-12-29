@@ -54,6 +54,9 @@ let loginUnknown = false;
 // Per list: writes still running, and a count that moves when one starts and when it ends.
 const openWrites: Record<ListKey, number> = { favorites: 0, history: 0 };
 const writeMoves: Record<ListKey, number> = { favorites: 0, history: 0 };
+// The end of the last write of each list. The next one waits for it: the account proxy retries while the api restarts,
+// so two sent together (save, then un-save) could land in either order.
+const lastWrite: Record<ListKey, Promise<unknown>> = { favorites: Promise.resolve(), history: Promise.resolve() };
 const listeners = new Set<() => void>();
 
 function emit() {
@@ -101,14 +104,25 @@ function rememberCards(cards: readonly MovieCard[]) {
   }
 }
 
+// A phone that changes networks can leave a request open for minutes, and the next write of the list waits for it.
+// Longer than the account proxy (10 s) and a restart of the frontend, which Caddy waits out, need together.
+const ANSWER_LIMIT_MS = 30_000;
+
 async function api(method: string, path: string, body?: unknown): Promise<Response> {
-  return fetch(path, {
-    method,
-    credentials: "include",
-    cache: "no-store",
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  const controller = new AbortController(); // AbortSignal.timeout is missing in browsers we still serve
+  const timer = setTimeout(() => controller.abort(), ANSWER_LIMIT_MS);
+  try {
+    return await fetch(path, {
+      method,
+      credentials: "include",
+      cache: "no-store",
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const resolving = new Set<string>();
@@ -298,7 +312,11 @@ async function optimisticServerWrite(list: ListKey, next: SlugEntry[], request: 
         server = { ...server, [list]: value };
         emit();
       },
-      request,
+      request: () => {
+        const answer = lastWrite[list].then(request);
+        lastWrite[list] = answer.catch(() => {});
+        return answer;
+      },
       isCurrent: () => server[list] === next,
     });
   } finally {

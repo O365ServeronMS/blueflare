@@ -12,8 +12,9 @@ Not obvious from the file names:
   one means removing that guard); br/gzip-compresses text responses that arrive uncompressed
   (`no-transform` makes Next, Caddy and Cloudflare skip it); serves the q11 `.br` files the Docker build
   writes (`scripts/precompress-static.mjs`).
-  It kills a worker that misses three `/healthz` rounds (15 s apart) while another answers, and answers 504
-  when a worker sends no headers for 60 s. A bodyless GET/HEAD whose worker dies before answering is sent
+  It kills a worker that misses three `/healthz` rounds (15 s apart) while another answers, exits (Docker
+  restarts it) after eight in which no worker answers them or a visitor though it ran on time itself, and
+  answers 504 when a worker sends no headers for 60 s. A bodyless GET/HEAD whose worker dies before answering is sent
   once more to another worker. Its port opens only once a worker is ready; SIGTERM closes it, lets running
   requests finish (5 s at most), then stops the workers.
 - `src/app/error.tsx` retries itself once per path per 30 s.
@@ -24,7 +25,8 @@ Not obvious from the file names:
 - `lib/playback.ts`: device/source ordering; keep it centralized.
 - `lib/account-proxy.ts`: same-origin proxy to the API: `bf_session`, Origin check, real client IP,
   hardcoded `CLOUDFLARE_RANGES`. A failed API call goes through `logFailure`, with the `route` shape only:
-  never a path, slug, id, email or error message.
+  never a path, slug, id, email or error message. `PUT`/`DELETE` under `/api/me` retry a
+  connection error for 8 s: keep them idempotent.
 
 Tests live next to the code and must match an include glob in `vitest.config.ts`.
 

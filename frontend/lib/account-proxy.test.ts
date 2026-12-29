@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BODY_LIMIT_BYTES, clientIp, handleAuthCredentials, handleLogout, handleMe, isCloudflareAddress, resolveMePath
@@ -280,13 +282,103 @@ describe("body limit on chunked bodies", () => {
   });
 });
 
+describe("an api that restarts", () => {
+  const headers = { ...sameOrigin, cookie: `bf_session=${TOKEN}` };
+  const put = (body?: string) => handleMe(req("PUT", "/api/me/history/phim-x", headers, body), ["history", "phim-x"]);
+  const failure = (code: string) => Object.assign(new TypeError("fetch failed"), { cause: { code } });
+  let lines: string[];
+  let server: http.Server | undefined;
+
+  beforeEach(() => {
+    // Away from the clocks of the other describes: the log throttle is module state.
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout"], now: Date.parse("2029-01-01T00:00:00Z") });
+    lines = [];
+    vi.spyOn(console, "error").mockImplementation((...args) => { lines.push(args.map(String).join(" ")); });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    server?.closeAllConnections();
+    server?.close();
+    server = undefined;
+  });
+
+  it("over real sockets: a PUT waits out a closed port and a connection dropped before the answer, then lands with its body", async () => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    const listen = (port: number) => new Promise<number>((resolve) => server!.listen(port, "127.0.0.1", () => resolve((server!.address() as AddressInfo).port)));
+    const seen: string[] = [];
+    server = http.createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk) => chunks.push(chunk));
+      request.on("end", () => {
+        seen.push(`${request.method} ${request.url} ${Buffer.concat(chunks)}`);
+        if (seen.length === 1) request.socket.destroy();
+        else response.writeHead(204).end();
+      });
+    });
+    const port = await listen(0);
+    await new Promise((resolve) => server!.close(resolve));
+    vi.stubEnv("INTERNAL_CATALOG_URL", `http://127.0.0.1:${port}`);
+    const body = '{"episodeKey":"tap-1","episodeName":"1"}';
+    const answer = put(body);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await listen(port);
+    expect((await answer).status).toBe(204);
+    expect(seen).toEqual([`PUT /api/me/history/phim-x ${body}`, `PUT /api/me/history/phim-x ${body}`]);
+    expect(lines).toEqual([]);
+  });
+
+  it.each([["PUT", ["favorites", "phim-x"]], ["DELETE", ["favorites", "phim-x"]], ["DELETE", ["history"]]] as [string, string[]][])(
+    "%s %j: gives up within 8 s, with one 502 and one log line", async (method, segments) => {
+      const codes = ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "EHOSTUNREACH", "UND_ERR_SOCKET"];
+      fetchMock.mockImplementation(async () => { throw failure(codes[fetchMock.mock.calls.length % codes.length]); });
+      const started = performance.now();
+      const answer = handleMe(req(method, `/api/me/${segments.join("/")}`, headers), segments);
+      await vi.runAllTimersAsync();
+      expect((await answer).status).toBe(502);
+      const waited = performance.now() - started;
+      expect(waited).toBeGreaterThan(7_000);
+      expect(waited).toBeLessThanOrEqual(8_000);
+      expect(fetchMock.mock.calls.length).toBeGreaterThan(10);
+      expect(lines).toHaveLength(1);
+      // One deadline for all the tries, so the answer never takes longer than a call without them.
+      expect(new Set(fetchMock.mock.calls.map(([, init]) => init.signal)).size).toBe(1);
+    });
+
+  it("never sends again what is not safe to repeat, or what may have been answered", async () => {
+    const once = async (call: () => Promise<Response>, status: number) => {
+      fetchMock.mockClear();
+      expect((await call()).status).toBe(status);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    };
+    fetchMock.mockImplementation(async () => { throw failure("ECONNREFUSED"); });
+    await once(() => handleMe(req("POST", "/api/me/import", headers, "{}"), ["import"]), 502);
+    await once(() => handleMe(req("GET", "/api/me/favorites", headers), ["favorites"]), 502);
+    await once(() => handleAuthCredentials(req("POST", "/api/auth/login", headers, "{}"), "login"), 502);
+    await once(() => handleLogout(req("POST", "/api/auth/logout", headers)), 204);
+    for (const error of [new DOMException("The operation was aborted due to timeout", "TimeoutError"), failure("UND_ERR_HEADERS_TIMEOUT"), new TypeError("bad url")]) {
+      fetchMock.mockImplementation(async () => { throw error; });
+      await once(() => put(), 502);
+    }
+    for (const status of [404, 500, 503]) {
+      fetchMock.mockImplementation(async () => json(status, { error: "x" }));
+      await once(() => put(), status);
+    }
+  });
+});
+
 describe("failed API calls leave a log line", () => {
   const ID = "00000000-0000-4000-8000-000000000001";
   const SECRETS = [TOKEN, ID, "a@b.c", "hunter2", "phim-rieng-tu", "tim-kiem", "203.0.113.9"];
   const headers = { ...sameOrigin, cookie: `bf_session=${TOKEN}`, "x-forwarded-for": "173.245.48.5", "cf-connecting-ip": "203.0.113.9" };
   const login = () => handleAuthCredentials(req("POST", "/api/auth/login", headers, '{"email":"a@b.c","password":"hunter2"}'), "login");
-  const me = (method: string, segments: string[], query = "") =>
-    handleMe(req(method, `/api/me/${segments.join("/")}${query}`, headers), segments);
+  // A refused PUT or DELETE is tried again for seconds: run those pauses at once.
+  const me = async (method: string, segments: string[], query = "") => {
+    const answer = handleMe(req(method, `/api/me/${segments.join("/")}${query}`, headers), segments);
+    await vi.runAllTimersAsync();
+    return answer;
+  };
   // What Node's fetch throws; the message quotes the URL to prove that it is not logged.
   const refused = () => Object.assign(new TypeError(`fetch failed: http://api:3200/api/me/favorites/phim-rieng-tu ${TOKEN}`), { cause: { code: "ECONNREFUSED" } });
   let clock = Date.parse("2030-01-01T00:00:00Z");
@@ -294,7 +386,7 @@ describe("failed API calls leave a log line", () => {
 
   beforeEach(() => {
     // The throttle is module state: start each test an hour after the last one.
-    vi.useFakeTimers({ toFake: ["Date"], now: clock += 3_600_000 });
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout"], now: clock += 3_600_000 });
     lines = [];
     vi.spyOn(console, "error").mockImplementation((...args) => { lines.push(args.map(String).join(" ")); });
   });
@@ -351,7 +443,9 @@ describe("failed API calls leave a log line", () => {
 
   it("prints one line a minute per route and code, then says how many it skipped", async () => {
     fetchMock.mockImplementation(async () => { throw refused(); });
-    for (let i = 0; i < 50; i++) await me("PUT", ["favorites", `phim-${i}`]);
+    const calls = Array.from({ length: 50 }, (_, i) => handleMe(req("PUT", `/api/me/favorites/phim-${i}`, headers), ["favorites", `phim-${i}`]));
+    await vi.runAllTimersAsync();
+    await Promise.all(calls);
     expect(lines).toHaveLength(1);
     await me("DELETE", ["favorites", "phim-1"]);
     expect(lines).toHaveLength(2);

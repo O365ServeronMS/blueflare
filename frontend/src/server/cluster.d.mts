@@ -5,6 +5,8 @@ export interface Upstream {
   port: number;
   up: boolean;
   inflight: number;
+  /** performance.now() of the last response it sent to a visitor. */
+  answeredAt: number;
   agent: http.Agent;
 }
 
@@ -41,7 +43,13 @@ export interface RunningWorker {
 
 export function createWatchdog(
   running: () => RunningWorker[],
-  options?: { probe?: (upstream: Upstream) => Promise<boolean>; maxFailures?: number; log?: (message: string) => void }
+  options?: {
+    probe?: (upstream: Upstream) => Promise<boolean>;
+    maxFailures?: number;
+    total?: number;
+    onSilent?: () => void;
+    log?: (message: string) => void;
+  }
 ): () => Promise<void>;
 
 export interface WaitOptions {

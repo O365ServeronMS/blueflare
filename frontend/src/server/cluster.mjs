@@ -14,9 +14,14 @@ const REVALIDATE_TIMEOUT_MS = 4_000;
 const PROBE_INTERVAL_MS = 15_000;
 const PROBE_TIMEOUT_MS = 5_000;
 const PROBE_MAX_FAILURES = 3;
+// Two minutes without an answer from any worker.
+const SILENT_MAX_ROUNDS = 8;
+// From the start of one round to the end of the next: the interval, the probes, and 2 s for a busy event loop.
+const ROUND_LIMIT_MS = PROBE_INTERVAL_MS + PROBE_TIMEOUT_MS + 2_000;
 // Under Docker's 10 s stop grace. A deploy keeps the port closed for as long as this drain takes.
 const SHUTDOWN_LIMIT_MS = 5_000;
-const HOP_BY_HOP = ["connection", "keep-alive", "proxy-connection", "upgrade"];
+// `trailer` without a chunked body makes Node's http.request throw, which would take the balancer down.
+const HOP_BY_HOP = ["connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade"];
 const COMPRESSIBLE_TYPE = /^(text\/|application\/(json|javascript|manifest\+json|xml)|image\/svg\+xml)/i;
 const MIN_COMPRESS_BYTES = 1024;
 const STATIC_PREFIX = "/_next/static/";
@@ -262,6 +267,7 @@ function proxy(upstream, req, res, options, retried = false) {
     { host: upstream.host, port: upstream.port, method: req.method, path: req.url, headers: stripHopByHop(req.headers), agent: upstream.agent },
     (proxyRes) => {
       clearTimeout(headerTimer);
+      upstream.answeredAt = performance.now();
       // A 304 carries the Vary its 200 would have (RFC 9110 15.4.5).
       const varies = compressible(proxyRes) || proxyRes.statusCode === 304;
       const encoding = varies && req.method !== "HEAD" && proxyRes.statusCode !== 304 ? pickEncoding(req.headers["accept-encoding"]) : null;
@@ -370,7 +376,7 @@ export function createBalancer(upstreams, options = {}) {
 }
 
 export function makeUpstream(port, host = "127.0.0.1") {
-  return { host, port, up: false, inflight: 0, agent: new http.Agent({ keepAlive: true }) };
+  return { host, port, up: false, inflight: 0, answeredAt: -Infinity, agent: new http.Agent({ keepAlive: true }) };
 }
 
 // One bounded GET /healthz: true on a 200.
@@ -394,14 +400,32 @@ export function probeWorker(upstream, timeoutMs = PROBE_TIMEOUT_MS) {
 // A worker that hangs without exiting keeps its share of the traffic and blocks every revalidation, and
 // nothing restarts it. `round()` probes the running workers ({ index, upstream, child }, only those already
 // up: waitUntilListening owns a starting one) and kills one after `maxFailures` missed rounds; its exit handler
-// starts it again. A round nobody answers counts for no one: then the host is starved, not a worker.
+// starts it again. A round nobody answers counts for no one: then the host is probably starved, not a worker.
+// Only when that goes on for SILENT_MAX_ROUNDS with all `total` workers up, no visitor got an answer either (workers
+// too busy for a probe still serve pages), and this process itself was never late (a starved host delays its timers
+// too), do the workers hang: `onSilent()`.
 export function createWatchdog(running, options = {}) {
-  const { probe = probeWorker, maxFailures = PROBE_MAX_FAILURES, log = (message) => console.error(message) } = options;
+  const { probe = probeWorker, maxFailures = PROBE_MAX_FAILURES, total = Infinity, onSilent = () => {}, log = (message) => console.error(message) } = options;
   const failures = new WeakMap(); // per child, so a restarted worker starts from zero
+  let silent = 0;
+  let startedAt = -Infinity;
   return async function round() {
+    const previous = startedAt;
+    startedAt = performance.now();
     const workers = running();
     const alive = await Promise.all(workers.map(({ upstream }) => probe(upstream)));
-    if (!alive.some(Boolean)) return;
+    if (!alive.some(Boolean)) {
+      const onTime = performance.now() - previous <= ROUND_LIMIT_MS;
+      const serving = workers.some(({ upstream }) => upstream.answeredAt > previous);
+      // Asked again: during the probes a worker may have been replaced, or a shutdown begun.
+      const same = running().filter(({ child }) => workers.some((worker) => worker.child === child));
+      silent = onTime && !serving && same.length >= total ? silent + 1 : 0;
+      if (silent < SILENT_MAX_ROUNDS) return;
+      log(`no frontend worker answered a visitor or ${silent} health checks in a row, and the balancer ran on time: the workers hang; exiting`);
+      onSilent();
+      return;
+    }
+    silent = 0;
     workers.forEach(({ index, child }, i) => {
       const count = alive[i] ? 0 : (failures.get(child) || 0) + 1;
       failures.set(child, count);
@@ -500,7 +524,13 @@ function main() {
 
   upstreams.forEach((_, index) => start(index, 0));
 
-  const watchdog = createWatchdog(() => upstreams.flatMap((upstream, index) => (upstream.up && !stopping ? [{ index, upstream, child: children.get(index) }] : [])));
+  const running = () => upstreams.flatMap((upstream, index) => (upstream.up && !stopping ? [{ index, upstream, child: children.get(index) }] : []));
+  // Docker restarts a container that exits, never one that is only `unhealthy`.
+  const giveUp = () => {
+    for (const child of children.values()) child.kill("SIGKILL");
+    process.exit(1);
+  };
+  const watchdog = createWatchdog(running, { total: count, onSilent: giveUp });
   setInterval(() => void watchdog(), PROBE_INTERVAL_MS).unref();
 
   const staticDir = nodePath.resolve(process.env.FRONTEND_STATIC_DIR || ".next/static");

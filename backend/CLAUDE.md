@@ -114,7 +114,8 @@ Contracts: [API.md](API.md#accounts); limits and internals: [ARCHITECTURE.md](AR
   safe default; the user adds live keys to the stack `.env`. A frontend key also needs an entry
   under `frontend.environment` in `infra/compose.yml`.
 - **New worker pass:** worker only; a `*_MODE=off|dry-run|apply` for anything that writes identity
-  or deletes; identity writes through `tmdbIdentity.js`; add it to `workerPhases.js` (the bucket decides
+  or deletes, read with `jobMode` in `config.js` (a typo means `off`, never `apply`); identity writes
+  through `tmdbIdentity.js`; add it to `workerPhases.js` (the bucket decides
   which invalidation gets its slugs) and to the n8n workflow JSON, in the same place; place it in the
   cycle order in [SYNC.md](SYNC.md#cycle-order); log lines in [OBSERVABILITY.md](OBSERVABILITY.md#log-lines).
 - **New API route:** cache keys free of `returnTo`/cookies/user agent; a 404 for unknown slugs; add

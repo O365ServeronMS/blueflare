@@ -76,6 +76,7 @@ violation in an upsert repeating every cycle.
 | `[worker] list snapshot gen=… ms=… counts=list:phim-moi-cap-nhat=…,…` (`[script]` from a catalog script) | swapped in; `gen` = read time in µs | `ms` above a few seconds |
 | `[worker] list snapshot gen=… ms=… skipped: a newer snapshot is already stored`; `… skipped: a temp key was missing …` (warn); `[worker] list snapshot failed: <msg>` (warn) | first normal; others: build refused/failed, the stored snapshot stays, reads use SQL once it is 50 min old | repeated: Valkey memory (`evicted_keys`) or PostgreSQL |
 | `[worker] list snapshot before invalidation failed` / `after cycle failed` / `invalidation rebuild failed`; `[worker] list snapshot not refreshed before invalidation; …` / `list snapshot discard failed` (warn) | a step or the end-of-cycle build threw (the rest ran); "not refreshed": meta dropped, lists/search on SQL until the next good build | repeated |
+| `[config] <KEY>_MODE="…" is not one of off\|dry-run\|apply; using off` (warn) | a typo in the stack `.env`; that job is off | any |
 | `[worker] postgres jit=off` / `[api] postgres jit=off` | boot check; another value: `DATABASE_URL` `?options=` overrides it | any value but `off` |
 | `[worker] mdblist ratings …`, `[worker] mdblist backfill …` | ratings passes, budget `reserved`/`spent` | `… pass failed` |
 | `[worker] tmdb recommendations\|credits\|reviews checked=… ok=… empty=… not_found=… error=…` | enrichment (`error=` counts) | `error` high, or `… pass failed` |

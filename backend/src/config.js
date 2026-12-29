@@ -16,6 +16,20 @@ function boolean(name, fallback = false) {
   return ['1', 'true', 'yes', 'on'].includes(String(value).trim().toLowerCase());
 }
 
+const MODES = ['off', 'dry-run', 'apply'];
+
+/**
+ * A `*_MODE` job switch. Unset or empty takes the code default, which may be 'apply'; a value that is none of the
+ * three is a typo by someone changing the switch, so it warns and means 'off': a typo never writes or deletes.
+ */
+export function jobMode(name, fallback) {
+  const value = process.env[name];
+  if (value === undefined || value === '') return fallback;
+  if (MODES.includes(value)) return value;
+  console.warn('[config] ' + name + '=' + JSON.stringify(value) + ' is not one of ' + MODES.join('|') + '; using off');
+  return 'off';
+}
+
 const nodeEnv = process.env.NODE_ENV || 'development';
 const syncIntervalMs = integer('SYNC_INTERVAL_MS', 15 * 60 * 1000, 1000);
 const imageSigningSecret = process.env.IMAGE_SIGNING_SECRET || (
@@ -116,24 +130,18 @@ export const config = Object.freeze({
   }),
 
   // NguonC-only rows folded into the KKPhim row of the same work: off | dry-run | apply.
-  mergeDuplicatesMode: ['off', 'dry-run', 'apply'].includes(process.env.MERGE_DUPLICATES_MODE)
-    ? process.env.MERGE_DUPLICATES_MODE
-    : 'apply',
+  mergeDuplicatesMode: jobMode('MERGE_DUPLICATES_MODE', 'apply'),
   mergeAlertPending: integer('MERGE_ALERT_PENDING', 200, 1),
   mergeBatchLimit: integer('MERGE_BATCH_LIMIT', 50, 1),
   // TMDB identity promotion: cast-verified tmdb_match_* rows become real tmdb_id (source 'inferred'),
   // folding into the row that already holds the identity. off | dry-run | apply.
-  tmdbIdentityMode: ['off', 'dry-run', 'apply'].includes(process.env.TMDB_IDENTITY_MODE)
-    ? process.env.TMDB_IDENTITY_MODE
-    : 'off',
+  tmdbIdentityMode: jobMode('TMDB_IDENTITY_MODE', 'off'),
   tmdbIdentityPromoteBatch: integer('TMDB_IDENTITY_PROMOTE_BATCH', 200, 1),
   // Season of tv rows whose TMDB identity is known but whose season is not (tmdbSeasonInfer.js): off | dry-run | apply.
-  tmdbSeasonInferMode: ['off', 'dry-run', 'apply'].includes(process.env.TMDB_SEASON_INFER_MODE)
-    ? process.env.TMDB_SEASON_INFER_MODE
-    : 'off',
+  tmdbSeasonInferMode: jobMode('TMDB_SEASON_INFER_MODE', 'off'),
   tmdbSeasonInferBatch: integer('TMDB_SEASON_INFER_BATCH', 100, 1),
   // TMDB/IMDb ids the providers publish (providerIdentitySync.js): off | dry-run (decide and record only) | apply.
-  providerTmdbMode: ['off', 'dry-run', 'apply'].includes(process.env.PROVIDER_TMDB_MODE) ? process.env.PROVIDER_TMDB_MODE : 'dry-run',
+  providerTmdbMode: jobMode('PROVIDER_TMDB_MODE', 'dry-run'),
   // Which writes apply mode may make, rolled out one at a time: fill (empty id/season, imdb), season (rewrite a
   // stored season of the same id), overwrite (another id), merge (fold into the row already holding the id).
   providerTmdbTiers: csv('PROVIDER_TMDB_TIERS', 'fill').filter((tier) => ['fill', 'season', 'overwrite', 'merge'].includes(tier)),
@@ -144,7 +152,7 @@ export const config = Object.freeze({
   // its year is within one of the row's; otherwise it is queued for the AI match as 'provider-unverified'.
   providerTmdbVerify: boolean('PROVIDER_TMDB_VERIFY', true),
   // Weekly catalog audit (catalogAudit.js, fifth worker loop): off | dry-run (log proposals only) | apply.
-  catalogAuditMode: ['off', 'dry-run', 'apply'].includes(process.env.CATALOG_AUDIT_MODE) ? process.env.CATALOG_AUDIT_MODE : 'dry-run',
+  catalogAuditMode: jobMode('CATALOG_AUDIT_MODE', 'dry-run'),
   // Weekly slot in Vietnam time (UTC+7, no DST): day 0 = Sunday, hour 0-23. A missed slot is caught up at start.
   catalogAuditDay: Math.min(6, integer('CATALOG_AUDIT_DAY', 0, 0)),
   catalogAuditHour: Math.min(23, integer('CATALOG_AUDIT_HOUR', 3, 0)),
@@ -154,7 +162,7 @@ export const config = Object.freeze({
   catalogAuditMaxActions: integer('CATALOG_AUDIT_MAX_ACTIONS', 500, 1),
   // Groups the model answered with nothing usable (no action, or every action refused by the gate) are remembered by
   // input hash: dry-run only counts what apply would skip; apply leaves them out of the model packs for DAYS days.
-  catalogAuditMemoryMode: ['off', 'dry-run', 'apply'].includes(process.env.CATALOG_AUDIT_MEMORY_MODE) ? process.env.CATALOG_AUDIT_MEMORY_MODE : 'dry-run',
+  catalogAuditMemoryMode: jobMode('CATALOG_AUDIT_MEMORY_MODE', 'dry-run'),
   catalogAuditMemoryDays: integer('CATALOG_AUDIT_MEMORY_DAYS', 28, 1),
   // Cast-verified match; also needs TMDB_ENABLED + TMDB_API_KEY (worker.js), so a stack without a key stays off.
   tmdbMatchEnabled: boolean('TMDB_MATCH_ENABLED', true),
@@ -175,11 +183,11 @@ export const config = Object.freeze({
   // Worker pass that applies the ranking: off | dry-run (audit rows only) | apply (assigns tmdb_id).
   tmdbMatchAiMode: process.env.TMDB_MATCH_AI_ENABLED !== undefined && !boolean('TMDB_MATCH_AI_ENABLED')
     ? 'off'
-    : ['off', 'dry-run', 'apply'].includes(process.env.TMDB_MATCH_AI_MODE) ? process.env.TMDB_MATCH_AI_MODE : 'off',
+    : jobMode('TMDB_MATCH_AI_MODE', 'off'),
   // Rows whose candidates the gate would reject whatever the model picks skip the model (provider reviews excepted).
   tmdbMatchAiPregate: boolean('TMDB_MATCH_AI_PREGATE', true),
   // Shadow of the deterministic one-passer rule: off | dry-run (records evidence.det). `apply` is not built yet and counts as dry-run.
-  tmdbMatchDeterministicMode: ['off', 'dry-run', 'apply'].includes(process.env.TMDB_MATCH_DETERMINISTIC_MODE) ? process.env.TMDB_MATCH_DETERMINISTIC_MODE : 'dry-run',
+  tmdbMatchDeterministicMode: jobMode('TMDB_MATCH_DETERMINISTIC_MODE', 'dry-run'),
   tmdbMatchAiLimit: integer('TMDB_MATCH_AI_LIMIT', 100, 1),
   tmdbMatchAiRetryMs: integer('TMDB_MATCH_AI_RETRY_MS', 14 * 24 * 60 * 60 * 1000, 60 * 1000),
   tmdbMatchAiErrorRetryMs: integer('TMDB_MATCH_AI_ERROR_RETRY_MS', 6 * 60 * 60 * 1000, 60 * 1000),
@@ -325,9 +333,7 @@ export const config = Object.freeze({
   // Stale-source refresh lane: re-fetch detail for sources not upserted for
   // staleSourceDays. Marking unavailable needs mode=apply and two 404s >= 7 days apart.
   // A failed attempt defers the source (stale_next_check_at), so it never holds the queue.
-  staleSourceMode: ['off', 'dry-run', 'apply'].includes(process.env.STALE_SOURCE_MODE)
-    ? process.env.STALE_SOURCE_MODE
-    : 'apply',
+  staleSourceMode: jobMode('STALE_SOURCE_MODE', 'apply'),
   staleSourceDays: integer('STALE_SOURCE_DAYS', 14, 1),
   staleSourceBatch: integer('STALE_SOURCE_BATCH', 150, 1),
   // Movies the stale lane may hard-delete per UTC day (movie_deletions); the rest waits and raises an alert.

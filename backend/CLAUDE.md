@@ -69,6 +69,8 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
 - `movies.tmdb_identity_pinned` marks an identity a person or the audit settled; the provider pass
   never rewrites a pinned row, and `assignTmdbIdentity` never merges a row pinned without an id. A manual
   batch pins with `pin: true`.
+- `assignTmdbIdentity` never merges two rows an applied audit `move_source` split, either way round
+  (`audit-split`); only undoing that move lets them join again.
 - The provider pass writes only for enabled `PROVIDER_TMDB_TIERS`; season, overwrite and merge share
   `PROVIDER_TMDB_OVERWRITE_PER_DAY`. imdb_id is only filled, an IMDb conflict only reported. A pass not
   in `apply` keeps its reviews out of the AI match and the audit.

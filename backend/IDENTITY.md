@@ -17,6 +17,9 @@ Goal: one row per TMDB movie or tv season. A **verified identity** is `tmdb_id` 
   `movie_merges` snapshot). The upsert's `tmdb_id_source='provider'` fill is the one unlogged write.
 - `movies.tmdb_identity_pinned` (039, back-filled by 040) is set by audit applies, every undo, a manual
   batch with `pin: true` and `split-mixed-rows.mjs`. The provider pass skips pinned rows (`respectPin`); the upsert never fills one.
+- Two rows an applied audit `move_source` split (its `before.movieId` and `after.movieId`, either way round) are
+  never merged again, not even by the audit's `merge_rows` (blocked `audit-split`), until the move is undone. The
+  duplicate merge does not check it, and a match that lands before the action row is recorded still merges.
 - A season change resets the row's TMDB artwork like any identity change.
 - `movies_imdb_identity_idx` (008): unique (`imdb_id`, `media_type`) where `imdb_id` is set and
   `tmdb_season_number` is null. `undoTmdbIdentity` reports a dropped imdb id as `imdbCleared`.

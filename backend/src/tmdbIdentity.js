@@ -129,6 +129,16 @@ async function providersOf(db, ids) {
   return new Map(result.rows.map((row) => [row.movie_id, row.providers]));
 }
 
+/** The catalog audit moved a source from one of these rows to the other, and nobody undid it. */
+async function splitByAudit(db, one, other) {
+  const result = await db.query(
+    "SELECT 1 FROM catalog_audit_actions WHERE action='move_source' AND status='applied' AND " +
+    "((before->>'movieId'=$1 AND after->>'movieId'=$2) OR (before->>'movieId'=$2 AND after->>'movieId'=$1)) LIMIT 1",
+    [one, other]
+  );
+  return result.rowCount > 0;
+}
+
 /** Core planner. `lock` makes the reads FOR UPDATE (inside the apply transaction). */
 /**
  * Options beyond source/lock (all off by default, the existing callers keep their behaviour):
@@ -178,6 +188,8 @@ async function planWith(db, movieId, input, {
   if (holder.catalog_state !== 'ready') return { ...base, action: 'blocked', reason: 'holder-not-ready', season };
   const refused = mergeGuard(target, holder, source, { force: guard });
   if (refused) return { ...base, action: 'blocked', reason: refused, season };
+  // Folding them back would undo the audit's split minutes later: only undoing the move joins them again.
+  if (await splitByAudit(db, target.id, holder.id)) return { ...base, action: 'blocked', reason: 'audit-split', season };
   if (respectPin && holder.tmdb_identity_pinned === true) return { ...base, action: 'blocked', reason: 'holder-pinned', season };
   // Pinned without an id: a person took this film off the holder's row, no pass folds it back.
   if (target.tmdb_identity_pinned === true && !held) return { ...base, action: 'blocked', reason: 'pinned', season };

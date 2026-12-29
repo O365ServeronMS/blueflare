@@ -506,6 +506,38 @@ dbTest('provider options: replace ignores the stored season, respectPin, holder-
   assert.equal((await one('SELECT tmdb_identity_pinned p FROM movies WHERE id=$1', [loose.id])).p, true);
 });
 
+dbTest('two rows the catalog audit split are not folded back either way round; a third holder, an undone split and a free id still go through', async () => {
+  // catalogAudit.js logs an applied move_source with the row the source left (before) and the row it landed on (after).
+  const split = async (from, to, status = 'applied') => {
+    const { rows: [run] } = await pool.query("INSERT INTO catalog_audit_runs (mode) VALUES ('apply') RETURNING id");
+    await pool.query("INSERT INTO catalog_audit_actions (run_id, group_key, action, status, before, after) VALUES ($1,'g','move_source',$2,$3,$4)",
+      [run.id, status, { sourceId: 1, movieId: from.id }, { movieId: to.id }]);
+  };
+  const assign = async (row, tmdbId) => {
+    const result = await identity.assignTmdbIdentity(row.id, { tmdbId, mediaType: 'movie' });
+    return result.action === 'blocked' ? result.action + ':' + result.reason : result.action;
+  };
+  const held = (slug, tmdbId) => movie({ slug, tmdb_id: tmdbId, tmdb_media_type: 'movie' });
+
+  // The row left behind kept the id and the new page is matched to it, or the moved record brought the id along.
+  const left = await held('left', 900);
+  const page = await movie({ slug: 'page' });
+  await split(left, page);
+  assert.equal(await assign(page, 900), 'blocked:audit-split');
+  const bare = await movie({ slug: 'bare' });
+  await split(bare, await held('landed', 901));
+  assert.equal(await assign(bare, 901), 'blocked:audit-split');
+  assert.equal(await count('SELECT count(*) n FROM movies'), 4);
+
+  await held('third', 902);
+  assert.equal(await assign(page, 902), 'merged', 'a third row holding the id is not the split pair');
+  const undone = await held('undone', 903);
+  const back = await movie({ slug: 'back' });
+  await split(undone, back, 'undone');
+  assert.equal(await assign(back, 903), 'merged', 'an undone split may fold back');
+  assert.equal(await assign(bare, 904), 'assigned');
+});
+
 dbTest('migration 040 pins rows settled by the catalog audit or an undo, and nothing else', async () => {
   const { readFile } = await import('node:fs/promises');
   const sql = await readFile(new URL('../migrations/040_backfill_identity_pins.sql', import.meta.url), 'utf8');

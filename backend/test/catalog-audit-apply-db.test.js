@@ -10,6 +10,7 @@ const incoming = (slug, title = 'Auditapply ' + slug) => providerRecord(slug, { 
 
 const repo = await import('../src/repository.js');
 const audit = await import('../src/catalogAuditApply.js');
+const { assignTmdbIdentity } = await import('../src/tmdbIdentity.js');
 // Stores an apply result the way catalogAudit.js does, so undoAuditAction can read it back.
 const store = async (type, params, result) => {
   const { rows: [run] } = await pool.query("INSERT INTO catalog_audit_runs (mode) VALUES ('test-auditapply') RETURNING id");
@@ -327,6 +328,27 @@ dbTest('catalog audit apply: a move logged before the fill was kept can still be
   await undoMove(source, applied);
   assert.deepEqual(await sourcesOf(row.id), ['auditapply-move-kk3', 'auditapply-move-phan-2']);
   assert.deepEqual(await tuple(applied.after.movieId), [SHOW, 'tv', 3], 'what the row held before is not known: left alone');
+});
+
+dbTest('catalog audit apply: the page a move_source split off is not folded back into the row it left by a later identity match', async () => {
+  // A work-basis move: the OVA's record leaves the series' page, which keeps the TMDB id, for a page of its own.
+  const series = providerRecord('auditapply-split-series', {
+    title: 'Auditapply Split', mediaType: 'tv', tmdbId: 970050, tmdbMediaType: 'tv', tmdbSeasonNumber: 1 });
+  const ova = providerRecord('auditapply-split-ova', { provider: 'nguonc', title: 'Auditapply Split Hitori', mediaType: 'tv' });
+  const { movie: row } = await repo.upsertCanonical(series);
+  const { rows: [source] } = await pool.query(
+    "INSERT INTO movie_provider_sources (movie_id, provider, provider_movie_id, provider_slug, priority, metadata) VALUES ($1,'nguonc',$2,$3,10,'{}') RETURNING id",
+    [row.id, ova.providerMovieId, ova.providerSlug]);
+  const answer = (normalized) => ({ detail: async () => ({ normalized }) });
+  const deps = { providers: new Map([['nguonc', answer(ova)], ['kkphim', answer(series)]]), upsert: repo.upsertCanonical };
+  const applied = await audit.applyAuditAction({ action: { type: 'move_source', sourceId: Number(source.id) }, detail: { basis: 'work' } }, deps);
+  assert.deepEqual([applied.status, applied.after?.created], ['applied', true], JSON.stringify(applied));
+  await store('move_source', { sourceId: Number(source.id) }, applied);
+
+  // The AI match later finds the series' id for the OVA page.
+  const matched = await assignTmdbIdentity(applied.after.movieId, { tmdbId: 970050, mediaType: 'tv', numberOfSeasons: 1 }, { evidence: {} });
+  assert.deepEqual([matched.action, matched.reason], ['blocked', 'audit-split']);
+  assert.deepEqual([await sourcesOf(row.id), await sourcesOf(applied.after.movieId)], [['auditapply-split-series'], ['auditapply-split-ova']]);
 });
 
 dbTest('catalog audit apply: move_source refuses a gone source, a last source and a provider that is off', async () => {

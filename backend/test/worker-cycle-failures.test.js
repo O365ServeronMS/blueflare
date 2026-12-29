@@ -9,7 +9,9 @@ import {
   logLines,
   movieBySlug,
   nguoncDetail,
+  nguoncListItem,
   providerHealth,
+  revalidationsDuring,
   serveCatalog,
   sourcesOf,
   startCycleStack,
@@ -167,6 +169,42 @@ cycleTest('the worker is still healthy afterwards and stops cleanly', async () =
   assert.equal((await providerHealth(stack.pool, 'nguonc')).consecutive_failures, 0);
   assert.deepEqual(logLines(worker, /fatal worker failure|23505/), []);
   assert.deepEqual(await worker.stop(), { code: 0, signal: null });
+});
+
+// The titles a page changed were dropped with the error of a later page, and the next cycle saw nothing new to send.
+const LANES = [
+  { lane: 'head', phase: 'nguonc-head', env: { SYNC_PAGES_PER_RUN: 2 }, pages: (entry, rest) => [[entry, ...rest]] },
+  {
+    lane: 'backfill', phase: 'backfill',
+    env: { BACKFILL_ENABLED: 'true', BACKFILL_PROVIDERS: 'nguonc', BACKFILL_START_PAGE: 2, BACKFILL_PAGES_PER_RUN: 2 },
+    pages: (entry, rest) => [rest, [entry]]
+  }
+];
+for (const { lane, phase, env, pages } of LANES) cycleTest('case 4e (' + lane + '): the next page of the NguonC list fails: a title the page before changed is still revalidated, and the ' + lane + ' is still a failed phase', async () => {
+  const { stack, fake, kit, upstream, spawn } = parts;
+  const [entry, ...rest] = catalog.nguonc;
+  const episodes = entry.episodes + 1;
+  Object.assign(entry, { episodes, modified: new Date().toISOString() });
+  const listed = pages(entry, rest);
+  fake.setRoute('GET', LIST, (request, response, ctx) => {
+    const page = Number(ctx.query.get('page') || 1);
+    if (page > listed.length) return upstream.respond.status(502)(request, response, ctx);
+    const items = listed[page - 1].map((item) => nguoncListItem(item, fake.imageBaseUrl));
+    return upstream.respond.json({ status: 'success', paginate: { current_page: page, total_page: listed.length + 1 }, items })(request, response, ctx);
+  });
+  const since = Date.now();
+  const worker = await spawn({ env });
+  try {
+    const cycle = await waitForCycle(kit, worker, stack.redisUrl, since);
+    assert.deepEqual(cycle.failed_phases, [phase]);
+    assert.equal(callsDuring(fake, cycle, { prefix: LIST }).length, listed.length + ATTEMPTS, 'the pages, then the failing one with its retries');
+    assert.equal((await movieBySlug(stack.pool, entry.slug)).episode_current, 'Tập ' + episodes);
+    const tags = revalidationsDuring(fake, cycle).flatMap((call) => call.tags);
+    assert.ok(tags.includes('movie:' + entry.slug), 'not revalidated: ' + JSON.stringify(tags));
+  } finally {
+    await worker.stop();
+    serveCatalog(fake, catalog);
+  }
 });
 
 // Merges that all throw, images that all fail and a frontend that refuses every tag: each was a cycle without a fault.

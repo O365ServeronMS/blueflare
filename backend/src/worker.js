@@ -246,12 +246,12 @@ async function syncPage(provider, page) {
   };
 }
 
-async function syncHead(provider) {
+// `changedSlugs` is the caller's: when a later page throws, what the earlier ones changed is still invalidated.
+async function syncHead(provider, changedSlugs) {
   let imported = 0;
   let failed = 0;
   let skipped = 0;
   let status = 200;
-  const changedSlugs = [];
   for (let page = 1; page <= config.syncPagesPerRun; page += 1) {
     if (stopping) break;
     const result = await syncPage(provider, page);
@@ -266,7 +266,7 @@ async function syncHead(provider) {
   return { imported, failed, skipped, status, changedSlugs };
 }
 
-async function syncBackfill(provider) {
+async function syncBackfill(provider, changedSlugs) {
   if (!config.backfillEnabled || stopping) return { imported: 0, failed: 0, status: 200, changedSlugs: [] };
 
   const startPage = config.backfillStartPage || (config.syncPagesPerRun + 1);
@@ -284,7 +284,6 @@ async function syncBackfill(provider) {
   let imported = 0;
   let failed = 0;
   let status = 200;
-  const changedSlugs = [];
   let page = checkpoint.next_page;
   try {
     for (let index = 0; index < config.backfillPagesPerRun; index += 1) {
@@ -322,8 +321,9 @@ async function syncBackfill(provider) {
 
 async function syncProvider(provider) {
   const started = Date.now();
+  const changedSlugs = [];
   try {
-    const head = await syncHead(provider);
+    const head = await syncHead(provider, changedSlugs);
     await recordProviderSuccess(provider.name, Date.now() - started, head.status, head.failed);
     console.log(
       '[worker] ' + provider.name + ' head imported=' + head.imported +
@@ -334,7 +334,7 @@ async function syncProvider(provider) {
   } catch (error) {
     await recordProviderFailure(provider.name, error).catch(() => {});
     console.error('[worker] ' + provider.name + ' sync failed', error);
-    return { imported: 0, failed: 1, error, changedSlugs: [] };
+    return { imported: 0, failed: 1, error, changedSlugs };
   }
 }
 
@@ -343,8 +343,9 @@ async function runBackfillPass() {
   for (const provider of providersFor(config.backfillProviders)) {
     if (stopping) break;
     const started = Date.now();
+    const changedSlugs = [];
     try {
-      const result = await syncBackfill(provider);
+      const result = await syncBackfill(provider, changedSlugs);
       results.push(result);
       console.log(
         '[worker] ' + provider.name + ' backfill imported=' + result.imported +
@@ -352,7 +353,7 @@ async function runBackfillPass() {
       );
     } catch (error) {
       console.error('[worker] ' + provider.name + ' backfill failed', error);
-      results.push({ imported: 0, failed: 0, changedSlugs: [], error: new Error(provider.name + ': ' + error.message) });
+      results.push({ imported: 0, failed: 0, changedSlugs, error: new Error(provider.name + ': ' + error.message) });
     }
   }
   return results;

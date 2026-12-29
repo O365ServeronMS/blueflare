@@ -28,7 +28,7 @@ dbTest('duplicate merge: folds the NguonC row into the KKPhim row with its sourc
   await pool.query("INSERT INTO user_history (user_id, movie_id, watched_at, episode_key) VALUES ($1,$2, now(), 'new')", [user.id, drop.id]);
 
   const result = await mergeDuplicate(keep.id, drop.id);
-  assert.deepEqual(result, { merged: true, keptSlug: keep.canonical_slug, droppedSlug: drop.canonical_slug, previousSlug: keep.canonical_slug });
+  assert.deepEqual(result, { merged: true, slugs: [keep.canonical_slug, drop.canonical_slug] });
 
   assert.equal((await pool.query('SELECT 1 FROM movies WHERE id=$1', [drop.id])).rowCount, 0);
   const { rows: sources } = await pool.query('SELECT provider FROM movie_provider_sources WHERE movie_id=$1 ORDER BY provider', [keep.id]);
@@ -100,8 +100,7 @@ dbTest('duplicate merge: renameTo gives the survivor a new slug and does not ali
   const { keep, drop } = await pair('c');
   await pool.query('INSERT INTO movie_slug_aliases (slug, movie_id) VALUES ($1,$2)', ['dupmerge-c-renamed', drop.id]);
   const result = await mergeDuplicate(keep.id, drop.id, 'dupmerge-c-renamed');
-  assert.equal(result.keptSlug, 'dupmerge-c-renamed');
-  assert.equal(result.previousSlug, keep.canonical_slug);
+  assert.deepEqual(result.slugs, ['dupmerge-c-renamed', drop.canonical_slug, keep.canonical_slug], 'new, dropped and old slug');
   assert.equal((await pool.query('SELECT canonical_slug FROM movies WHERE id=$1', [keep.id])).rows[0].canonical_slug, 'dupmerge-c-renamed');
   assert.equal((await pool.query('SELECT 1 FROM movie_slug_aliases WHERE slug=$1', ['dupmerge-c-renamed'])).rowCount, 0,
     'an alias equal to the new canonical slug is removed');

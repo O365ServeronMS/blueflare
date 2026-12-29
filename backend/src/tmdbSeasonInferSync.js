@@ -94,10 +94,7 @@ export async function refreshSeasonInference(deps = {}) {
     else if (result.action === 'blocked') stats.blocked += 1;
     else if (result.action === 'conflict') stats.conflict += 1;
     if (result.reason && !['planned', 'assigned', 'merged'].includes(result.action)) bump(result.reason);
-    if (result.action === 'assigned' || result.action === 'merged') {
-      if (result.survivorSlug) slugs.add(result.survivorSlug);
-      if (result.dropSlug) slugs.add(result.dropSlug);
-    }
+    if (result.action === 'assigned' || result.action === 'merged') for (const slug of result.slugs) slugs.add(slug);
   }
   stats.slugs = [...slugs];
   return stats;

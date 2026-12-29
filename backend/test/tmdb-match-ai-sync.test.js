@@ -80,8 +80,8 @@ test('dry-run records runs and never calls assign; limit and batches respected',
 test('apply calls assign with the exact contract and returns survivor + dropped slugs', async () => {
   const calls = [];
   const results = [
-    { action: 'assigned', survivorSlug: 'slug-1' },
-    { action: 'merged', survivorSlug: 'kk-2', survivorId: 'kk-id-2', droppedSlug: 'slug-2' },
+    { action: 'assigned', slugs: ['slug-1'] },
+    { action: 'merged', survivorId: 'kk-id-2', slugs: ['kk-2', 'slug-2'] },
     { action: 'conflict', reason: 'taken' }
   ];
   const h = harness([movie(1), movie(2), movie(3)], {
@@ -111,7 +111,7 @@ test('assign throwing is isolated to that title', async () => {
   let n = 0;
   const h = harness([movie(1), movie(2)], {
     config: { tmdbMatchAiMode: 'apply' },
-    deps: { assign: async () => { n += 1; if (n === 1) throw new Error('db down'); return { action: 'assigned', survivorSlug: 'slug-2' }; } }
+    deps: { assign: async () => { n += 1; if (n === 1) throw new Error('db down'); return { action: 'assigned', slugs: ['slug-2'] }; } }
   });
   assert.deepEqual(await refreshTmdbAiMatches(h.deps), ['slug-2']);
   assert.deepEqual(h.runs.map((r) => [r.status, r.outcome]), [['error', 'error'], ['applied', 'verified']]);
@@ -347,7 +347,7 @@ test('provider reviews go first, their ids join the candidates, a verified pick 
     deps: {
       listReviews: async () => [reviewRow(1, { tmdb_id: 9, tmdb_media_type: 'tv' }), reviewRow(2, { tmdb_id: 1, tmdb_media_type: 'tv' })],
       resolveReview: async (id, outcome, opts) => { resolved.push([id, outcome, opts.mode]); },
-      assign: async (id, identity, opts) => { calls.push({ id, identity, opts }); return { action: 'assigned', survivorSlug: 'slug-' + id.slice(2) }; }
+      assign: async (id, identity, opts) => { calls.push({ id, identity, opts }); return { action: 'assigned', slugs: ['slug-' + id.slice(2)] }; }
     }
   });
   const get = h.deps.client.get;

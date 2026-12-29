@@ -322,8 +322,7 @@ export async function resolveProviderIdentities(deps = {}) {
       if (result.action === 'assigned' || result.action === 'merged') {
         stats[result.action] += 1;
         if (capped || result.action === 'merged') overwrites += 1;
-        if (result.survivorSlug) slugs.add(result.survivorSlug);
-        if (result.dropSlug) slugs.add(result.dropSlug);
+        for (const slug of result.slugs) slugs.add(slug);
         // The merge kept the holder and deleted this row: its review row would break the foreign key.
         // The survivor's own review is re-decided on its next turn (its identity columns changed).
         if (result.action === 'merged' && result.dropId === row.id) continue;

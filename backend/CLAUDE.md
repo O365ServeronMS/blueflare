@@ -40,6 +40,8 @@ Not obvious from the names:
   `findMovie`/`listReadyBySlugs`) and `movie_merges` snapshots the dropped row for undo.
 - Invalidation covers exactly what changed: Valkey keys plus Next render tags, sent in deduplicated
   sequential batches of at most 32 to the cluster balancer ([SYNC.md](SYNC.md#invalidation)).
+- A write that changes movies returns every changed slug in `slugs`; its caller passes that array on whole and
+  never picks slug fields by name (`changed-slugs.test.js`).
 - Reviews are stored as plain text; `hasSpoiler` and `score` are computed on the stored English text. They are
   only the input of the review summary: no endpoint serves them.
 

@@ -61,7 +61,7 @@ async function mergeRows(action, detail, { evidence }) {
   return {
     status: 'applied', before: { keepId: result.survivorId, dropId: result.dropId, dropSlug: result.dropSlug },
     after: { survivorSlug: result.survivorSlug }, identityChangeId: result.changeId,
-    slugs: [result.survivorSlug, result.dropSlug].filter(Boolean)
+    slugs: result.slugs
   };
 }
 

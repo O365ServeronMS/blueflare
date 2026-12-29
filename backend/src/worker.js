@@ -762,7 +762,7 @@ async function reconcileDuplicates() {
       const result = await mergeDuplicate(pair.keep.id, pair.drop.id, pair.renameTo);
       if (result.merged) {
         merged += 1;
-        slugs.push(result.keptSlug, result.droppedSlug, result.previousSlug);
+        slugs.push(...result.slugs);
         console.log('[worker] duplicate merge ok ' + label);
       } else {
         skipped += 1;

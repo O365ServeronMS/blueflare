@@ -159,7 +159,7 @@ function harness(extra = {}) {
     assign: async (id, input, options) => {
       calls.assign.push({ id, input, options });
       if (options.mode === 'dry-run') return { action: 'planned', plan: 'assign', survivorSlug: id };
-      return id === 'a' ? { action: 'assigned', survivorSlug: 'a' } : { action: 'merged', survivorSlug: 'b', dropSlug: 'b-old' };
+      return id === 'a' ? { action: 'assigned', slugs: ['a'] } : { action: 'merged', slugs: ['b', 'b-old'] };
     },
     record: async (id, input, reason, options) => { calls.record.push({ id, reason, options }); }
   };

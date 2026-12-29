@@ -49,7 +49,7 @@ function incomingFromRow(row) {
  * Fold the NguonC-only row `dropId` into the KKPhim-only row `keepId`.
  * With `renameTo` the survivor takes that slug; the old one (a stale season slug) is dropped, not aliased.
  * Returns { merged:false, reason } when either row no longer looks as planned,
- * or { merged:true, keptSlug, droppedSlug } after one committed transaction.
+ * or { merged:true, slugs } after one committed transaction; `slugs` is every slug whose page changed.
  */
 export async function mergeDuplicate(keepId, dropId, renameTo = null) {
   const client = await pool.connect();
@@ -137,7 +137,7 @@ export async function mergeDuplicate(keepId, dropId, renameTo = null) {
       keptSlug = renameTo;
     }
     await client.query('COMMIT');
-    return { merged: true, keptSlug, droppedSlug: drop.canonical_slug, previousSlug: keep.canonical_slug };
+    return { merged: true, slugs: [...new Set([keptSlug, drop.canonical_slug, keep.canonical_slug])] };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     throw error;

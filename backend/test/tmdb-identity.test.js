@@ -119,6 +119,7 @@ dbTest('assign writes the identity as pending and logs it; dry-run writes nothin
 
   const result = await identity.assignTmdbIdentity(m.id, { tmdbId: 100, mediaType: 'movie' }, { evidence: { tier: 1 } });
   assert.equal(result.action, 'assigned');
+  assert.deepEqual(result.slugs, [m.canonical_slug]);
   const after = await one('SELECT * FROM movies WHERE id=$1', [m.id]);
   assert.deepEqual([Number(after.tmdb_id), after.tmdb_media_type, after.tmdb_season_number, after.tmdb_id_source, after.tmdb_identity_status],
     [100, 'movie', null, 'inferred', 'pending']);
@@ -240,7 +241,7 @@ dbTest('the row that lacks the id survives when it has more providers; the ident
   await source(target.id, 'kkphim', 'both');
   await source(target.id, 'nguonc', 'both-n');
   const result = await identity.assignTmdbIdentity(target.id, { tmdbId: 400, mediaType: 'movie' });
-  assert.deepEqual([result.action, result.survivorId, result.droppedSlug ?? result.dropSlug], ['merged', target.id, 'solo']);
+  assert.deepEqual([result.action, result.survivorId, result.slugs], ['merged', target.id, ['both', 'solo']]);
   const survivor = await one('SELECT * FROM movies WHERE id=$1', [target.id]);
   assert.deepEqual([Number(survivor.tmdb_id), survivor.tmdb_id_source, survivor.tmdb_identity_status], [400, 'provider', 'verified']);
   await identity.undoTmdbIdentity(result.changeId);

@@ -30,7 +30,7 @@ function harness(rows, settings = {}, extra = {}) {
     assign: async (movieId, input, options) => {
       assigns.push({ movieId, input, options });
       if (options.mode === 'dry-run') return { action: 'planned', plan: 'assign', survivorId: movieId };
-      return { action: 'assigned', survivorId: movieId, survivorSlug: 'slug-' + movieId };
+      return { action: 'assigned', survivorId: movieId, slugs: ['slug-' + movieId] };
     },
     countOverwrites: async () => 0,
     fillImdb: async (row, id) => { imdb.push([row.id, id]); return true; },
@@ -165,7 +165,7 @@ test('a write that fails is counted and tried again, a refused one is recorded, 
       if (movieId === 'broken') throw new Error('deadlock');
       if (movieId === 'pinned') return { action: 'blocked', reason: 'pinned' };
       if (movieId === 'same') return { action: 'noop' };
-      return { action: 'assigned', survivorId: movieId, survivorSlug: 'slug-fine' };
+      return { action: 'assigned', survivorId: movieId, slugs: ['slug-fine'] };
     }
   });
   const stats = await resolveProviderIdentities(h.deps);
@@ -214,7 +214,7 @@ test('a merge under the fill tier counts against the daily cap; once over it, me
     assign: async (movieId, _input, options) => {
       seen.push([movieId, options.allowMerge]);
       if (!options.allowMerge) return { action: 'blocked', reason: 'merge-disabled', holderSlug: 'h', survivorId: movieId };
-      return { action: 'merged', survivorId: movieId, survivorSlug: 's-' + movieId, dropSlug: 'd-' + movieId };
+      return { action: 'merged', survivorId: movieId, slugs: ['s-' + movieId, 'd-' + movieId] };
     }
   });
   const stats = await resolveProviderIdentities(h.deps);
@@ -230,8 +230,8 @@ test('a merge that deletes the row being decided saves no review for it and the 
   ];
   const h = harness(rows, { providerTmdbTiers: ['fill', 'merge'] }, {
     assign: async (movieId) => movieId === 'a'
-      ? { action: 'merged', survivorId: 'h', survivorSlug: 'holder', dropId: 'a', dropSlug: 'drop-a' }
-      : { action: 'assigned', survivorId: movieId, survivorSlug: 'slug-' + movieId }
+      ? { action: 'merged', survivorId: 'h', dropId: 'a', slugs: ['holder', 'drop-a'] }
+      : { action: 'assigned', survivorId: movieId, slugs: ['slug-' + movieId] }
   });
   const stats = await resolveProviderIdentities(h.deps);
   assert.deepEqual([stats.merged, stats.assigned], [1, 1]);

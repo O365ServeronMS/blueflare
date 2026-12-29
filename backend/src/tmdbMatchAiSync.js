@@ -230,9 +230,7 @@ export async function runAiMatchPass(deps = {}, options = {}) {
           counts.merged += 1;
           if (result.survivorId) runMovieId = result.survivorId;
         }
-        if (result?.action === 'assigned' || result?.action === 'merged') {
-          for (const slug of [result.survivorSlug, result.droppedSlug]) if (slug) changed.push(slug);
-        }
+        if (result?.action === 'assigned' || result?.action === 'merged') changed.push(...result.slugs);
       } catch (error) {
         status = 'error';
         evidence.error = String(error.message).slice(0, 300);

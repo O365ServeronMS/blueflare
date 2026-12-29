@@ -87,7 +87,7 @@ test('a blocked AI module ends the tick with its retry time and records nothing'
 
 test('apply mode: changed slugs reach onChanged', async () => {
   const h = harness({ config: { tmdbMatchAiMode: 'apply' }, lists: { priority: [movie(1)] } });
-  h.deps.assign = async () => ({ action: 'merged', survivorSlug: 'kk', droppedSlug: 's1' });
+  h.deps.assign = async () => ({ action: 'merged', slugs: ['kk', 's1'] });
   const ctrl = new AbortController();
   const changed = [];
   await runTmdbMatchAiLoop({

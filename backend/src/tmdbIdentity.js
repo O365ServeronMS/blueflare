@@ -439,6 +439,7 @@ async function runApply(movieId, input, { source, evidence, reason = null, pin =
  * Assign (or merge into) the TMDB identity for one catalog row.
  * mode 'dry-run' plans only and never writes; 'off' does nothing; anything else executes.
  * Never throws for data conflicts: a unique-index race returns action 'conflict'.
+ * 'assigned' and 'merged' carry `slugs`, every slug whose page changed: pass it to invalidation whole.
  */
 export async function assignTmdbIdentity(movieId, input, {
   source = 'inferred', evidence = null, mode, reason = null, pin = false,
@@ -461,7 +462,10 @@ export async function assignTmdbIdentity(movieId, input, {
         await logDeclined('blocked', movieId, input, plan.season, plan.reason, source, evidence);
         return out;
       }
-      return { ...out, action: plan.action === 'merge' ? 'merged' : 'assigned', changeId, ...(mergeId ? { mergeId } : {}) };
+      return {
+        ...out, action: plan.action === 'merge' ? 'merged' : 'assigned', changeId, ...(mergeId ? { mergeId } : {}),
+        slugs: [out.survivorSlug, out.dropSlug].filter(Boolean)
+      };
     } catch (error) {
       if (error?.code !== '23505') throw error;
       if (attempt === 0) continue; // a sync created the holder meanwhile: re-plan once
@@ -588,10 +592,7 @@ export async function promoteVerifiedMatches({
     if (result.reason && !['planned', 'assigned', 'merged'].includes(result.action)) {
       stats.reasons[result.reason] = (stats.reasons[result.reason] || 0) + 1;
     }
-    if (result.action === 'assigned' || result.action === 'merged') {
-      if (result.survivorSlug) slugs.add(result.survivorSlug);
-      if (result.droppedSlug ?? result.dropSlug) slugs.add(result.droppedSlug ?? result.dropSlug);
-    }
+    if (result.action === 'assigned' || result.action === 'merged') for (const slug of result.slugs) slugs.add(slug);
   }
   stats.slugs = [...slugs];
   return stats;

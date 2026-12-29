@@ -138,22 +138,25 @@ run_once() {
   prune_remote
 }
 
-# The UTC stamp in each name sorts chronologically, so lexical order is
-# chronological order and no date parsing is needed on either end.
-#
-# A bash glob rather than `find -printf`: this runs on Alpine, whose busybox
-# find has no -printf.
-local_dumps() {
-  local path
-  for path in "$DIRECTORY"/blueflare-*.dump; do
-    [[ -e "$path" ]] || continue
-    basename "$path"
+# stale_dumps <days>: of the names on stdin, the dumps to delete. The newest one of each of the last <days> days that
+# have one stays, and always the newest of all: every recreate of this container takes a dump, and counted one by one
+# they pushed out those of the days before. A name that is not ours is neither counted nor deleted. The UTC stamp
+# sorts chronologically, so no date is parsed.
+stale_dumps() {
+  local keep=$1 name day='' days=0
+  sort -r | while read -r name; do
+    [[ "$name" =~ ^blueflare-([0-9]{8})T[0-9]{6}Z\.dump$ ]] || continue
+    if [[ "${BASH_REMATCH[1]}" != "$day" ]]; then
+      day=${BASH_REMATCH[1]} days=$((days + 1))
+      if (( days == 1 || days <= keep )); then continue; fi
+    fi
+    printf '%s\n' "$name"
   done
 }
 
 prune_local() {
   local stale
-  local_dumps | sort -r | tail -n +$((KEEP_LOCAL + 1)) \
+  ls "$DIRECTORY" | stale_dumps "$KEEP_LOCAL" \
     | while read -r stale; do
         rm -f "$DIRECTORY/$stale"
         log "prune local $stale"
@@ -164,10 +167,11 @@ prune_remote() {
   local stale
   s3 GET "/$BACKUP_S3_BUCKET?list-type=2&prefix=$PREFIX" "$EMPTY_SHA" \
     | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g' \
-    | sort -r | tail -n +$((KEEP_REMOTE + 1)) \
+    | while read -r stale; do printf '%s\n' "${stale#"$PREFIX"}"; done \
+    | stale_dumps "$KEEP_REMOTE" \
     | while read -r stale; do
-        s3 DELETE "/$BACKUP_S3_BUCKET/$stale" "$EMPTY_SHA" >/dev/null
-        log "prune remote $stale"
+        s3 DELETE "/$BACKUP_S3_BUCKET/$PREFIX$stale" "$EMPTY_SHA" >/dev/null
+        log "prune remote $PREFIX$stale"
       done
 }
 
@@ -179,7 +183,7 @@ fi
 stopping=false
 trap 'stopping=true; log "signal received, stopping after current backup"' TERM INT
 
-log "started; every ${INTERVAL}s, first run in ${START_DELAY}s, keep ${KEEP_LOCAL} local / ${KEEP_REMOTE} remote"
+log "started; every ${INTERVAL}s, first run in ${START_DELAY}s, keep the newest of ${KEEP_LOCAL} days local / ${KEEP_REMOTE} remote"
 sleep "$START_DELAY" &
 wait $! || true
 

@@ -407,11 +407,11 @@ else
     skip shell "no shell script changes"
   fi
 
-  # Also what the n8n workflow contract compares: the workflow, compose and the phase list.
-  if touches '^scripts/|^infra/(n8n/|scripts/|compose\.yml$)|^backend/(src/workerPhases\.js|\.env\.example)$'; then
+  # Also what the n8n workflow contract compares (the workflow, compose and the phase list) and the steps of deploy.yml.
+  if touches '^scripts/|^\.github/workflows/|^infra/(n8n/|scripts/|backup/|compose\.yml$)|^backend/(src/workerPhases\.js|\.env\.example)$'; then
     run scripts check_scripts
   else
-    skip scripts "no scripts/, infra/scripts/ or n8n workflow changes"
+    skip scripts "no scripts/, infra/scripts/, infra/backup/ or workflow changes"
   fi
 
   if ((ci)); then

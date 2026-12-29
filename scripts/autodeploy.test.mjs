@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, write
 import path from 'node:path';
 import {
   base, button, byHand, change, commit, deployed, fault, fixed, git, held, inFake, inRepo, push, repo, revertLast, run, runs, stack, state,
-  tagged, tick, ticks, waiting, write,
+  SOURCE, tagged, tick, ticks, waiting, write,
 } from './lib/deploy-sandbox.mjs';
 
 const settled = (r) => r.st.filter((line) => /state=(success|failure)/.test(line));
@@ -157,7 +157,7 @@ test('what a person must allow: a migration, also one renamed away, and the tool
   git('mv', 'backend/migrations/099_x.sql', 'backend/src/099_x.sql');
   const renamed = commit('rename');
   waiting(push(renamed));
-  assert.match(tick().end, /state=failure .*cần bạn duyệt: có backend\/migrations\/099_x.sql/);
+  assert.match(tick().end, /state=failure .*cần bạn bấm Run workflow: có backend\/migrations\/099_x.sql/);
   assert.equal(state(), live);
   waiting(button(renamed));
   ticks(2);
@@ -165,9 +165,66 @@ test('what a person must allow: a migration, also one renamed away, and the tool
   // The answer names the first file in the order of their names, so each of these comes before the ones already refused.
   for (const file of ['scripts/deploy.sh.new', 'infra/compose.yml.new', 'infra/backup/x.sh', '.github/workflows/x.yml']) {
     waiting(push(change(file)));
-    assert.match(tick().end, new RegExp('state=failure .*cần bạn duyệt: có ' + file));
+    assert.match(tick().end, new RegExp('state=failure .*Run workflow: có ' + file));
   }
   assert.equal(state(), renamed);
+});
+
+/** The answer to a push of what `edit` changes on top of a live version with `before`. */
+function asksFor(before, edit) {
+  base();
+  before();
+  deployed(commit('before'));
+  edit();
+  const sha = commit('edit');
+  waiting(push(sha));
+  const r = tick();
+  if (state() === sha) return 'ships';
+  return r.end.match(/description=cần bạn bấm Run workflow: có (.*) target_url/)?.[1] ?? r.out;
+}
+const nothing = () => {};
+
+test('a test that goes away needs a person, a moved one too; a changed or a new one does not, nor a text', () => {
+  const test_ = 'export const a = 1;\n'.repeat(30);
+  const files = ['backend/src/a.spec.js', 'backend/src/a.test.js', 'backend/test/kit.js', 'frontend/e2e/__screenshots__/a.png', 'frontend/e2e/a.spec.ts', 'frontend/lib/a.test.ts', 'frontend/test/kit.ts', 'scripts/a.test.mjs'];
+  const all = (text) => () => { for (const file of files) write(file, text); };
+  assert.equal(asksFor(all(test_), () => git('rm', '-q', ...files)), files[0] + ' và 7 file khác');
+  assert.equal(asksFor(nothing, all(test_)), 'ships', 'new');
+  assert.equal(asksFor(all(test_), all(test_ + '//')), 'ships', 'changed');
+  assert.equal(asksFor(() => write('backend/test/a.test.js', test_), () => git('mv', 'backend/test/a.test.js', 'backend/test/b.test.js')), 'backend/test/a.test.js');
+  assert.equal(asksFor(() => write('backend/test/README.md', test_), () => git('rm', '-q', 'backend/test/README.md')), 'ships');
+});
+
+test('a lowered number in the coverage baseline needs a person, a raised one does not', () => {
+  const baseline = (value) => () => write('coverage-baseline.json', typeof value === 'string' ? value : JSON.stringify(value));
+  const old = { backend: { total: 90, files: { 'a.js': 80, 'b.js': 100 } }, frontend: { total: 94, files: {} } };
+  const edited = (edit) => { const copy = structuredClone(old); edit(copy); return asksFor(baseline(old), baseline(copy)); };
+  assert.equal(edited((b) => { b.backend.files['a.js'] = 79.99; b.backend.total = 95; }), 'coverage-baseline.json');
+  assert.equal(edited((b) => { b.frontend.total = 93; }), 'coverage-baseline.json');
+  assert.equal(edited((b) => { b.backend.files['a.js'] = 81; b.backend.files['c.js'] = 0; }), 'ships');
+  assert.equal(edited((b) => { delete b.backend.files['b.js']; }), 'coverage-baseline.json', 'without a number the file is not compared any more');
+  assert.equal(asksFor(baseline(old), baseline('{')), 'coverage-baseline.json');
+  assert.equal(asksFor(baseline(old), () => git('rm', '-q', 'coverage-baseline.json')), 'coverage-baseline.json');
+  assert.equal(asksFor(nothing, baseline(old)), 'ships', 'the first one');
+});
+
+test('another default of a *_MODE or a *_PER_DAY needs a person, another line of config.js does not', () => {
+  const file = 'backend/src/config.js';
+  const old = readFileSync(path.join(SOURCE, file), 'utf8');
+  const edited = (from, to) => { assert.ok(old.includes(from), from); return asksFor(() => write(file, old), () => write(file, old.replace(from, to))); };
+  assert.equal(edited("jobMode('CATALOG_AUDIT_MODE', 'dry-run')", "jobMode('CATALOG_AUDIT_MODE', 'apply')"), file);
+  assert.equal(edited("integer('STALE_DELETE_MAX_PER_DAY', 50, 0)", "integer('STALE_DELETE_MAX_PER_DAY', 5000, 0)"), file);
+  assert.equal(edited("  staleSourceMode: jobMode('STALE_SOURCE_MODE', 'apply'),\n", ''), file);
+  assert.equal(edited("integer('MERGE_BATCH_LIMIT', 50, 1)", "integer('MERGE_BATCH_LIMIT', 60, 1)"), 'ships');
+});
+
+test('several files need a person: the migration is named first, then one other, then how many more', () => {
+  const [ci, migration] = ['.github/workflows/ci.yml', 'backend/migrations/947_drop.sql'];
+  const files = (...names) => asksFor(nothing, () => { write('frontend/lib/x.js'); for (const name of names) write(name); });
+  assert.equal(files(ci, migration, 'infra/backup/x.sh', 'scripts/x.sh'), `${migration}, ${ci} và 2 file khác`);
+  assert.equal(files(ci, migration), `${migration}, ${ci}`);
+  assert.equal(files(migration, 'backend/migrations/948_x.sql'), `${migration} và 1 file khác`);
+  assert.equal(files(ci, 'infra/backup/x.sh', 'scripts/x.sh'), `${ci} và 2 file khác`);
 });
 
 test('a file name with accents is like any other', () => {
@@ -185,7 +242,7 @@ test('a commit with more file names than a pipe holds is answered like any other
   waiting(push(commit('big')));
   const r = tick();
   assert.equal(r.status, 0, r.out);
-  assert.match(r.end, /state=failure .*cần bạn duyệt: có .github\/workflows\/a.yml/);
+  assert.match(r.end, /state=failure .*Run workflow: có .github\/workflows\/a.yml/);
   assert.equal(state(), live);
 });
 
@@ -208,8 +265,10 @@ test('the site is down already: a push waits, the button deploys what may be the
   waiting(push(sha));
   assert.ok(!tick().built);
   assert.equal(state(), live);
+  fault('api-down');
   waiting(button(sha));
-  tick();
+  const r = tick();
+  assert.equal(r.status, 0, r.out);
   assert.equal(state(), sha);
 });
 
@@ -279,7 +338,7 @@ test('git cleans up in the background after the fetch: the locks are free as soo
   git('config', 'gc.auto', '0');
   git('config', '--unset', 'maintenance.strategy');
   for (const file of [...objects, hook]) rmSync(inRepo(file));
-  assert.match(refused.end, /cần bạn duyệt/);
+  assert.match(refused.end, /bấm Run workflow: có /);
   assert.ok(r.built, r.out);
   assert.ok(started, 'it did not start: this test proves nothing');
   assert.deepEqual({ tickLock, deployLock }, { tickLock: true, deployLock: true });
@@ -316,7 +375,7 @@ test('the log of a deploy is private; an answer is cut between characters under 
   base();
   waiting(push(change('backend/migrations/999_' + 'x'.repeat(100) + '.sql')));
   const r = tick({ LC_ALL: 'C' });
-  assert.match(r.end, /cần bạn duyệt/);
+  assert.match(r.end, /bấm Run workflow: có /);
   assert.ok(!r.end.includes('\ufffd'));
   const request = button(change('backend/src/a.js'));
   waiting(request);

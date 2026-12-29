@@ -22,7 +22,7 @@ agent runs it and reports only failures.
 | `coverage` | [ratchet](#coverage-ratchet) on `backend` and `frontend` | always (skips a side with no fresh summary) |
 | `compose` | `docker compose … -f infra/compose.yml config --quiet` with `backend/.env.example` | `infra/` or `.env.example` changed |
 | `shell` | `bash -n` on `scripts/`, `scripts/lib/`, `infra/scripts/`, `infra/backup/` | a shell script changed |
-| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, deploy, rollback and automatic deploy (the real scripts with fake docker, curl and gh: `scripts/lib/deploy-sandbox.mjs`), rollback rev helpers, n8n import on deploy/rollback and `apply-env.sh` (fake docker), n8n workflow = phase list, verify summary, coverage ratchet | `scripts/`, `infra/scripts/`, the n8n workflows, `compose.yml`, `.env.example` or `workerPhases.js` changed |
+| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, deploy, rollback and automatic deploy (the real scripts with fake docker, curl and gh: `scripts/lib/deploy-sandbox.mjs`), rollback rev helpers, n8n import on deploy/rollback, `apply-env.sh` and `sync-stack.sh` (fake docker), what `backup.sh` prunes, n8n workflow = phase list, the steps of `deploy.yml`, verify summary, coverage ratchet | `scripts/`, `infra/scripts/`, `infra/backup/`, `.github/workflows/`, the n8n workflows, `compose.yml`, `.env.example` or `workerPhases.js` changed |
 | `env-keys` / `env-stray` | live `.env.example` keys exist in the stack `.env` / warning for undocumented stack keys | `.env.example` changed / always; not `--ci` |
 | `docs` | warning: broken links/anchors, CLAUDE.md over budget, doc missing from the map | a `.md` changed |
 | `worker-cycle` / `cycle-cov` / `e2e` | real `worker.js` against fake providers, under c8 / ratchet on `worker-cycle` / `scripts/e2e.sh` | `--full`/`--full-only`, CI |
@@ -57,7 +57,8 @@ Other commands:
 - **Never production.** Throwaway containers are named `bf-test-*`, publish on random loopback ports,
   have memory limits and are removed by traps; nothing touches `blueflare-*`, `:3100`, `:3200` or the
   public hosts. Heavy steps take `flock /tmp/bf-test-heavy.lock` and wait for MemAvailable (production
-  shares the VPS); `BF_TEST_HEAVY_LOCKED=1` marks a child already holding it.
+  shares the VPS); `BF_TEST_HEAVY_LOCKED=1` marks a child already holding it. `scripts/deploy.sh` takes the same lock
+  for its build, so a test that runs it sets `BF_TEST_HEAVY_LOCK` to a file of its own.
 - **Hermetic.** Spawned processes get an explicit env (never `process.env`) whose every external base URL
   points at the fake upstream; Playwright re-routes `img.bluesia.net` to the local API and aborts every
   other external host; `frontend/test/setup.ts` rejects unstubbed non-loopback `fetch`.

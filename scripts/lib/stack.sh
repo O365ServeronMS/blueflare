@@ -103,6 +103,13 @@ wait_healthy() {
   return 1
 }
 
+# new_cache_version: for an api that was replaced. It no longer reads what the other version cached; that expires by itself.
+# Never a reason to fail. An absent key reads as version 1 and INCR alone would make it 1 again (backend/src/cache.js).
+new_cache_version() {
+  timeout 15 docker exec blueflare-valkey valkey-cli -e EVAL "redis.call('SET', KEYS[1], '1', 'NX') return redis.call('INCR', KEYS[1])" 1 catalog:version >/dev/null 2>&1 \
+    || log "  WARNING could not start a new cache version: pages may show what the other version cached for up to a day"
+}
+
 # page_has <url> <text>
 page_has() {
   local body

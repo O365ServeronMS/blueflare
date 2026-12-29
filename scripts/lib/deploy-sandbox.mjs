@@ -11,10 +11,12 @@ export const SOURCE = path.join(import.meta.dirname, '../..');
 const SERVICES = ['frontend', 'api', 'worker', 'backup'];
 
 // An image is the rev it was built from: tag/<service>:<tag>, run/<service> (what its container runs), cid/<service> (the
-// container itself). As on the VPS (containerd image store), one that has lost its last tag is gone, even while it runs. Faults: worker-sick, n8n-up-fails, import-fails, build-fails, recreate-fails, restarts-<service>.
+// container itself). As on the VPS (containerd image store), one that has lost its last tag is gone, even while it runs. Faults: worker-sick, n8n-up-fails, import-fails, build-fails, recreate-fails, up-fails (one time), pull-fails, restarts-<service>, valkey-down, db-down, dump-fails, dump-bad.
+// migrations: what schema_migrations holds. "heavy held" among the calls: the heavy test lock was taken when that call came.
 const DOCKER = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"$FAKE/calls"
 last=\${!#}
+heavy() { flock -n "$BF_TEST_HEAVY_LOCK" true || echo "heavy held" >>"$FAKE/calls"; }
 is() { [[ -f $FAKE/$1 ]] && printf '%s\\n' "$(<"$FAKE/$1")"; }
 rev_of() { if [[ $1 == sha256:* ]]; then grep -qxF "\${1#sha256:}" "$FAKE"/tag/* && echo "\${1#sha256:}"; else is "tag/\${1#blueflare-}"; fi; }
 start() {
@@ -42,13 +44,16 @@ case "$1 $2" in
   "tag "*) r=$(rev_of "$2"); [[ -n $r ]] || exit 1; echo "$r" >"$FAKE/tag/\${3#blueflare-}" ;;
   "rmi "*) rm "$FAKE/tag/\${2#blueflare-}" ;;
   "compose build")
-    echo "SRC=$BLUEFLARE_SRC" >>"$FAKE/calls"
+    echo "SRC=$BLUEFLARE_SRC" >>"$FAKE/calls"; heavy
     for a in "\${@:3}"; do if [[ -d $BLUEFLARE_SRC && $a =~ ^(frontend|api|worker|backup)$ ]]; then
       grep -oE '[0-9a-f]{40}' <<<"$*" >"$FAKE/tag/$a:latest"; [[ ! -f $FAKE/build-fails ]] || exit 1   # half done
     fi; done ;;
+  "compose --project-directory") [[ ! -f $FAKE/pull-fails ]]; exit ;;
   "compose up")
+    heavy
     [[ $last != n8n ]] || { [[ ! -f $FAKE/n8n-up-fails ]]; exit; }
     [[ $* != *--force-recreate* || ! -f $FAKE/recreate-fails ]] || exit 1
+    [[ $* == *--force-recreate* || ! -f $FAKE/up-fails ]] || { rm "$FAKE/up-fails"; exit 1; }
     new=0; if [[ $* == *--force-recreate* ]] || ! cmp -s "$BLUEFLARE_STACK_DIR/compose.yml" "$FAKE/applied"; then new=1; fi
     for a in "\${@:3}"; do
       [[ $a =~ ^(frontend|api|worker|backup)$ ]] || continue
@@ -56,6 +61,15 @@ case "$1 $2" in
     done
     cp "$BLUEFLARE_STACK_DIR/compose.yml" "$FAKE/applied" ;;
   "exec blueflare-worker") if [[ $3 != node ]]; then echo n8n; fi ;;
+  "exec blueflare-valkey") [[ ! -f $FAKE/valkey-down ]]; exit ;;
+  "exec blueflare-postgres"|"exec -i")
+    [[ ! -f $FAKE/db-down ]] || exit 1
+    case "$*" in
+      *schema_migrations*) is migrations ;;
+      *pg_database_size*) echo 670 ;;
+      *pg_dump*) if [[ -f $FAKE/dump-bad ]]; then echo garbage; else echo PGDMP; fi; [[ ! -f $FAKE/dump-fails ]]; exit ;;
+      *pg_restore*) grep -q PGDMP; exit ;;
+    esac ;;
   "run --rm")
     if [[ $* == *import:workflow* ]]; then
       [[ ! -f $FAKE/import-fails ]] || { echo "no such table"; exit 1; }
@@ -102,17 +116,23 @@ case $url in
   */statuses*) jq -r "$filter" "$FAKE/st.json" ;;
 esac
 `;
+// MiB left on every disk.
+const DF = `#!/bin/sh
+echo 'Filesystem 1048576-blocks Used Available Capacity Mounted on'
+echo "/dev/x 90000 1 $(cat "$FAKE/disk" 2>/dev/null || echo 50000) 1% /"
+`;
 const TIMEOUT = `#!/bin/sh
 [ -f "$FAKE/gh-hangs" ] || exec /usr/bin/timeout "$@"
 [ "$1" = --foreground ] && shift
 shift; exec /usr/bin/timeout 1 "$@"
 `;
-// Faults: health-bad, page-broken; sick-rev (its api answers 503); bad-compose (a text that breaks the site once applied).
+// Faults: health-bad, api-down (/api/health refuses the connection), page-broken; sick-rev (its api answers 503); bad-compose (a text that breaks the site once applied).
 const CURL = `#!/usr/bin/env bash
 case "$*" in
   *revalidate*) printf 401 ;;
   *http_code*3200/api/health*) if [[ -f $FAKE/health-bad || $(cat "$FAKE/sick-rev" 2>/dev/null) == $(cat "$FAKE/run/api") ]]; then printf 503; else printf 200; fi ;;
-  */api/health) cat "$FAKE/health.json" 2>/dev/null || echo '{"worker":{"heartbeat":{"status":"ok","failure_streak":0,"last_success_at":"2099-01-01T00:00:00.123Z"}}}' ;;
+  */api/health) [[ ! -f $FAKE/api-down ]] || exit 7; cat "$FAKE/health.json" 2>/dev/null || echo '{"worker":{"heartbeat":{"status":"ok","failure_streak":0,"last_success_at":"2099-01-01T00:00:00.123Z"}}}' ;;
+  *healthz*) echo smoke >>"$FAKE/calls"; printf 200 ;;
   *http_code*) printf 200 ;;
   */api/list*) echo '{"data":{"items":[{"slug":"x"}]}}' ;;
   *127.0.0.1:3100*) if [[ -f $FAKE/page-broken ]] || { [[ -f $FAKE/bad-compose ]] && grep -qF "$(cat "$FAKE/bad-compose")" "$FAKE/applied"; }; then echo '<title>Blueflare</title>'; else echo '<h1>x</h1><a href="/movie/x">'; fi ;;
@@ -171,7 +191,7 @@ before(() => {
   const sandboxed = real.replaceAll(/\/proc\/(stat|meminfo)/g, '"$FAKE/$1"');
   assert.equal(sandboxed.split('"$FAKE/').length, 4);
   writeFileSync(inRepo('scripts/deploy.sh'), sandboxed);
-  for (const [name, body] of [['docker', DOCKER], ['curl', CURL], ['gh', GH], ['timeout', TIMEOUT], ['sleep', '#!/bin/sh\n']]) {
+  for (const [name, body] of [['docker', DOCKER], ['curl', CURL], ['gh', GH], ['timeout', TIMEOUT], ['df', DF], ['sleep', '#!/bin/sh\n']]) {
     writeFileSync(path.join(bin, name), body);
     chmodSync(path.join(bin, name), 0o755);
   }
@@ -186,7 +206,8 @@ after(() => rmSync(work, { recursive: true, force: true }));
 
 export const fault = (name, body = '') => writeFileSync(inFake(name), body);
 export const fixed = (name) => rmSync(inFake(name));
-export const env = (extra = {}) => ({ AUTODEPLOY_STATE: inFake('records'), PATH: bin + ':' + process.env.PATH, HOME: work, BLUEFLARE_STACK_DIR: stack, FAKE: fake, ...extra });
+// Its own heavy test lock: verify.sh, which runs these tests, may hold the real one.
+export const env = (extra = {}) => ({ AUTODEPLOY_STATE: inFake('records'), PATH: bin + ':' + process.env.PATH, HOME: work, BLUEFLARE_STACK_DIR: stack, BF_TEST_HEAVY_LOCK: path.join(work, 'heavy.lock'), FAKE: fake, ...extra });
 
 /** A healthy stack that runs `rev` everywhere; nothing was ever rolled back. */
 export function deployed(rev) {
@@ -228,8 +249,9 @@ export const waiting = (...runs) => fault('runs.json', JSON.stringify({ total_co
 /** The worker's heartbeat, in the shapes it really has; until one is set, it has just finished a cycle whenever asked. */
 export const beat = (heartbeat) => fault('health.json', JSON.stringify({ worker: { heartbeat: { updated_at: ago(0), ...heartbeat } } }));
 export const ago = (seconds) => new Date(Date.now() - seconds * 1000).toISOString();
-export const cycleDone = (seconds = -5) => beat({ status: 'ok', failure_streak: 0, last_cycle_started_at: ago(seconds + 40), last_success_at: ago(seconds) });
-export const cycleRuns = (seconds = 20) => beat({ status: 'running', failure_streak: 0, last_cycle_started_at: ago(seconds) });
+/** `failed_phases`: of the last complete cycle; an older worker does not send it. */
+export const cycleDone = (seconds = -5, failed_phases = undefined) => beat({ status: 'ok', failure_streak: 0, last_cycle_started_at: ago(seconds + 40), last_success_at: ago(seconds), failed_phases });
+export const cycleRuns = (seconds = 20, failed_phases = undefined) => beat({ status: 'running', failure_streak: 0, last_cycle_started_at: ago(seconds), failed_phases });
 export const cyclesCut = (count) => beat({ status: 'degraded', failure_streak: count, stage: 'cycle' });
 
 export const state = (key = 'rev') => read(path.join(stack, '.last-deploy')).match(new RegExp(`^${key}=(.*)$`, 'm'))[1];

@@ -11,6 +11,12 @@ SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 STACK_DIR=${BLUEFLARE_STACK_DIR:-/opt/stacks/blueflare}
 DRY=${1:-}
 
+# Not while a deploy or rollback works on the same files. deploy.sh holds the lock and says so.
+if [[ "$DRY" != "--dry-run" && -z "${BLUEFLARE_DEPLOY_LOCKED:-}" ]]; then
+  exec 7>"$STACK_DIR/.deploy.lock"
+  flock -n 7 || { echo "FAIL: a deploy or rollback is running; nothing was changed. Run this again when it has ended" >&2; exit 75; }
+fi
+
 copy() {
   local from="$1" to="$2"
   if [[ "$DRY" == "--dry-run" ]]; then
@@ -38,7 +44,7 @@ for f in "$SRC_DIR"/infra/n8n/workflows/*.json; do
   copy "$f" "$STACK_DIR/deploy/n8n/workflows/$(basename "$f")" 644
 done
 echo
-echo "Chưa áp dụng gì vào container. Tiếp theo, tại $STACK_DIR:"
-echo "  docker compose config          # kiểm tra khô"
-echo "  ./deploy/apply-env.sh          # đổi cấu hình, không rebuild"
-echo "  docker compose up -d --build   # deploy code mới"
+echo "Chưa áp dụng gì vào container. Tiếp theo:"
+echo "  (cd $STACK_DIR && docker compose config)   # kiểm tra khô"
+echo "  $STACK_DIR/deploy/apply-env.sh             # đổi cấu hình, không rebuild"
+echo "  $SRC_DIR/scripts/deploy.sh                 # deploy code mới"

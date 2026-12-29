@@ -29,6 +29,13 @@ if [[ ! -f "$ENV_FILE" ]]; then
   exit 1
 fi
 
+# A deploy also recreates these containers and writes compose.yml, so only one of the two at a time: the lock of
+# scripts/lib/stack.sh, which is not here to be sourced. A caller that holds it sets BLUEFLARE_DEPLOY_LOCKED.
+if [[ -z "${BLUEFLARE_DEPLOY_LOCKED:-}" ]]; then
+  exec 7>"$STACK_DIR/.deploy.lock"
+  flock -n 7 || { echo "FAIL: a deploy or rollback is running; nothing was changed. Run this again when it has ended" >&2; exit 75; }
+fi
+
 env_value() {
   local key="$1" file="$2"
   grep -E "^${key}=" "$file" | tail -n1 | cut -d= -f2- || true
@@ -86,7 +93,7 @@ fi
 
 # n8n too: it shares WORKER_CONTROL_TOKEN with the worker.
 echo "== recreating api, worker, frontend, n8n from existing images (no rebuild) =="
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --no-build api worker frontend n8n
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --no-build api worker frontend n8n 7>&-
 
 api_port=$(env_value PORT "$ENV_FILE")
 api_port=${api_port:-3200}

@@ -16,21 +16,39 @@ RECORDS=${AUTODEPLOY_STATE:-$HOME/.local/state/blueflare-deploy}   # one file pe
 WORKER_SECONDS=${AUTODEPLOY_WORKER_SECONDS:-2400}                   # n8n starts a cycle every 15 min
 LATER_SECONDS=${AUTODEPLOY_LATER_SECONDS:-1200}                     # how long trouble may take to pass by itself
 
-# needs_person < files: the first one an image rollback does not undo, or that changes the safety net itself
-# (CI, the deploy tools, the backup). An unknown path under infra/, scripts/ or .github/ counts as one.
-# It reads to the end: a reader that leaves early kills `git diff`, and with it this script.
+# needs_person <rev> <rev>: of what changed, the files an image rollback does not undo, or that change the safety net itself
+# (CI, the deploy tools, the backup, a test that goes away, a lower coverage baseline, what a job may write or delete by
+# itself): a migration first, then one other, then how many more. A moved test counts as gone. An unknown path under
+# infra/, scripts/ or .github/ counts as one.
 needs_person() {
-  local f first=
-  while IFS= read -r f; do
-    case $f in
-      *.md|*.test.mjs|infra/cloudflare/*|scripts/stress/*|scripts/latency-bench.mjs|scripts/worker-cycle-stats.mjs|scripts/cf-apply-cache-rules.sh) ;;
-      backend/migrations/*) first=${first:-$f} ;;
-      frontend/*|backend/*|coverage-baseline.json|.gitignore|.nvmrc) ;;
-      *) first=${first:-$f} ;;
+  local list status f migration= other= n=0
+  list=$(git -c core.quotePath=false diff --no-renames --name-status "$1" "$2") || return
+  while IFS=$'\t' read -r status f; do
+    case $status:$f in
+      *.md) continue ;;
+      D:*.test.*|D:*.spec.*|D:backend/test/*|D:frontend/test/*|D:frontend/e2e/*) ;;
+      ?:*.test.mjs|?:infra/cloudflare/*|?:scripts/stress/*|?:scripts/latency-bench.mjs|?:scripts/worker-cycle-stats.mjs|?:scripts/cf-apply-cache-rules.sh) continue ;;
+      ?:backend/migrations/*) ;;
+      ?:coverage-baseline.json) if ! lowered "$1" "$2"; then continue; fi ;;
+      ?:backend/src/config.js) if ! new_limit "$1" "$2"; then continue; fi ;;
+      ?:frontend/*|?:backend/*|?:.gitignore|?:.nvmrc|:) continue ;;
     esac
-  done
-  printf '%s' "$first"
+    n=$((n + 1))
+    if [[ $f == backend/migrations/* ]]; then migration=${migration:-$f}; else other=${other:-$f}; fi
+  done <<<"$list"
+  if [[ -n $migration ]]; then n=$((n - 1)); fi
+  if [[ -n $other ]]; then n=$((n - 1)); fi
+  printf '%s' "$migration${migration:+${other:+, }}$other"
+  if (( n )); then printf ' và %s file khác' "$n"; fi
 }
+# lowered <rev> <rev>: did a number of the coverage baseline go down or away? Yes too when the new file cannot be read.
+lowered() {
+  git cat-file -e "$1:coverage-baseline.json" 2>/dev/null || return 1
+  ! jq -en --slurpfile old <(git show "$1:coverage-baseline.json") --slurpfile new <(git show "$2:coverage-baseline.json" 2>/dev/null) \
+    '[$old | paths(type == "number")] | all(. as $at | ($new | getpath($at)) as $n | $n != null and $n >= ($old | getpath($at)))' >/dev/null 2>&1
+}
+# new_limit <rev> <rev>: did a line change that sets the default of a *_MODE or a *_PER_DAY?
+new_limit() { grep -qE "^[-+].*\\('[A-Z0-9_]+_(MODE|PER_DAY)'" <<<"$(git diff -U0 "$1" "$2" -- backend/src/config.js)"; }
 # by_hand < files: "; còn phải áp tay: <file>" for the first one that no deploy applies, only copies.
 by_hand() { awk '/^infra\/(cloudflare\/|systemd\/|scripts\/bootstrap-vps\.sh$)/ && !n++ {print "; còn phải áp tay: " $0}'; }
 # changed <rev> <rev>: the files, one a line. A file that moved is two; a name with accents is not put in quotes.
@@ -90,21 +108,36 @@ finish() {
   log "$1 $2: $3"
   if post "$1" "$2" "$3"; then put "$1" phase=done; else log "$1: GitHub did not take the answer; later"; fi
 }
-# passed <key> <how it was checked>: the version stays. What failed before it and still does is said, in red: a green run
-# closes the open issues, and nobody would hear of it.
+# passed <key> <how it was checked> [new phases] [old phases]: the version stays. What failed before it and still does is
+# said, in red: a run that says "đang chạy trên" closes the open issues, and nobody would hear of it. So are worker phases
+# that began to fail: a provider that is down does that too, so they are no reason to go back. While one goes on failing
+# the runs are green, or that provider would turn every deploy red, but they close nothing.
 passed() {
   local still note
   still=$(get "$1" still) note=$(get "$1" note)
-  if [[ -n $still ]]; then finish "$1" failure "đã deploy, nhưng vẫn lỗi như trước: $still$note"
+  if [[ -n ${3:-} ]]; then finish "$1" failure "bước worker mới lỗi: $3; đã deploy và vẫn đang chạy${still:+; vẫn lỗi như trước: $still}$note. Xem Telegram hoặc log worker"
+  elif [[ -n $still ]]; then finish "$1" failure "đã deploy, nhưng vẫn lỗi như trước: $still$note"
+  elif [[ -n ${4:-} ]]; then finish "$1" success "đã deploy, $2; bước worker vẫn lỗi như trước: $4$note"
   else finish "$1" success "đang chạy trên phim.bluesia.net, $2$note"; fi
 }
 
 # worker_trouble: empty when the worker is fine, else "worker", or "API" when it cannot be asked. The heartbeat names the
 # last success only between two cycles; while one runs it names its start, and after a restart only the time of that.
+# After a rollback the worker put back goes on from the streak of the version taken off: that is no trouble of its own
+# until it has failed a cycle too.
 worker_trouble() {
-  curl -s --max-time 15 http://127.0.0.1:3200/api/health | jq -r --argjson max "$WORKER_SECONDS" '.worker.heartbeat
+  local back=false
+  if [[ -e $HOLD_FILE ]]; then back=true; fi
+  curl -s --max-time 15 http://127.0.0.1:3200/api/health | jq -r --argjson max "$WORKER_SECONDS" --argjson back "$back" '.worker.heartbeat
     | ((.last_success_at // .last_cycle_started_at // .updated_at // "1970-01-01T00:00:00Z") | sub("\\.[0-9]+"; "") | fromdateiso8601) as $sign
-    | if now - $sign > $max or (.failure_streak // 0) > 1 then "worker" else empty end' 2>/dev/null || echo API
+    | if now - $sign > $max or ((.failure_streak // 0) > 1 and ($back and (.status == "starting" or .status == "running") | not)) then "worker" else empty end' 2>/dev/null || echo API
+}
+# failed_phases < api/health: the phases that failed in the worker's last complete cycle, one a line. They become public text.
+failed_phases() { jq -r '.worker.heartbeat.failed_phases // [] | .[]' 2>/dev/null | grep -xE '[a-z0-9-]+' || true; }
+# names <phase...>: "a, b, c và N bước khác".
+names() {
+  printf '%s' "${1:-}" "${2:+, $2}" "${3:+, $3}"
+  if (( $# > 3 )); then printf ' và %s bước khác' $(( $# - 3 )); fi
 }
 # images: "frontend=<id> api=<id> ...", what each container runs.
 images() { local s; for s in "${BUILT_SERVICES[@]}"; do printf '%s=%s ' "$s" "$(run_id "$s")"; done; }
@@ -135,7 +168,7 @@ replaced() {
 
 # watch_worker <key>: the web part passed; the version is good once its worker has finished a cycle.
 watch_worker() {
-  local key=$1 since health cycle r why=
+  local key=$1 since health cycle r why= was new=() old=()
   if replaced "$key"; then return 0; fi
   since=$(get "$key" since)
   for r in $(restarts $(get "$key" watched)); do
@@ -146,8 +179,11 @@ watch_worker() {
   cycle=$(jq -r '.worker.heartbeat | select(.failure_streak == 0) | .last_cycle_started_at // empty' <<<"$health" 2>/dev/null || true)
   if [[ -n $why ]]; then :
   elif [[ -n $cycle && -n $(get "$key" cycle) && $cycle != "$(get "$key" cycle)" ]] || jq -e --argjson t "$since" '.worker.heartbeat | .failure_streak == 0 and ((.last_success_at // "1970-01-01T00:00:00Z") | sub("\\.[0-9]+"; "") | fromdateiso8601) > $t' <<<"$health" >/dev/null 2>&1; then
-    passed "$key" "đã kiểm cả chu kỳ worker đầu tiên"; return 0
-  elif jq -e '.worker.heartbeat | .status == "failed" or .failure_streak >= 2' <<<"$health" >/dev/null 2>&1; then why="chu kỳ worker bị ngắt"
+    was=" $(get "$key" phases) "
+    for r in $(failed_phases <<<"$health"); do if [[ $was == *" $r "* ]]; then old+=("$r"); else new+=("$r"); fi; done
+    passed "$key" "đã kiểm cả chu kỳ worker đầu tiên" "$(names ${new[@]+"${new[@]}"})" "$(names ${old[@]+"${old[@]}"})"; return 0
+  # The streak goes on across a restart: only what came since the deploy is about this version.
+  elif jq -e --argjson before "$(get "$key" streak | grep -xE '[0-9]+' || echo 0)" '.worker.heartbeat | .status == "failed" or .failure_streak - $before >= 2' <<<"$health" >/dev/null 2>&1; then why="chu kỳ worker bị ngắt"
   elif (( $(date +%s) - since > WORKER_SECONDS )); then why="worker không hoàn thành chu kỳ nào"
   else
     if [[ -n $cycle && -z $(get "$key" cycle) ]]; then put "$key" "cycle=$cycle"; fi
@@ -179,7 +215,7 @@ undo() {
 }
 
 main() {
-  local code body etag runs live held id attempt event asked title sha key file why rc reason how watching= note args trouble was images still services
+  local code body etag runs live held id attempt event asked title sha key file why rc reason how watching= note args trouble health was images still services
   cd "$ROOT"
   # The checkout below moves main and drops local files. Only the clone made for this carries the mark.
   [[ -e .git/blueflare-autodeploy ]] || die "$ROOT is not the autodeploy clone"
@@ -217,9 +253,9 @@ main() {
       # Pressed twice: the second press is no word about what the first one led to.
       if [[ -n $held && $asked -le $(stat -c %Y "$HOLD_FILE") ]] && only_docs "$held" "$sha"; then why="bản này đã phải lùi sau lúc bạn bấm. Vẫn muốn thử lại thì bấm Run workflow lần nữa"; fi
     elif ! git diff --quiet "$live" "$sha"; then   # a revert to what runs may go by itself
-      file=$(changed "$live" "$sha" | needs_person)
+      file=$(needs_person "$live" "$sha")
       if [[ -e $HOLD_FILE ]]; then why="lần trước đã phải lùi bản. Bấm Run workflow (deploy) khi đã sửa"
-      elif [[ -n $file ]]; then why="cần bạn duyệt: có $file. Bấm Run workflow (deploy)"; fi
+      elif [[ -n $file ]]; then why="cần bạn bấm Run workflow: có $file"; fi
     fi
     if [[ -n $why ]]; then finish "$key" failure "$why"; continue; fi
     # The next deploy makes the running version :prev, so it waits until that one's worker is known to be good. Not
@@ -231,8 +267,10 @@ main() {
 
     # GitHub shows that the VPS is there; without this the waiting job gives up early.
     if [[ -z $(get "$key" phase) ]]; then post "$key" pending "VPS đã nhận, đang deploy" || return 0; fi
+    health=$(curl -s --max-time 15 http://127.0.0.1:3200/api/health || true)
     trouble=$(worker_trouble) images=$(images) was=$(docker inspect --format '{{.Id}}' blueflare-worker 2>/dev/null || true)
-    put "$key" phase=deploying "live=$live" "trouble=$trouble" "before=$(run_id worker)" \
+    put "$key" phase=deploying "live=$live" "trouble=$trouble" "phases=$(failed_phases <<<"$health" | tr '\n' ' ')" \
+      "streak=$(jq -r '.worker.heartbeat.failure_streak // 0' <<<"$health" 2>/dev/null || true)" "before=$(run_id worker)" \
       "note=$(changed "$live" "$sha" | by_hand)"
     args=()
     # A person asked: the commit may be what repairs a site that is down.
@@ -263,7 +301,7 @@ main() {
            post "$key" pending "web đạt, đang chờ worker chạy xong chu kỳ đầu (tối đa 40 phút)" || true
          else
            put "$key" "still=$still${trouble:+${still:+, }$trouble}"
-           passed "$key" "$how"
+           passed "$key" "$how" "" "$(names $(get "$key" phases))"
          fi ;;
       75) if [[ -z $(get "$key" later) ]]; then put "$key" "later=$(date +%s)"; fi   # nothing changed, the run still waits
           if (( $(date +%s) - $(get "$key" later) > LATER_SECONDS )); then

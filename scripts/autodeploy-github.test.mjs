@@ -91,7 +91,7 @@ test('an answer that GitHub does not take: sent later, less and less often, and 
   fixed('post-fails');
   const r = tick();
   assert.equal(r.st.length, 1);
-  assert.match(r.end, /state=failure .*cần bạn duyệt/);
+  assert.match(r.end, /state=failure .*bấm Run workflow: có /);
   assert.deepEqual(tick().st, []);
 
   const lost = push(change('backend/migrations/902_x.sql'));
@@ -112,7 +112,7 @@ test('should GitHub count bytes instead of characters, a shorter text is sent', 
   fault('bytes-count');
   waiting(push(change('backend/migrations/903_ghi_chú_dài_để_vượt_giới_hạn_của_github_khi_đếm_theo_byte.sql')));
   const r = tick();
-  assert.match(r.end, /state=failure description=cần bạn duyệt: có backend\/migrations/);
+  assert.match(r.end, /state=failure description=cần bạn bấm Run workflow: có backend\/migration/);
   assert.ok(Buffer.byteLength(r.end.match(/description=(.*) target_url/)[1]) <= 140);
   assert.deepEqual(tick().st, []);
 });

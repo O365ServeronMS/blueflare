@@ -115,6 +115,8 @@ log "rolling back ${services[*]}"
 ok=1
 recreate "${services[@]}" || { log "recreate failed"; ok=0; }
 
+if [[ " ${services[*]} " == *" api "* ]]; then new_cache_version; fi
+
 if (( ok )); then
   for s in "${services[@]}"; do wait_healthy "$s" || ok=0; done
 fi

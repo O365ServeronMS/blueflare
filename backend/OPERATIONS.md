@@ -19,7 +19,7 @@ unless asked.
 | --- | --- |
 | `.last-deploy` | rev, previous rev and services of the last deploy or rollback that passed its gate |
 | `.deploy-hold` | the last deploy was rolled back (or its end is unclear): the next automatic one needs a person |
-| `.deploy.lock` | lock file, always there; held only while a deploy or rollback runs |
+| `.deploy.lock` | lock file, always there; held only while a deploy, a rollback, `apply-env.sh` or `sync-stack.sh` runs |
 | `.compose.prev.yml` | the last `compose.yml` that passed a gate, while a newer one has not |
 | `.check-before.json`, `.check-after.json` | results of the last [production check](#production-check) |
 | `.n8n-reconcile`, `.n8n-workflows` | what [n8n](#n8n) still needs, what it last imported |
@@ -45,19 +45,24 @@ runs, and work by hand from `/home/ubuntu/blueflare` (`git pull` first: producti
 - `scripts/deploy.sh [flags] [svc...|all]` (every flag in the script header) ships only a clean, pushed `main`
   that contains the live rev (`--allow-older` ships an older one). It picks each service whose container runs other
   code than HEAD has for it (the image's rev label, not only `.last-deploy`) or is not on its `:latest` image.
-  In order: CI gate, env keys, host pressure, API health (`--fix` when this deploy is the repair),
-  [production check](#production-check), stack sync, build, a wait of up to 5 min for an open n8n cycle to end when
-  the worker is replaced, recreate, health gate. On success it writes `.last-deploy`, then starts n8n if needed
-  and imports and publishes its workflows ([n8n](#n8n)); n8n is outside the health gate.
-- Health gate: containers healthy, smoke x3, then the production check again (`--no-check` skips both of its runs).
+  In order: CI gate, env keys, before a build a wait of up to 5 min for heavy tests to end (the lock of
+  `scripts/verify.sh`, held until the build is done; not with `--fix` or `--force`) and 4 GiB of free disk, host
+  pressure, API health
+  (`--fix` when this deploy is the repair), [production check](#production-check), a
+  [dump before a migration](#dump-before-a-migration), stack sync, build, a wait of up to 5 min for an open n8n cycle
+  to end when the worker is replaced, recreate, health gate. On success it writes `.last-deploy`, then starts n8n if
+  needed and imports and publishes its workflows ([n8n](#n8n)); n8n is outside the health gate.
+- Health gate: a [new cache version](ARCHITECTURE.md#cache) when the api was replaced, containers healthy, smoke x3,
+  then the production check again (`--no-check` skips both of its runs).
   When it fails, the images and `compose.yml` go back and the gate runs again on the old version;
   `--no-rollback` leaves the new one up. Migrations, the other synced stack files and data the new code
   wrote stay.
 - `:prev` moves only when the build is done: a failed build leaves every image tag and `compose.yml` as they were.
-- Exit status: `0` deployed; `75` nothing changed and the cause passes by itself (another deploy, GitHub, host
-  pressure, an unhealthy API); `10` failed and rolled back, the old version is fine; `11` failed and the site is
-  still broken after the rollback; `1` any other stop, named in the `ABORT` line.
-- `.deploy.lock` lets one deploy or rollback run at a time, by hand or automatic; the second one exits `75`.
+- Exit status: `0` deployed; `75` nothing changed and the cause passes by itself (another deploy, GitHub, heavy
+  tests, too little disk, host pressure, an unhealthy API); `10` failed and rolled back, the old version is fine;
+  `11` failed and the site is still broken after the rollback; `1` any other stop, named in the `ABORT` line.
+- `.deploy.lock` lets one deploy, rollback, `apply-env.sh` or `sync-stack.sh` run at a time, by hand or automatic;
+  the second one exits `75`.
 - CI gate (`scripts/lib/ci-gate.sh`): the `ci.yml` run on GitHub for exactly HEAD must have concluded
   `success`. A run still going is polled every 20 s for up to 15 min; a failed or cancelled one aborts
   with its URL and failed jobs (`gh run rerun <id> --failed` for a flaky test). A commit pushed
@@ -76,9 +81,10 @@ runs, and work by hand from `/home/ubuntu/blueflare` (`git pull` first: producti
   built before the label fall back to `prev_rev`.
 - `scripts/rollback.sh --to v5.0.0` goes back to a release: the images tagged `blueflare-<service>:v5.0.0`, all
   four services unless named. It checks every tag before it moves one; what ran becomes `:prev` (the older
-  `:prev` is dropped), so a plain `rollback.sh` returns. Images from before migration 046 run on its schema, but
-  their stale-source pass deletes without a log, a daily limit or the control titles: set
-  `STALE_SOURCE_MODE=dry-run` while they run.
+  `:prev` is dropped), so a plain `rollback.sh` returns.
+- A worker image from before migration 046, by `--to` or as a plain `:prev`, runs on the schema of today, but its
+  stale-source pass deletes without a log, a daily limit or the control titles: set `STALE_SOURCE_MODE=dry-run` while
+  it runs.
 - Every rollback, also the one inside `deploy.sh`, leaves `.deploy-hold`: the next automatic deploy
   [needs a person](#what-needs-run-workflow). A good deploy removes it.
 - Both scripts print an `ACTION (by hand)` line when `frontend` is involved: purge `phim.bluesia.net`
@@ -92,6 +98,26 @@ runs, and work by hand from `/home/ubuntu/blueflare` (`git pull` first: producti
   in both Dockerfiles together, and keep their runtime steps identical so the images share layers.
 - Migrations run when `api` or `worker` boots (one advisory lock serializes them), forward-only; the
   previous image must work on the new schema.
+
+### Dump before a migration
+
+When HEAD has a migration that `schema_migrations` of the live database does not list, and `api` or `worker` is being
+deployed, `deploy.sh` first dumps the database (about 30 s) to
+`backups/postgres/pre-migration-<UTC stamp>-<rev>.dump` in the stack: custom format, mode 600, read back with
+`pg_restore --list`. A dump that fails or does not fit on the disk stops the deploy with nothing changed, whatever the
+flags. The three newest stay, only on this host. To go back to one, in the stack directory (everything written since is
+lost):
+
+    docker compose stop api worker
+    docker exec blueflare-postgres sh -c 'dropdb --force -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+    docker exec -i blueflare-postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backups/postgres/<name>.dump
+
+Never `--clean` into the database as it is: what the migration added stays, but `schema_migrations` forgets it, and the
+next run of it fails. Then start images from before the migration, or it is applied again:
+
+- the deploy was rolled back: they are in place, `docker compose up -d --no-build api worker`;
+- it passed: `scripts/rollback.sh api worker`. Name them, because without names it takes what the last deploy built. When
+  they were built again since, their `:prev` has the migration too: `--to` a release from before it.
 
 ### Production check
 
@@ -115,10 +141,14 @@ in the stack (`.check-before.json`, `.check-after.json`).
 
 - **First worker cycle**: when the worker was replaced, the run stays open until that worker has finished a cycle,
   at most 40 min. A service of this deploy that restarts by itself, cycles that fail, or none finished in time
-  roll the images back, unless the worker was already in trouble before the deploy. `compose.yml` does not go back here;
+  roll the images back, unless the worker was already in trouble before the deploy (cycles that failed before a
+  rollback are not held against the worker it put back). A phase that failed in that cycle and
+  not in the last one before the deploy turns the run red with its name (`bước worker mới lỗi: …`), but the version
+  stays and nothing is held: a provider that is down looks the same. As long as it goes on failing, later deploys are
+  green, name it (`bước worker vẫn lỗi như trước: …`) and leave that issue open. `compose.yml` does not go back here;
   when it was the only change, nothing does, and the answer says so. The next push waits for this; Run workflow for
   other code does not. A deploy by hand has no such watch.
-- **Failure**: the run is red and an issue assigned to the owner, locked, says why; the next green deploy closes it. Both
+- **Failure**: the run is red and an issue assigned to the owner, locked, says why; the next green deploy with nothing failing closes it. Both
   are public, so a failed security check shows only as `bảo mật`. What was broken before the deploy and still
   is, is red too, without a rollback. Trouble that passes by itself (exit `75`) is tried again for 20 min. A VPS that
   does not answer turns the run red after 25 min.
@@ -139,8 +169,10 @@ unhealthy (`--fix`). A push waits for it when:
 
 - the files changed since the live rev include one that an image rollback does not undo, or that belongs to the safety
   net: `backend/migrations/`, `infra/` except `infra/cloudflare/`, `.github/`, `scripts/` except tests and
-  measuring tools, or anything outside `backend/` and `frontend/`. `*.md` never counts. The exact list is
-  `needs_person` in `scripts/autodeploy.sh`. Later pushes wait too, until that commit is live;
+  measuring tools, or anything outside `backend/` and `frontend/`. So do a test file that is deleted or moved, a number
+  in `coverage-baseline.json` that goes down or away, and a line of `backend/src/config.js` with the default of a
+  `*_MODE` or `*_PER_DAY`. `*.md` never counts. The exact list is `needs_person` in `scripts/autodeploy.sh`. The answer
+  names a migration first, then one other file and how many more. Later pushes wait too, until that commit is live;
 - the last deploy was rolled back, by itself or by hand. A revert to exactly what runs goes by itself.
 
 This guards against accidents, not against someone who holds the GitHub account.
@@ -169,7 +201,7 @@ believes no other account) and one deploy by hand done, so that `.last-deploy` e
   `POSTGRES_PASSWORD`, `IMAGE_SIGNING_SECRET` or `FRONTEND_REVALIDATE_SECRET` is empty or still a
   `replace-with-*` placeholder, on the URL-safety rule below, and before touching a container when
   `WORKER_ORCHESTRATOR` is unknown or `n8n` without a token of 32 characters. After the recreate it waits for
-  a heartbeat of the worker's present process.
+  a heartbeat of the worker's present process. It refuses (exit `75`) while a deploy or rollback runs.
 - `POSTGRES_PASSWORD` must be URL-safe (hex) because compose builds `DATABASE_URL` from it, unless
   `.env` sets `DATABASE_URL` itself with the password percent-encoded. `IMAGE_SIGNING_SECRET`
   (>= 32 chars) is still required for the legacy signed-image form.
@@ -220,8 +252,10 @@ calls stay in `src/ai`: no n8n AI nodes.
 ## Backup and restore
 
 - The `backup` service (`infra/backup/`) runs `pg_dump -Fc`, verifies it with `pg_restore --list`,
-  uploads to an S3-compatible store and prunes both ends (`BACKUP_KEEP_LOCAL`, `BACKUP_KEEP_REMOTE`),
-  every `BACKUP_INTERVAL_SECONDS`.
+  uploads to an S3-compatible store and prunes both ends, every `BACKUP_INTERVAL_SECONDS`.
+- `BACKUP_KEEP_LOCAL` and `BACKUP_KEEP_REMOTE` count days, not files: of each of the last N days that have a dump the
+  newest stays, so recreating the container, which takes one more, pushes out no other day. The newest of all always
+  stays. A file or key that is not named `blueflare-<UTC stamp>.dump` is neither counted nor deleted.
 - It is on when `BACKUP_S3_ENDPOINT` and both `BACKUP_S3_*` keys are set (`BACKUP_ENABLED=false` pauses
   it, `true` forces it). Off, it idles instead of exiting, so `restart: unless-stopped` neither loops
   nor loses it after a reboot. Changing provider is an env change (`.env.example` lists R2, B2,

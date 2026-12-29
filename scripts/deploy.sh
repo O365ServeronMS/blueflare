@@ -11,7 +11,7 @@
 # record, so name the services (`all` = every built service).
 #
 #   --dry-run      print the plan, every check and the sync preview; change nothing
-#   --force        deploy despite CPU steal, low RAM, or an already-unhealthy API
+#   --force        deploy despite CPU steal, low RAM or disk, running heavy tests, or an already-unhealthy API
 #   --fix          deploy although api/health is not 200: this deploy is the fix
 #   --skip-ci      do not wait for the GitHub CI result of HEAD; run node --test / vitest here instead
 #   --skip-tests   skip node --test / vitest (the image build still runs next build)
@@ -52,6 +52,7 @@ done
 # In a dry run every failed check is reported and the preview continues.
 gate() { if (( dry )); then printf 'WOULD ABORT: %s\n' "$1"; else ${2:-die} "$1"; fi; }
 has() { [[ " ${services[*]} " == *" $1 "* ]]; }
+disk_free() { df -Pm "$1" 2>/dev/null | awk 'NR == 2 {print $4}'; }   # MiB
 
 cd "$ROOT"
 (( dry )) || deploy_lock
@@ -110,6 +111,14 @@ if (( compose_changed )); then
 fi
 mapfile -t services < <(printf '%s\n' ${services[@]+"${services[@]}"} | awk 'NF && !seen[$0]++')
 new_migrations=$(grep '^backend/migrations/' <<<"$changed" || true)
+# What the api or worker of this deploy will apply: HEAD's migrations that the live database does not have. When it does
+# not say, those that changed.
+migrate=
+if has api || has worker; then
+  if applied=$(docker exec blueflare-postgres sh -c 'psql -X -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT name FROM schema_migrations"' 2>/dev/null); then
+    migrate=$(comm -23 <(git ls-tree --name-only HEAD backend/migrations/ | sed -n 's,.*/\(.*\.sql\)$,\1,p' | sort) <(sort <<<"$applied"))
+  else migrate=$new_migrations; fi
+fi
 
 log "deploy ${prev_rev:0:7}${prev_rev:+..}${rev:0:7}  services: ${services[*]:-none}  compose.yml changed: $compose_changed"
 if [[ -n $new_migrations ]]; then
@@ -145,7 +154,23 @@ missing=$(comm -23 <(grep -oE '^[A-Z][A-Z_0-9]*=' backend/.env.example | sort -u
 [[ -z $missing ]] || gate "$STACK_DIR/.env lacks keys documented in backend/.env.example: $missing"
 
 if (( ${#services[@]} || compose_changed || n8n_up )); then
-  # 4. A build on a starved host is how 09-06 (RAM) and 09-10 (CPU steal) began.
+  # 4. A build on a starved host is how 09-06 (RAM) and 09-10 (CPU steal) began. So it does not run beside the heavy
+  #    tests of scripts/verify.sh either; a repair does not wait for them.
+  if (( ${#services[@]} && ! dry && ! force && ! fix )); then
+    exec 9>>"${BF_TEST_HEAVY_LOCK:-/tmp/bf-test-heavy.lock}" || die "cannot open the lock of the heavy tests; nothing was changed"
+    if ! flock -n 9; then
+      log "heavy tests are running: waiting up to ${DEPLOY_HEAVY_SECONDS:=300} s for them"
+      flock -w "$DEPLOY_HEAVY_SECONDS" 9 || later "heavy tests are still running after $DEPLOY_HEAVY_SECONDS s; nothing was changed"
+    fi
+  fi
+  if (( ${#services[@]} )); then
+    # backend/src/opsSignals.js alerts below the same 4 GiB.
+    disk=$(disk_free "$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)" || disk_free /)
+    log "host: $disk MiB of disk left (need 4096)"
+    if (( disk < 4096 && ! force )); then
+      gate "only $disk MiB of disk left, a build needs 4096; free some, or rerun with --force" later
+    fi
+  fi
   mem_avail=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
   need=700; if has frontend; then need=1500; fi
   if [[ -z $n8n_before ]]; then need=$((need + 700)); fi  # its first start adds ~550 MiB
@@ -170,6 +195,7 @@ n8n_fits_worker() { has worker || n8n_worker_is_head; }
 N8N_MISFIT="WARNING the worker does not run HEAD's code: n8n workflows not imported. Deploy it: scripts/deploy.sh worker"
 
 if (( dry )); then
+  if [[ -n $migrate ]]; then log "WOULD DUMP the database before anything changes, for $(paste -sd ' ' <<<"$migrate")"; fi
   log "sync preview:"
   infra/scripts/sync-stack.sh --dry-run | grep '^WOULD' || echo "    stack files already current"
   if (( n8n_up )); then log "WOULD PULL the n8n image if missing (before the sync) and run compose up n8n (after the health gate)"; fi
@@ -213,17 +239,41 @@ if (( prod && (${#services[@]} || compose_changed) )); then
   prod_check "$before" || later "the production check could not run"
 fi
 
+# 6c. An image goes back, a migration does not: dump the database first. The backup service prunes only its own names, and
+#     of these the three newest stay. The temporary name is always the same, so a run that is cut off leaves one file at most.
+dump_database() {
+  local dir=$STACK_DIR/backups/postgres name tmp size free old
+  name=pre-migration-$(date -u +%Y%m%dT%H%M%SZ)-${rev:0:7}.dump tmp=$dir/pre-migration.tmp
+  mkdir -p "$dir" || die "cannot write into $dir; nothing was changed"
+  size=$(docker exec blueflare-postgres sh -c 'psql -X -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT pg_database_size(current_database()) / 1048576"') \
+    || die "the database does not answer, so it cannot be dumped before the migration; nothing was changed"
+  free=$(disk_free "$dir" || true)
+  # Compressed it takes about a fifth of that; the migration needs room too.
+  (( free > size )) || die "only $free MiB of disk left to dump a database of $size MiB before the migration; nothing was changed"
+  if ! (umask 077; rm -f "$tmp"; timeout 900 docker exec blueflare-postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' >"$tmp"); then
+    rm -f "$tmp"; die "pg_dump failed before the migration; nothing was changed"
+  fi
+  if ! docker exec -i blueflare-postgres pg_restore --list <"$tmp" >/dev/null; then
+    rm -f "$tmp"; die "the dump before the migration cannot be read back; nothing was changed"
+  fi
+  mv "$tmp" "$dir/$name"
+  log "dumped the database to $dir/$name ($(du -h "$dir/$name" | cut -f1))"
+  for old in $(ls "$dir" | grep -xE 'pre-migration-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}\.dump' | sort -r | tail -n +4); do rm -f "$dir/$old"; done
+}
+
 # 7. Stack files first, so the build and the recreate read the new compose.yml. The n8n image even
 #    before that, by the repo's compose.yml and the stack's .env: when the registry fails, the stack is
-#    as it was and the next deploy still sees the change.
+#    as it was and the next deploy still sees the change. The dump comes between the two: a registry that is down has
+#    autodeploy try again every minute, and each try would push out an older dump.
 if (( n8n_up )); then
   compose --project-directory "$STACK_DIR" -f "$ROOT/infra/compose.yml" pull --quiet --policy missing n8n \
     || later "pulling the n8n image failed; nothing was changed"
-  touch "$N8N_RECONCILE_FILE"
 fi
+if [[ -n $migrate ]]; then dump_database; fi
+if (( n8n_up )); then touch "$N8N_RECONCILE_FILE"; fi
 if (( compose_changed )) && [[ ! -e $COMPOSE_PREV && -e $STACK_DIR/compose.yml ]]; then cp -p "$STACK_DIR/compose.yml" "$COMPOSE_PREV"; fi
 compose_back() { if [[ -e $COMPOSE_PREV ]]; then mv -f "$COMPOSE_PREV" "$STACK_DIR/compose.yml"; fi; }
-sync_out=$(infra/scripts/sync-stack.sh)
+sync_out=$(BLUEFLARE_DEPLOY_LOCKED=1 infra/scripts/sync-stack.sh)
 log "synced $(grep -c '^synced:' <<<"$sync_out") stack files"
 
 # The last step of every successful deploy, after .last-deploy names the new rev: the services are fine
@@ -278,6 +328,7 @@ if (( ${#services[@]} )); then
   log "building ${services[*]}"
   # BLUEFLARE_REV becomes each image's org.opencontainers.image.revision label (rollback.sh reads it).
   compose build --build-arg BLUEFLARE_REV="$rev" "${services[@]}" || tag=latest
+  exec 9>&-   # the heavy tests may go on
   for s in "${services[@]}"; do
     if [[ -z $(img_id "blueflare-$s:running") ]]; then continue; fi   # its first build
     docker tag "blueflare-$s:running" "blueflare-$s:$tag"
@@ -299,6 +350,8 @@ if (( compose_changed )); then
   compose up -d --no-build "${check[@]}" || { log "compose up failed"; ok=0; }
 fi
 if (( ${#services[@]} )); then recreate "${services[@]}" || { log "recreate failed"; ok=0; }; fi
+# Before the wait: until then the new api answers with what the old one cached, and the new frontend would keep that.
+if (( ok )) && [[ " ${check[*]} " == *" api "* ]]; then new_cache_version; fi
 
 # 10. Health gate (skipped when step 9 already failed: roll back at once).
 if (( ok )); then
@@ -330,6 +383,7 @@ if (( ! ok )); then
     if (( ${#services[@]} )); then
       recreate "${services[@]}" || log "recreate failed during the rollback: not every service is back on its previous image"
     fi
+    if [[ " ${check[*]} " == *" api "* ]]; then new_cache_version; fi
     for s in "${check[@]}"; do wait_healthy "$s" || true; done
     status=10
     if ! smoke || { (( prod )) && { ! prod_check "$after" || ! worse=$(prod_failing "$before" "$after") || [[ -n $worse ]]; }; }; then

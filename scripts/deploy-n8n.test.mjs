@@ -130,7 +130,7 @@ function deployed(rev, { live = true, imported = live } = {}) {
 }
 const fault = (name, body = '') => writeFileSync(path.join(fake, name), body);
 const fixed = (name) => rmSync(path.join(fake, name));
-const env = (extra = {}) => ({ PATH: bin + ':' + process.env.PATH, HOME: work, BLUEFLARE_STACK_DIR: stack, FAKE: fake, ...extra });
+const env = (extra = {}) => ({ PATH: bin + ':' + process.env.PATH, HOME: work, BLUEFLARE_STACK_DIR: stack, BF_TEST_HEAVY_LOCK: path.join(work, 'heavy.lock'), FAKE: fake, ...extra });
 const sh = (script) => spawnSync('bash', ['-c', `source scripts/lib/stack.sh; source scripts/lib/n8n.sh; ${script}`], { cwd: repo, encoding: 'utf8', env: env() });
 function run(script, args, extra) {
   rmSync(path.join(fake, 'calls'), { force: true });
@@ -393,6 +393,20 @@ test('the rollback goes back to healthy code wherever an earlier deploy was cut 
       assert.equal(readFileSync(path.join(fake, 'rev-running-worker'), 'utf8').trim(), good, `${name}, then ${next}\n${r.out}`);
     }
   }
+});
+
+test('a recreate that fails before the health gate rolls back like a failed gate', () => {
+  const good = git('rev-parse', 'HEAD');
+  deployed(good);
+  editWorker();
+  const bad = commit('worker');
+  fault('recreate-fails', '0');
+  const r = deploy();
+  assert.match(r.out, /putting api worker back on their previous images/, r.out);
+  assert.ok([10, 11].includes(r.status), `status ${r.status}\n${r.out}`);
+  for (const [tag, rev] of [['latest', good], ['undone', bad]]) assert.equal(readFileSync(path.join(fake, 'rev-' + tag), 'utf8').trim(), rev, tag);
+  assert.equal(state(), good);
+  assert.equal(readFileSync(path.join(stack, '.deploy-hold'), 'utf8'), `rev=${bad}\n`);
 });
 
 test('a recreate that fails during the rollback still reports the failed deploy', () => {

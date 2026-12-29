@@ -3,9 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
+import path from 'node:path';
 import {
-  applied, base, beat, button, buttonAgain, byHand, change, commit, compose, cycleDone, cycleRuns, cyclesCut, fault, fixed, held, inFake, push,
-  run, runs, state, tagged, tick, ticks, waiting,
+  ago, applied, base, beat, button, buttonAgain, byHand, change, commit, compose, cycleDone, cycleRuns, cyclesCut, fault, fixed, held, inFake, push,
+  run, runs, SOURCE, state, tagged, tick, ticks, waiting,
 } from './lib/deploy-sandbox.mjs';
 
 /** A code change went live and its worker is watched: [the rev before, the new one]. */
@@ -33,6 +34,58 @@ test('cycles cut off twice in a row: rolled back; once is not enough', () => {
   assert.deepEqual([state(), runs(), runs('api')], [live, live, live]);
   assert.ok(held());
   assert.deepEqual(tick().st, []);
+});
+
+test('the streak goes on from the worker before: only what this version adds is held against it', () => {
+  const after = (before, ...then) => {
+    base();
+    cyclesCut(before);
+    const sha = change('backend/src/a.js');
+    waiting(push(sha));
+    tick();
+    waiting();
+    assert.equal(runs(), sha);
+    return [sha, ...then.map((step) => { step(); return tick(); })];
+  };
+  // One cycle was lost before the deploy, and one hiccup after it: no reason to go back.
+  let [sha, one, two] = after(1, () => cyclesCut(2), () => cyclesCut(3));
+  assert.deepEqual(one.st, []);
+  assert.match(two.end, new RegExp(`${sha} state=failure .*đã lùi về .*chu kỳ worker bị ngắt`));
+  // The repair of a worker that kept failing: it is given its first cycle.
+  let good;
+  [sha, one, good] = after(5, () => beat({ status: 'running', failure_streak: 5, last_cycle_started_at: ago(20) }), () => cycleDone());
+  assert.deepEqual(one.st, []);
+  assert.match(good.end, new RegExp(`${sha} state=success .*đã kiểm cả chu kỳ worker đầu tiên`));
+  // It repairs nothing: red, but the version before was no better.
+  [sha, one] = after(5, () => cyclesCut(7));
+  assert.match(one.end, new RegExp(`${sha} state=failure .*chu kỳ worker bị ngắt, nhưng worker đã lỗi từ trước deploy nên không lùi`));
+  assert.equal(runs(), sha);
+});
+
+test('the streak that a version taken off leaves to the worker put back is no trouble of that one: a bad repair goes back too', () => {
+  const repaired = (putBack, then) => {
+    const [live] = watched();
+    cyclesCut(2);
+    assert.match(tick().end, /đã lùi về/);
+    putBack();
+    const repair = change('backend/src/a.js');
+    waiting(button(repair));
+    tick();
+    waiting();
+    assert.equal(runs(), repair);
+    then();
+    return [tick().end, runs(), live, repair];
+  };
+  // The button is pressed before the worker that runs again has ended a cycle.
+  for (const status of ['starting', 'running']) {
+    const [said, now, live] = repaired(() => beat({ status, failure_streak: 2, last_cycle_started_at: ago(5) }), () => cyclesCut(4));
+    assert.match(said, new RegExp(`state=failure .*đã lùi về ${live.slice(0, 7)}, site ổn. Lỗi: chu kỳ worker bị ngắt`));
+    assert.equal(now, live);
+  }
+  // It has failed a cycle of its own: then it is in trouble.
+  const [said, now, , repair] = repaired(() => cyclesCut(3), () => cyclesCut(5));
+  assert.match(said, /state=failure .*nhưng worker đã lỗi từ trước deploy nên không lùi/);
+  assert.equal(now, repair);
 });
 
 test('no cycle at all in time: rolled back', () => {
@@ -74,7 +127,7 @@ test('the worker fails since before and a commit replaces nothing: not green', (
 });
 
 test('a cycle that runs, one that was cut off and a worker that just started are no trouble', () => {
-  for (const before of [() => cycleRuns(), () => cyclesCut(1), () => beat({ status: 'starting', failure_streak: 0 })]) {
+  for (const [before, streak] of [[() => cycleRuns(), 0], [() => cyclesCut(1), 1], [() => beat({ status: 'starting', failure_streak: 0 }), 0]]) {
     const live = base();
     before();
     const docs = commit('docs');
@@ -84,7 +137,7 @@ test('a cycle that runs, one that was cut off and a worker that just started are
     before();
     tick();
     waiting();
-    cyclesCut(2);
+    cyclesCut(streak + 2);
     assert.match(tick().end, /state=failure .*đã lùi về/, 'rolled back as ever');
     assert.equal(runs(), live);
   }
@@ -97,6 +150,57 @@ test('no tick falls between two long cycles: that the next one has begun is enou
   assert.deepEqual(tick().st, []);
   cycleRuns(5);
   assert.match(tick().end, new RegExp(`${sha} state=success .*đã kiểm cả chu kỳ worker đầu tiên`));
+});
+
+/** A code change goes live while the live worker reports `before`; its own worker then reports `after`. */
+function phasesOf(before, after, also = () => {}) {
+  base();
+  also();
+  const sha = change('backend/src/a.js');
+  cycleDone(60, before);
+  waiting(push(sha));
+  tick();
+  waiting();
+  assert.equal(runs(), sha);
+  after();
+  return [sha, tick()];
+}
+
+test('the first cycle ends, but phases fail in it that did not before: red with their names, and the version stays', () => {
+  // Between two cycles, and when the next one has begun already.
+  for (const after of [() => cycleDone(-5, ['image-prewarm', 'mdblist-ratings']), () => { cycleRuns(30, []); tick(); cycleRuns(5, ['image-prewarm', 'mdblist-ratings']); }]) {
+    const [sha, r] = phasesOf(['mdblist-ratings'], after);
+    assert.match(r.end, new RegExp(`${sha} state=failure description=bước worker mới lỗi: image-prewarm; đã deploy và vẫn đang chạy. Xem Telegram hoặc log worker `));
+    assert.deepEqual([state(), runs(), held()], [sha, sha, false]);
+    assert.deepEqual(tick().st, []);
+  }
+});
+
+// deploy.yml closes the open issues on an answer that begins with this.
+const CLOSES = readFileSync(path.join(SOURCE, '.github/workflows/deploy.yml'), 'utf8').match(/startsWith\(steps\.vps\.outputs\.text, '([^']+)'\)/)[1];
+
+test('no phase fails after the deploy, or a worker that does not report them: green, and it closes the open issues', () => {
+  for (const [before, after] of [[['tmdb-match'], []], [undefined, undefined], [[], 'x'], [[], null]]) {
+    const [sha, r] = phasesOf(before, () => cycleDone(-5, after));
+    assert.match(r.end, new RegExp(`${sha} state=success description=${CLOSES} .*đã kiểm cả chu kỳ worker đầu tiên`), JSON.stringify([before, after]) + r.out);
+  }
+});
+
+test('a phase that failed before the deploy too: green, but it is named and closes no issue, also when the worker stays', () => {
+  const [sha, r] = phasesOf(['image-prewarm', 'tmdb-match'], () => cycleDone(-5, ['tmdb-match']));
+  assert.match(r.end, new RegExp(`${sha} state=success description=đã deploy, đã kiểm cả chu kỳ worker đầu tiên; bước worker vẫn lỗi như trước: tmdb-match `), r.out);
+  const docs = commit('docs');
+  waiting(push(docs));
+  const same = tick();
+  assert.match(same.end, new RegExp(`${docs} state=success description=đã deploy, đã kiểm, .*; bước worker vẫn lỗi như trước: tmdb-match `), same.out);
+  for (const { end } of [r, same]) assert.ok(!end.includes('description=' + CLOSES), end);
+});
+
+test('many new failing phases: three names and a number, only names that look like one, and what else there is to say', () => {
+  const failing = ['nguonc-head', '$(id) <b>', 'tmdb-identity-promote', 'A', 'invalidate-enrichment', 'backfill', 'tmdb-images'];
+  const [, r] = phasesOf(undefined, () => cycleDone(-5, failing), () => { fault('check-always-bad'); fault('no-browser'); });
+  assert.match(r.out, /failure: bước worker mới lỗi: nguonc-head, tmdb-identity-promote, invalidate-enrichment và 2 bước khác; đã deploy và vẫn đang chạy; vẫn lỗi như trước: trang phim; chưa mở thử bằng trình duyệt\. Xem Telegram hoặc log worker\n/);
+  assert.match(r.end, /description=bước worker mới lỗi: nguonc-head, .* và 2 bước khác; đã deploy và vẫn đang chạy/, 'within the 138 characters');
 });
 
 test('a second push waits until the first one has passed; the waiting run hears of it once', () => {

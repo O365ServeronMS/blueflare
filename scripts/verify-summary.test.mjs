@@ -25,6 +25,7 @@ function sandbox(fakeNode) {
   const summary = path.join(dir, 'summary.md');
   return {
     dir,
+    repo,
     summary,
     read: () => (existsSync(summary) ? readFileSync(summary, 'utf8') : ''),
     args: [path.join(repo, 'scripts', 'verify.sh'), '--changed', '--ci'],
@@ -77,6 +78,20 @@ test('a step timeout still leaves the table, naming the check that was running',
     assert.doesNotMatch(md, /passed, .* failed/);
   } finally {
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* the group is already gone */ }
+    rmSync(box.dir, { recursive: true, force: true });
+  }
+});
+
+test('--changed: a workflow file alone runs the script tests, which read it', () => {
+  const box = sandbox('exit 0');
+  try {
+    mkdirSync(path.join(box.repo, '.github/workflows'), { recursive: true });
+    writeFileSync(path.join(box.repo, '.github/workflows/deploy.yml'), 'name: deploy\n');
+    const result = spawnSync('bash', box.args, { env: box.env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(box.read(), /^\| `scripts` \| PASS \|/m);
+    assert.match(box.read(), /^\| `shell` \| SKIP \|/m);
+  } finally {
     rmSync(box.dir, { recursive: true, force: true });
   }
 });

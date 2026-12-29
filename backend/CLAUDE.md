@@ -44,6 +44,8 @@ Not obvious from the names:
   never picks slug fields by name (`changed-slugs.test.js`).
 - A cache key the worker cannot drop by name (`createNamedKeyTest` in `invalidation.js`) stays stale for 5
   minutes at most; `getOrBuild` picks the window from the key, so a new key is short until invalidation names it.
+- A failed read or call is not an answer: an unreadable cap counts as used up, and a row whose lookup failed stays
+  undecided, never stored as taken, unknown or a miss.
 - Reviews are stored as plain text; `hasSpoiler` and `score` are computed on the stored English text. They are
   only the input of the review summary: no endpoint serves them.
 

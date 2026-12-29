@@ -211,7 +211,11 @@ export async function resolveProviderIdentities(deps = {}) {
     client ??= createTmdbClient({ concurrency: 2 });
     try { return await client.get(path, { language: '' }); } catch { stats.errors += 1; return undefined; }
   };
-  let overwrites = apply ? await (deps.countOverwrites ?? countProviderOverwritesToday)().catch(() => 0) : 0;
+  // An unknown count reads as a cap already used up, never as nothing written today.
+  let overwrites = apply ? await (deps.countOverwrites ?? countProviderOverwritesToday)().catch((error) => {
+    console.warn('[worker] provider ids overwrite count failed; no overwrite or merge this batch: ' + error.message);
+    return Infinity;
+  }) : 0;
   const bump = (reason) => { if (reason) stats.reasons[reason] = (stats.reasons[reason] || 0) + 1; };
   const slugs = new Set();
 
@@ -278,7 +282,17 @@ export async function resolveProviderIdentities(deps = {}) {
     if (lookupMissed && tmdbReady) decision = { ...decision, imdb: null };
     if (decision.imdb?.action === 'fill' && !row.imdb_id) {
       if (tierEnabled(settings, 'fill')) {
-        imdbOutcome = await fillImdb(row, decision.imdb.imdbId).catch(() => false) ? 'imdb-filled' : 'imdb-taken';
+        let filled;
+        try { filled = await fillImdb(row, decision.imdb.imdbId); } catch (error) {
+          if (error?.code !== '23505') {
+            // Not an answer: leave no fingerprint so the row is decided again the next time round.
+            stats.errors += 1;
+            bump('imdb-error');
+            continue;
+          }
+          filled = false; // another row took the id since the check
+        }
+        imdbOutcome = filled ? 'imdb-filled' : 'imdb-taken';
         if (imdbOutcome === 'imdb-filled') { stats.imdbFilled += 1; slugs.add(row.canonical_slug); current = { ...current, imdb_id: decision.imdb.imdbId }; }
       } else imdbOutcome = 'imdb-planned';
     } else if (decision.imdb?.action === 'conflict') imdbOutcome = 'imdb-conflict';

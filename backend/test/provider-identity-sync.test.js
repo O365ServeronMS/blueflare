@@ -223,6 +223,39 @@ test('a merge under the fill tier counts against the daily cap; once over it, me
   assert.deepEqual(h.saved.map((s) => s.movieId), ['a']);
 });
 
+test('when the overwrite count cannot be read, the daily cap counts as used up: nothing is rewritten or merged', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const rows = [
+    film({ id: 'fill', provider_claims: [claim('nguonc', 10)] }),
+    show({ id: 'season', tmdb_id: 20, tmdb_media_type: 'tv', tmdb_season_number: 1, provider_claims: [claim('nguonc', 20, 'tv', 2), claim('kkphim', 20, 'tv', 2)] })
+  ];
+  const settings = { providerTmdbTiers: ['fill', 'season', 'overwrite', 'merge'] };
+  const allowed = harness(rows, settings);
+  await resolveProviderIdentities(allowed.deps);
+  assert.deepEqual(allowed.assigns.map((a) => [a.movieId, a.options.allowMerge]), [['fill', true], ['season', true]], 'with a count both rows are written');
+
+  const h = harness(rows, settings, { countOverwrites: async () => { throw new Error('statement timeout'); } });
+  const stats = await resolveProviderIdentities(h.deps);
+  assert.deepEqual(h.assigns.map((a) => [a.movieId, a.options.allowMerge]), [['fill', false]], 'a plain fill goes on, without merging');
+  assert.equal(stats.reasons['daily-cap'], 1);
+  assert.deepEqual(h.saved.map((s) => s.movieId), ['fill'], 'the capped row keeps no fingerprint, so it is decided again');
+  assert.match(String(warn.mock.calls[0].arguments[0]), /overwrite count failed.*statement timeout/);
+});
+
+test('a failed imdb write leaves the row undecided; only a unique violation means the id is taken', async () => {
+  const rows = [film({ tmdb_id: 10, tmdb_media_type: 'movie', provider_claims: [claim('nguonc', 10, 'movie', null, 'tt0012345')] })];
+  const failing = (error) => harness(rows, {}, { fillImdb: async () => { throw error; } });
+
+  const down = failing(new Error('connection terminated'));
+  const stats = await resolveProviderIdentities(down.deps);
+  assert.deepEqual(down.saved, [], 'no fingerprint: the next batch tries again');
+  assert.deepEqual([stats.errors, stats.reasons['imdb-error'], stats.imdbFilled], [1, 1, 0]);
+
+  const taken = failing(Object.assign(new Error('duplicate key'), { code: '23505' }));
+  await resolveProviderIdentities(taken.deps);
+  assert.match(taken.saved[0].outcome, /imdb-taken/);
+});
+
 test('a merge that deletes the row being decided saves no review for it and the pass goes on', async () => {
   const rows = [
     film({ id: 'a', provider_claims: [claim('nguonc', 10)] }),

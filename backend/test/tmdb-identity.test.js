@@ -77,6 +77,27 @@ test('promoteVerifiedMatches: off does nothing; dry-run counts plans and pages b
   assert.equal(calls[1].options.mode, 'dry-run');
 });
 
+test('promoteVerifiedMatches: a failed season lookup defers the row, a 404 is an answer, and three failures in a row stop the asking', async () => {
+  const row = (id) => ({ id, tmdb_match_id: '6', tmdb_match_media_type: 'tv', title: id.toUpperCase(), canonical_slug: id });
+  const run = async (rows, seasonsFor) => {
+    const assigned = [];
+    const assign = async (id, input) => { assigned.push([id, input.numberOfSeasons]); return { action: 'blocked', reason: 'season-unknown' }; };
+    return { stats: await identity.promoteVerifiedMatches({ mode: 'apply', assign, list: async () => rows, seasonsFor }), assigned };
+  };
+  const answers = [Object.assign(new Error('TMDB returned HTTP 503'), { status: 503 }), Object.assign(new Error('TMDB returned HTTP 404'), { status: 404 }), 2];
+  let n = 0;
+  const mixed = await run(['a', 'b', 'c'].map(row), async () => { const answer = answers[n++]; if (answer instanceof Error) throw answer; return answer; });
+  assert.deepEqual(mixed.assigned, [['b', null], ['c', 2]], 'the failed row never reaches assign, so no block is logged for it');
+  assert.deepEqual([mixed.stats.deferred, mixed.stats.blocked], [1, 2]);
+
+  let calls = 0;
+  const film = { id: 'film', tmdb_match_id: '5', tmdb_match_media_type: 'movie', title: 'F', canonical_slug: 'film' };
+  const down = await run([...['a', 'b', 'c', 'd', 'e'].map(row), film], async () => { calls += 1; throw new Error('timeout'); });
+  assert.equal(calls, 3);
+  assert.equal(down.stats.deferred, 5);
+  assert.deepEqual(down.assigned, [['film', null]], 'rows that need no lookup still go on');
+});
+
 // ---- database (throwaway DB) -----------------------------------------------------------------
 
 let seq = 0;

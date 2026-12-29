@@ -25,6 +25,8 @@ import { writeTmdbIdentity } from './repository.js';
 
 const MEDIA_TYPES = new Set(['movie', 'tv']);
 const BLOCK_RETRY_DAYS = 7;
+/** Season lookups that may fail in a row before one promotion batch stops asking TMDB. */
+const LOOKUP_FAILURES_MAX = 3;
 
 /** Columns the merge may fill on the survivor and that undo can put back. */
 const FILL_TEXT = ['original_title', 'normalized_original_title', 'display_type', 'year', 'imdb_id', 'overview',
@@ -570,18 +572,26 @@ export async function tmdbSeasonCount(tmdbId, options = {}) {
 export async function promoteVerifiedMatches({
   mode = config.tmdbIdentityMode, limit = config.tmdbIdentityPromoteBatch, afterId = null, seasonsFor, assign = assignTmdbIdentity, list = listPromotionCandidates
 } = {}) {
-  const stats = { mode, checked: 0, assigned: 0, merged: 0, planned: { assign: 0, merge: 0 }, noop: 0, blocked: 0, conflict: 0, reasons: {}, slugs: [], lastId: afterId };
+  const stats = { mode, checked: 0, assigned: 0, merged: 0, planned: { assign: 0, merge: 0 }, noop: 0, blocked: 0, conflict: 0, deferred: 0, reasons: {}, slugs: [], lastId: afterId };
   if (mode === 'off') return stats;
   const lookup = seasonsFor ?? (config.tmdbEnabled && config.tmdbApiKey ? tmdbSeasonCount : null);
   const rows = await list(limit, { afterId });
   const slugs = new Set();
+  let failedInRow = 0;
   for (const row of rows) {
     stats.checked += 1;
     stats.lastId = row.id;
     const mediaType = row.tmdb_match_media_type;
     let numberOfSeasons = null;
     if (lookup && needsSeasonCount(row, mediaType)) {
-      try { numberOfSeasons = await lookup(Number(row.tmdb_match_id)); } catch { numberOfSeasons = null; }
+      // Only an answer may block the row for BLOCK_RETRY_DAYS: after a failed call it stays a candidate.
+      if (failedInRow >= LOOKUP_FAILURES_MAX) { stats.deferred += 1; continue; }
+      try {
+        numberOfSeasons = await lookup(Number(row.tmdb_match_id));
+        failedInRow = 0;
+      } catch (error) {
+        if (error?.status !== 404) { failedInRow += 1; stats.deferred += 1; continue; }
+      }
     }
     const result = await assign(row.id, { tmdbId: Number(row.tmdb_match_id), mediaType, numberOfSeasons },
       { source: 'inferred', evidence: row.tmdb_match_evidence ?? null, mode });

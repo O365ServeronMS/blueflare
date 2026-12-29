@@ -882,7 +882,7 @@ async function promoteIdentities() {
   const promoted = await promoteVerifiedMatches();
   if (!promoted?.checked) return [];
   console.log('[worker] tmdb identity promote checked=' + promoted.checked + ' assigned=' + promoted.assigned +
-    ' merged=' + promoted.merged + ' blocked=' + promoted.blocked + ' conflict=' + promoted.conflict);
+    ' merged=' + promoted.merged + ' blocked=' + promoted.blocked + ' conflict=' + promoted.conflict + ' deferred=' + promoted.deferred);
   return { slugs: promoted.slugs, stats: promoted };
 }
 

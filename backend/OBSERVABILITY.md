@@ -67,6 +67,7 @@ violation in an upsert repeating every cycle.
 | `[worker] image host check probed=… dead=…` | daily host verdicts | `dead` not `-` |
 | `[worker] tmdb image fallback checked=… matched=…`, `[worker] tmdb lookup checked=…` | TMDB passes | |
 | `[worker] provider ids mode=… checked=… … assigned=… merged=… conflict=… imdbFilled=… lookups=… deferred=… errors=… reasons=…` | provider id pass | `errors` rising, `deferred` high for days |
+| `[worker] provider ids overwrite count failed; …` (warn) | the daily cap could not be read, so the batch overwrites and merges nothing | repeated |
 | `[worker] provider identity pass failed`, `[worker] <provider> refresh of list ids failed` (warn) | pass failed / a list page's ids were not stored | repeated |
 | `[worker] duplicate merge ok <drop> => <keep> …`, `… merged=… skipped=… remaining=… ambiguous=…` | merge applied / summary | |
 | `[worker] ALERT duplicate merge …` (warn) | failed/stale merges, ambiguous pairs, `remaining` > `MERGE_ALERT_PENDING`, or 3 cycles without progress | any |
@@ -81,7 +82,7 @@ violation in an upsert repeating every cycle.
 | `[worker] mdblist ratings …`, `[worker] mdblist backfill …` | ratings passes, budget `reserved`/`spent` | `… pass failed` |
 | `[worker] tmdb recommendations\|credits\|reviews checked=… ok=… empty=… not_found=… error=…` | enrichment (`error=` counts) | `error` high, or `… pass failed` |
 | `[worker] tmdb match checked=…` | cast-verified match | |
-| `[worker] tmdb identity promote checked=… assigned=… merged=… blocked=… conflict=…` | promotion (apply only); error: `tmdb identity promotion failed` | `conflict` rising, any failure |
+| `[worker] tmdb identity promote checked=… assigned=… merged=… blocked=… conflict=… deferred=…` | promotion (apply only); `deferred` = the season lookup failed, asked again next cycle; error: `tmdb identity promotion failed` | `conflict` rising, any failure |
 | `[worker] tmdb season infer mode=… checked=… assigned=… blocked=… reasons=…` | season inference | |
 | `[worker] tmdb lookup corrected=N` | lookup ids fixed from cast matches | |
 | `[worker] tmdb descriptions checked=… tmdb=… ai=… empty=… not_found=… error=… changed=…` | missing descriptions: `tmdb` = TMDB had a Vietnamese one, `ai` = rendered by the model, `changed` = slugs; no line when nothing is due | `error` in every cycle |

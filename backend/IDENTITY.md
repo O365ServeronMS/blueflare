@@ -94,7 +94,8 @@ Both providers publish `tmdb {id, type, season}` and `imdb {id}` on list and det
   `tmdb_lookup_id` guesses it contradicts.
 - `promoteVerifiedMatches` (`TMDB_IDENTITY_MODE=off|dry-run|apply`, default `off`) turns verified
   `tmdb_match_*` into a real `tmdb_id`: assign, or merge into the row holding it (survivor = most
-  providers). Dry-run is the report script's job, so the cycle runs it only in `apply`.
+  providers). Dry-run is the report script's job, so the cycle runs it only in `apply`. A failed season
+  lookup defers the row to the next cycle; only an answer may block it.
 
 ## Season inference
 

@@ -331,7 +331,7 @@ export const config = Object.freeze({
   // refreshing last_seen_at / catching changed rows. 0 disables.
   sweepCycleDays: integer('SWEEP_CYCLE_DAYS', 7, 0),
   // Stale-source refresh lane: re-fetch detail for sources not upserted for
-  // staleSourceDays. Marking unavailable needs mode=apply and two 404s >= 7 days apart.
+  // staleSourceDays. Marking unavailable needs mode=apply and two 404s >= 21 days apart.
   // A failed attempt defers the source (stale_next_check_at), so it never holds the queue.
   staleSourceMode: jobMode('STALE_SOURCE_MODE', 'apply'),
   staleSourceDays: integer('STALE_SOURCE_DAYS', 14, 1),

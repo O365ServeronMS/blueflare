@@ -129,16 +129,24 @@ Differences in n8n mode only:
 sources not upserted for `STALE_SOURCE_DAYS`, `STALE_SOURCE_BATCH` per cycle. Every attempt that does
 not end in an upsert, a unique violation included, pushes `stale_next_check_at` back (migration 036).
 The 404 rule and the **hard delete** (cascading to favorites, history incl. the last watched episode,
-reviews and aliases): [backend/CLAUDE.md](CLAUDE.md#sync-and-catalog). Three things bound it in `apply`:
+reviews and aliases): [backend/CLAUDE.md](CLAUDE.md#sync-and-catalog). Four things bound it in `apply`:
 
+- **The provider's list.** A title that a list page has shown (`last_seen_at`) since its first 404 is not gone, its
+  detail is broken: it stays, is checked again a day later, and that 404 counts as the first of a new pair. Counted
+  as `listed=N` in every pass that meets one. The two 404s are 21 days apart because the backfill shows a listed
+  title again only after `SWEEP_CYCLE_DAYS` plus its walk, for NguonC 14 to 15 days (3,400 pages, at most 5 a cycle); a
+  longer `SWEEP_CYCLE_DAYS` needs a longer gap (`NOT_FOUND_MIN_GAP_MS`).
 - **Control titles.** Before a provider's 404s count, the pass asks it for up to 5 titles it served recently;
   fewer than 60 % answering means that the provider moved its API, not that titles are gone. Nothing is marked
   (`guarded=N`), the sources wait for the next check, and an [alert](OBSERVABILITY.md#alerts) goes out.
 - **`STALE_DELETE_MAX_PER_DAY`** (50) movies per UTC day; past it a movie stays, its source too (`capped=N`).
-- **Undo.** The delete and its snapshot (movie, sources, aliases, favorites, history; not the re-fetchable
-  reviews and credits) are one transaction. `scripts/movie-deletion-undo.mjs <id>...` puts them back; ids are in
-  `movie_deletions`, and the printed slugs must be invalidated afterwards. Deleting an account takes
-  its rows out of these snapshots.
+- **Undo.** The delete and its snapshot (movie, sources, aliases, favorites, history; reviews are fetched again in
+  the cycles after an undo) are one transaction. `scripts/movie-deletion-undo.mjs <id>...` puts them back; ids are
+  in `movie_deletions`, and the printed slugs must be invalidated afterwards. If the sync has created the film again
+  (same provider and provider id), favorites, history, aliases and the old slug go to that row (`attached`), and what
+  a user has there now wins; `noop` when the two rows have different ids of one provider
+  (`provider-id-differs`) or the sources now sit on two rows (`sources-on-several-movies`). Deleting an account
+  takes its rows out of these snapshots.
 
 ## Duplicate merge
 

@@ -69,7 +69,7 @@ violation in an upsert repeating every cycle.
 | `[worker] <provider> backfill imported=…`, `… backfill sweep restarted at page …` | backfill | |
 | `[worker] <provider> detail failed for <slug>` / `upsert failed for <slug>` (warn) | one item; the page goes on | same slug every cycle: a bug |
 | `[worker] <provider> sync failed` / `backfill failed` (error) | provider step failed | repeated |
-| `[worker] stale source refresh mode=… checked=… refreshed=… unchanged=… notFound=… transient=… conflicts=…` | stale lane | `conflicts` stuck above 0 |
+| `[worker] stale source refresh mode=… checked=… refreshed=… unchanged=… notFound=… listed=… transient=… conflicts=…` | stale lane | `conflicts` stuck above 0; `listed` above 0 for weeks: the provider lists titles whose detail is 404 |
 | `[worker] image heal pages=… changed=… fromAlternate=…` | heal walk | |
 | `[worker] image host check probed=… dead=…` | daily host verdicts | `dead` not `-` |
 | `[worker] tmdb image fallback checked=… matched=…`, `[worker] tmdb lookup checked=…` | TMDB passes | |

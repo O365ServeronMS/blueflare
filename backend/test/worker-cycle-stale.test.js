@@ -13,7 +13,7 @@ import {
 } from '../testkit/worker-cycle-helpers.js';
 
 // Worker cycle, case 6 (TEST_WORKER_CYCLE): stale sources in STALE_SOURCE_MODE=apply, on this
-// file's own database only. Two detail 404s at least 7 days apart (timestamps moved in the DB
+// file's own database only. Two detail 404s at least 21 days apart (timestamps moved in the DB
 // between cycles) mark the source unavailable; a movie left without an available source is
 // hard-deleted with its favorites and history (incl. the last episode), a movie with another source only loses one.
 // Gated on TEST_DATABASE_URL + TEST_REDIS_URL + TEST_WORKER_CYCLE=1 (scripts/verify.sh --full).
@@ -82,7 +82,7 @@ cycleTest('setup: both works imported, the KKPhim record joined the shared row, 
   }
 });
 
-cycleTest('case 6a: the first 404 only counts; the source stays available and is pushed back past the 7-day gap', async () => {
+cycleTest('case 6a: the first 404 only counts; the source stays available and is pushed back past the 21-day gap', async () => {
   const { stack, worker, kit } = parts;
   assert.ok(movieIds, 'setup ran');
   for (const entry of [SOLO, SHARED]) Object.assign(entry, { listed: false, detail: 404 });
@@ -102,7 +102,7 @@ cycleTest('case 6a: the first 404 only counts; the source stays available and is
     assert.equal(source.not_found_count, 1, entry.slug + ' one 404 recorded (deferred, not re-checked)');
     assert.ok(source.first_not_found_at);
     const deferMs = new Date(source.stale_next_check_at).getTime() - Date.now();
-    assert.ok(deferMs > 7 * 86400000 && deferMs <= 7 * 86400000 + 3600000, 'deferred by NOT_FOUND_RECHECK_MS');
+    assert.ok(deferMs > 21 * 86400000 && deferMs <= 21 * 86400000 + 3600000, 'deferred by NOT_FOUND_RECHECK_MS');
   }
   assert.ok(await movieBySlug(stack.pool, SOLO.slug));
   const stats = logLines(worker, /\[worker\] stale source refresh mode=apply checked=2 /, logMark);
@@ -110,11 +110,11 @@ cycleTest('case 6a: the first 404 only counts; the source stays available and is
   assert.match(stats[0], /notFound=2 .*wouldMark=0 guarded=0 capped=0 marked=0 deleted=0/);
 });
 
-cycleTest('case 6b: the second 404 >= 7 days later marks the sources unavailable and hard-deletes the movie left without one', async () => {
+cycleTest('case 6b: the second 404 >= 21 days later marks the sources unavailable and hard-deletes the movie left without one', async () => {
   const { stack, fake, worker, kit } = parts;
   assert.ok(movieIds, 'setup ran');
   await stack.pool.query(
-    "UPDATE movie_provider_sources SET first_not_found_at = now() - interval '8 days', stale_next_check_at = now() - interval '1 minute' " +
+    "UPDATE movie_provider_sources SET first_not_found_at = now() - interval '22 days', last_seen_at = now() - interval '23 days', stale_next_check_at = now() - interval '1 minute' " +
     "WHERE provider='nguonc' AND provider_slug = ANY($1)",
     [[SOLO.slug, SHARED.slug]]
   );

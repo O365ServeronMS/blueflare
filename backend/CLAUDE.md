@@ -28,10 +28,10 @@ Not obvious from the names:
   NguonC summary (no provider id) only refreshes an existing streamless summary row, never creates
   a movie (`syncSkip.allowSummaryFallback`).
 - Rows are hidden (`catalog_state='unavailable'`), not deleted, with three exceptions:
-  - stale sources in apply: two 404s at least 7 days apart mark a source unavailable, and a movie left
-    with no available source is hard-deleted (`retireSources`, `movieDeletion.js`) with its user rows,
-    reviews and aliases, snapshotted in `movie_deletions`
-    ([limits and undo](SYNC.md#stale-sources)); never delete a movie another way;
+  - stale sources in apply: two 404s at least 21 days apart, with no list page showing the title in between, mark
+    a source unavailable (`retireSources` checks that again under its lock), and a movie left with no available
+    source is hard-deleted (`movieDeletion.js`) with its user rows, reviews and aliases, snapshotted in
+    `movie_deletions` ([limits and undo](SYNC.md#stale-sources)); never delete a movie another way;
   - duplicate merge apply deletes the dropped row after snapshotting it in `movie_merges`;
   - an identity merge (`tmdbIdentity.js`, incl. the audit's `merge_rows`) deletes the dropped row after
     moving its sources and user rows to the survivor; logged in `tmdb_identity_changes`.
@@ -79,7 +79,8 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
   (shared with the sync cycle) and writes at most `CATALOG_AUDIT_MAX_ACTIONS` a run.
 - Season inference never assigns a `multi-season-span`; declines are not retried for
   `BLOCK_RETRY_DAYS` (constant, 30 days).
-- Undo scripts write the DB only; invalidate the affected slugs afterwards.
+- Undo scripts write the DB only; invalidate the affected slugs afterwards. A snapshot row goes back through
+  `insertSnapshot`, never `SELECT (jsonb_populate_record(…)).*`: that writes NULL into every column added since.
 
 ## AI
 

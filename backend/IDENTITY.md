@@ -206,7 +206,7 @@ A script without relative imports can be piped: `docker exec -i -w /app blueflar
 | Script | Does |
 | --- | --- |
 | `tmdb-identity-report.mjs <out.csv> [--n 200] [--seed 1] [--tmdb]` | read-only review sample of identity changes |
-| `tmdb-identity-undo.mjs <changeId>` | reverses one assign/merge (refuses if the identity changed since), pins the row |
+| `tmdb-identity-undo.mjs <changeId>` | reverses one assign/merge (refuses if the identity changed since), pins the row and makes its reviews due at once; the favorites and history of an account deleted since the merge are left out (`userRowsSkipped`). Undoing a merge takes the favorites and history it moved back to the moment of the merge: what a user changed on the survivor since is lost |
 | `provider-identity-report.mjs <out.csv> [--status planned] [--tier overwrite] [--reason R]` | read-only counts + CSV of `provider_identity_reviews` |
 | `catalog-audit-report.mjs <out.csv> [--run <id>] [--status dry-run]` | read-only run summary (detectors, statuses, gate reasons) + actions CSV |
 | `catalog-audit-undo.mjs <actionId>` | reverses one applied action: season fix and merge via `tmdb_identity_changes`, alias/slug/hidden row/moved source from the action's `before`; a moved source also takes back the TMDB tuple it filled on the row it landed on (`after.fill`, kept since 2026-12-24), unless that row was pinned or changed since |

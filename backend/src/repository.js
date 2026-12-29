@@ -1252,7 +1252,7 @@ const VERDICT_LEVEL_SQL = 'CASE WHEN d.score IS NOT NULL THEN least(5, floor(d.s
  * never summarised, a failed attempt whose wait is over, or a stored one past its refresh time whose verdict
  * level changed or whose reviews at least doubled. Same identity rule as `creditIdentity`; one entry per
  * identity with every slug that shows it. Reviews flagged as spoilers never count, nor do reviews
- * fetched before the row's identity last changed: they may be of another title. 0.4 s on the live catalog.
+ * fetched before the row's identity last changed (or due again since an undo): they may be of another title. 0.4 s on the live catalog.
  */
 export async function listReviewSummaryCandidates(limit = config.reviewSummaryLimit) {
   const due = await pool.query(
@@ -1270,7 +1270,7 @@ export async function listReviewSummaryCandidates(limit = config.reviewSummaryLi
     '    FROM titles t JOIN movie_reviews r ON r.movie_id=t.id ' +
     "    WHERE t.media_type IN ('movie','tv') AND NOT r.has_spoiler AND NOT EXISTS (" +
     "      SELECT 1 FROM tmdb_identity_changes c WHERE c.movie_id=t.id AND c.kind IN ('assign','merge') " +
-    '        AND greatest(c.created_at, c.undone_at) > t.reviews_checked_at)' +
+    "        AND greatest(c.created_at, c.undone_at) > coalesce(t.reviews_checked_at, '-infinity'))" +
     '  ) distinct_reviews GROUP BY 1, 2 HAVING sum(chars) >= $2' +
     '), scored AS (' +
     '  SELECT t.media_type, t.tmdb_id, x.review_count, x.movie_ids, ' +
@@ -1852,16 +1852,22 @@ export async function listStaleSources(providers, olderThanMs, limit) {
   return result.rows;
 }
 
+/** The provider's list has shown the source since its first 404: the title is not gone, its detail is broken. */
+export const LISTED_SINCE_404_SQL = 'COALESCE(last_seen_at > first_not_found_at, false)';
+
 /**
  * Record a 404 for a stale source. Returns the new state; `confirmed` is true when
- * two 404s are at least `minGapMs` apart. Does not touch availability.
+ * two 404s are at least `minGapMs` apart. `listed`: the list has shown it since the first one, so this
+ * 404 starts a new pair (else a title listed once more before it was taken down would stay for ever).
+ * Does not touch availability.
  */
 export async function recordSourceNotFound(id, minGapMs) {
   const result = await pool.query(
-    'UPDATE movie_provider_sources SET last_failure_at=now(), ' +
-    'not_found_count = LEAST(not_found_count + 1, 32000), ' +
-    'first_not_found_at = COALESCE(first_not_found_at, now()) ' +
-    'WHERE id=$1 RETURNING not_found_count, first_not_found_at, ' +
+    'WITH seen AS (SELECT id, ' + LISTED_SINCE_404_SQL + ' AS listed FROM movie_provider_sources WHERE id=$1 FOR UPDATE) ' +
+    'UPDATE movie_provider_sources s SET last_failure_at=now(), ' +
+    'not_found_count = CASE WHEN listed THEN 1 ELSE LEAST(not_found_count + 1, 32000) END, ' +
+    'first_not_found_at = CASE WHEN listed THEN now() ELSE COALESCE(first_not_found_at, now()) END ' +
+    'FROM seen WHERE s.id=seen.id RETURNING not_found_count, first_not_found_at, listed, ' +
     "(not_found_count >= 2 AND first_not_found_at <= now() - ($2::bigint * interval '1 millisecond')) AS confirmed",
     [id, minGapMs]
   );

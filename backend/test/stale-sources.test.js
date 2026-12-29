@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mapLimit } from '../src/concurrency.js';
+import { config } from '../src/config.js';
 import {
-  CONFLICT_RECHECK_MS, DRY_RUN_CONFIRMED_RECHECK_MS, NOT_FOUND_RECHECK_MS, TRANSIENT_RECHECK_MS,
+  CONFLICT_RECHECK_MS, DRY_RUN_CONFIRMED_RECHECK_MS, NOT_FOUND_MIN_GAP_MS, NOT_FOUND_RECHECK_MS, TRANSIENT_RECHECK_MS,
   formatStaleStats, isNotFound, refreshStaleSources
 } from '../src/staleSources.js';
 import { formatMdblistStats } from '../src/mdblistRatingsSync.js';
@@ -138,6 +139,16 @@ test('dry-run never deletes and a failing retire does not break apply', async ()
   const stats = await run(h, 'apply');
   assert.deepEqual([stats.marked, stats.deleted, stats.changedSlugs], [1, 1, ['slug-m2']]);
   assert.deepEqual(h.calls.deferred, [[1, TRANSIENT_RECHECK_MS]]);
+});
+
+test('a 404 for a title its list has shown since the first one is counted apart and checked again later', async () => {
+  for (const mode of ['dry-run', 'apply']) {
+    const h = harness({ rows: [row(1, 'a')], detail: fail404, notFoundState: { confirmed: false, listed: true } });
+    const stats = await run(h, mode);
+    assert.deepEqual([stats.notFound, stats.listed, stats.wouldMark, h.calls.retired], [1, 1, 0, []], mode);
+    assert.deepEqual(h.calls.deferred, [[1, TRANSIENT_RECHECK_MS]], mode);
+    assert.match(formatStaleStats(stats), / listed=1 /);
+  }
 });
 
 test('a provider that no longer answers for live titles retires nothing', async () => {
@@ -338,6 +349,12 @@ for (const [label, failure] of [['404', notFound], ['transient error', transient
     assert.equal(new Set(sim.checked).size, 300);
   });
 }
+
+test('the confirm gap outlasts a round of the backfill over the longest list', () => {
+  const pages = 3400; // NguonC, 2026-12-29
+  const walkDays = pages / (config.backfillPagesPerRun * DAY / config.syncIntervalMs);
+  assert.ok(NOT_FOUND_MIN_GAP_MS / DAY > (config.sweepCycleDays + walkDays) * 1.25, 'failed pages and new titles make it longer');
+});
 
 test('404 sources come back after the confirm gap and are marked in apply mode', async () => {
   const sim = simulation({ failure: notFound });

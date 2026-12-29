@@ -291,6 +291,62 @@ dbTest('undo restores a merged row whose image asset was purged since: the asset
   assert.equal((await one('SELECT thumb_asset_id FROM movies WHERE id=$1', [target.id])).thumb_asset_id, keptAsset);
 });
 
+dbTest('undo of a merge after a later migration, without the rows of a deleted account, its reviews due at once', async () => {
+  const { listTmdbReviewCandidates } = await import('../src/repository.js');
+  const checked = { reviews_checked_at: new Date(), reviews_next_retry_at: new Date(Date.now() + 90 * 86400000) };
+  const holder = await movie({ slug: 'later-holder', tmdb_id: 550, tmdb_media_type: 'movie', tmdb_id_source: 'provider', tmdb_identity_status: 'verified', ...checked });
+  const target = await movie({ slug: 'later-target' });
+  await source(holder.id, 'nguonc', 'later-holder');
+  await source(target.id, 'kkphim', 'later-target');
+  await source(target.id, 'nguonc', 'later-target-n');
+  const [stays, leaves] = [await user(), await user()];
+  await pool.query('INSERT INTO user_favorites (user_id, movie_id) VALUES ($1,$3),($2,$3)', [stays, leaves, holder.id]);
+  await pool.query("INSERT INTO user_history (user_id, movie_id, episode_key) VALUES ($1,$3,'a'),($2,$3,'b')", [stays, leaves, holder.id]);
+  const merged = await identity.assignTmdbIdentity(target.id, { tmdbId: 550, mediaType: 'movie' });
+  assert.deepEqual([merged.action, merged.dropId], ['merged', holder.id]);
+  await pool.query('UPDATE movies SET reviews_checked_at=$2, reviews_next_retry_at=$3 WHERE id=$1', [target.id, checked.reviews_checked_at, checked.reviews_next_retry_at]);
+  await pool.query('DELETE FROM users WHERE id=$1', [leaves]);
+
+  const tables = ['movies', 'user_favorites', 'user_history'];
+  for (const table of tables) await pool.query(`ALTER TABLE ${table} ADD COLUMN later smallint NOT NULL DEFAULT 7`);
+  try {
+    const undone = await identity.undoTmdbIdentity(merged.changeId);
+    assert.deepEqual([undone.action, undone.userRowsSkipped, undone.slugs], ['undone', 2, ['later-target', 'later-holder']]);
+    for (const table of tables) {
+      const { rows } = await pool.query(`SELECT DISTINCT later FROM ${table}`);
+      assert.deepEqual(rows, [{ later: 7 }], table);
+    }
+  } finally {
+    for (const table of tables) await pool.query(`ALTER TABLE ${table} DROP COLUMN later`);
+  }
+  for (const table of ['user_favorites', 'user_history']) {
+    assert.deepEqual((await pool.query(`SELECT user_id, movie_id FROM ${table}`)).rows, [{ user_id: stays, movie_id: holder.id }], table);
+  }
+  assert.deepEqual((await listTmdbReviewCandidates(10)).map((r) => r.id), [holder.id]);
+  const survivor = await one('SELECT tmdb_id, reviews_next_retry_at FROM movies WHERE id=$1', [target.id]);
+  assert.deepEqual(survivor, { tmdb_id: null, reviews_next_retry_at: null }, 'its reviews were those of the identity it gave back');
+});
+
+dbTest('undo of an assign keeps the reviews fetched for the reversed identity away from the summary model until a new fetch', async () => {
+  const { listReviewSummaryCandidates, listTmdbReviewCandidates, recordTmdbReviews, recordTmdbReviewsFailure } = await import('../src/repository.js');
+  const review = (id) => ({ tmdbReviewId: id, author: 'x', authorUsername: 'x', rating: 9, content: 'A long review of one film. '.repeat(40), createdAt: null, url: null, hasSpoiler: false, score: 50, contentHash: id });
+  const read = async () => (await listReviewSummaryCandidates(10)).map((r) => [r.tmdb_id, r.reviews.map((x) => x.tmdb_review_id)]);
+  const m = await movie({ slug: 'undo-reviews' });
+  await source(m.id, 'nguonc', 'undo-reviews');
+  await identity.assignTmdbIdentity(m.id, { tmdbId: 111, mediaType: 'movie' }, { source: 'provider', mode: 'apply' });
+  const wrong = await identity.assignTmdbIdentity(m.id, { tmdbId: 222, mediaType: 'movie' }, { source: 'provider', mode: 'apply', replace: true });
+  await recordTmdbReviews(m.id, [review('of-222')]);
+  assert.deepEqual(await read(), [['222', ['of-222']]]);
+
+  assert.equal((await identity.undoTmdbIdentity(wrong.changeId)).action, 'undone');
+  assert.deepEqual((await listTmdbReviewCandidates(10)).map((r) => r.id), [m.id], 'due at once');
+  assert.deepEqual(await read(), []);
+  await recordTmdbReviewsFailure(m.id);
+  assert.deepEqual(await read(), [], 'a failed fetch does not make them the reviews of 111');
+  await recordTmdbReviews(m.id, [review('of-111')]);
+  assert.deepEqual(await read(), [['111', ['of-111']]]);
+});
+
 dbTest('undo of an assign whose snapshotted tmdb asset was purged since restores the identity with that asset null', async () => {
   const oldAsset = (await one('INSERT INTO image_assets (source_url) VALUES ($1) RETURNING id', ['https://img.test/old-tmdb.jpg'])).id;
   const m = await movie({ slug: 'purged-before', tmdb_identity_status: 'ineligible', tmdb_thumb_asset_id: oldAsset });

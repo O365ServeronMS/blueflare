@@ -292,6 +292,34 @@ export async function withExistingAssets(client, values) {
   return copy;
 }
 
+/**
+ * Insert snapshot rows (`to_jsonb`) with only the columns they have: a column a later migration added takes its
+ * default, where jsonb_populate_recordset would write NULL into it.
+ */
+export async function insertSnapshot(client, table, rows, onConflict = '') {
+  if (!rows?.length) return;
+  const columns = (await client.query(
+    'SELECT quote_ident(attname) AS name FROM pg_attribute WHERE attrelid=$1::regclass AND attnum > 0 AND NOT attisdropped ' +
+    'AND attname = ANY($2::text[])', [table, Object.keys(rows[0])]
+  )).rows.map((row) => row.name).join(', ');
+  await client.query(`INSERT INTO ${table} (${columns}) SELECT ${columns} FROM jsonb_populate_recordset(null::${table}, $1::jsonb) ${onConflict}`,
+    [JSON.stringify(rows)]);
+}
+
+/**
+ * Put a snapshot's favorites or history on `movieId`; what a user has there now wins. The rows of an account
+ * deleted since are left out. Returns how many those were.
+ */
+export async function restoreUserRows(client, table, rows, movieId) {
+  if (!rows?.length) return 0;
+  const users = new Set((await client.query(
+    'SELECT id FROM users WHERE id = ANY($1::uuid[]) FOR KEY SHARE', [rows.map((row) => row.user_id)]
+  )).rows.map((user) => user.id));
+  const kept = rows.filter((row) => users.has(row.user_id));
+  await insertSnapshot(client, table, kept.map((row) => ({ ...row, movie_id: movieId })), 'ON CONFLICT DO NOTHING');
+  return rows.length - kept.length;
+}
+
 function fillPlan(survivor, drop, sourcesAfter, identity) {
   const values = {};
   for (const column of FILL_TEXT) if (blank(survivor[column]) && !blank(drop[column])) values[column] = drop[column];
@@ -637,7 +665,8 @@ async function restoreIdentity(client, row, before) {
  * Reverses one tmdb_identity_changes row (kind 'assign' or 'merge'). Refuses when the identity
  * has changed since. Restores the dropped row, its sources, favorites and history, and the
  * survivor's overwritten fields; hero_trending_entries is a derived snapshot and is only moved
- * back when it moved. The restored titles are marked 'undone' so promotion never retries them.
+ * back when it moved. The restored titles are marked 'undone' so promotion never retries them, and
+ * their reviews are due at once. `userRowsSkipped`: rows of accounts deleted since the merge.
  */
 export async function undoTmdbIdentity(changeId) {
   const client = await pool.connect();
@@ -659,6 +688,7 @@ export async function undoTmdbIdentity(changeId) {
     const slugs = [row.canonical_slug];
     let restoredId = row.id;
     let imdbCleared = null;
+    let userRowsSkipped = 0;
     if (change.kind === 'assign') {
       imdbCleared = await restoreIdentity(client, row, change.before);
     } else {
@@ -673,16 +703,13 @@ export async function undoTmdbIdentity(changeId) {
       imdbCleared = await restoreIdentity(client, row, change.before);
       await setColumns(client, row.id, await withExistingAssets(client, meta.changedBefore || {}));
       await client.query('DELETE FROM movie_slug_aliases WHERE slug=$1', [merge.dropped_slug]);
-      await client.query('INSERT INTO movies SELECT (jsonb_populate_record(null::movies, $1::jsonb)).*', [JSON.stringify(await withExistingAssets(client, merge.dropped_row))]);
+      await insertSnapshot(client, 'movies', [await withExistingAssets(client, merge.dropped_row)]);
       await client.query('UPDATE movie_provider_sources SET movie_id=$1, updated_at=now() WHERE id = ANY($2::bigint[]) AND movie_id=$3',
         [restoredId, merge.moved_source_ids, row.id]);
       if (meta.favoritesInserted?.length) {
         await client.query('DELETE FROM user_favorites WHERE movie_id=$1 AND user_id = ANY($2::uuid[])', [row.id, meta.favoritesInserted]);
       }
-      for (const favorite of merge.favorites || []) {
-        await client.query('INSERT INTO user_favorites (user_id, movie_id, created_at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
-          [favorite.user_id, restoredId, favorite.created_at]);
-      }
+      userRowsSkipped += await restoreUserRows(client, 'user_favorites', merge.favorites, restoredId);
       if (meta.historyInserted?.length) {
         await client.query('DELETE FROM user_history WHERE movie_id=$1 AND user_id = ANY($2::uuid[])', [row.id, meta.historyInserted]);
       }
@@ -691,11 +718,7 @@ export async function undoTmdbIdentity(changeId) {
           'UPDATE user_history SET watched_at=$3, server_name=$4, episode_key=$5, episode_name=$6 WHERE user_id=$1 AND movie_id=$2',
           [kept.user_id, row.id, kept.watched_at, kept.server_name, kept.episode_key, kept.episode_name]);
       }
-      for (const entry of merge.history || []) {
-        await client.query(
-          'INSERT INTO user_history (user_id, movie_id, watched_at, server_name, episode_key, episode_name) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING',
-          [entry.user_id, restoredId, entry.watched_at, entry.server_name, entry.episode_key, entry.episode_name]);
-      }
+      userRowsSkipped += await restoreUserRows(client, 'user_history', merge.history, restoredId);
       if (meta.heroMoved) {
         await client.query('UPDATE hero_trending_entries SET movie_id=$1 WHERE movie_id=$2', [restoredId, row.id]);
       }
@@ -703,6 +726,8 @@ export async function undoTmdbIdentity(changeId) {
       if (meta.aiRuns?.length) await client.query('UPDATE tmdb_match_ai_runs SET movie_id=$1 WHERE id = ANY($2::bigint[]) AND movie_id=$3', [restoredId, meta.aiRuns, row.id]);
       if (meta.aliasSlugs?.length) await client.query('UPDATE movie_slug_aliases SET movie_id=$1 WHERE slug = ANY($2::text[])', [restoredId, meta.aliasSlugs]);
     }
+    // The merge dropped the reviews both rows had, and those fetched since are the reversed identity's.
+    await client.query('UPDATE movies SET reviews_checked_at=NULL, reviews_next_retry_at=NULL WHERE id = ANY($1::uuid[])', [[row.id, restoredId]]);
     await client.query('UPDATE tmdb_identity_changes SET undone_at=now() WHERE id=$1', [changeId]);
     // A person reversed this: the provider pass must not write the same identity straight back.
     await pinRows(client, [row.id, restoredId]);
@@ -710,7 +735,7 @@ export async function undoTmdbIdentity(changeId) {
       await logChange(client, { movieId: id, kind: 'blocked', source: change.source, tmdbId: change.tmdb_id, mediaType: change.media_type, season: change.season, reason: 'undone' });
     }
     await client.query('COMMIT');
-    return { action: 'undone', kind: change.kind, survivorId: row.id, restoredId, slugs, ...(imdbCleared ? { imdbCleared } : {}) };
+    return { action: 'undone', kind: change.kind, survivorId: row.id, restoredId, slugs, ...(imdbCleared ? { imdbCleared } : {}), ...(userRowsSkipped ? { userRowsSkipped } : {}) };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     throw error;

@@ -1,6 +1,8 @@
 const DAY_MS = 24 * 60 * 60 * 1000;
-// A source is only retired after two 404s at least this far apart.
-export const NOT_FOUND_MIN_GAP_MS = 7 * DAY_MS;
+// A source is only retired after two 404s at least this far apart: longer than the backfill takes to show every
+// listed title again (SWEEP_CYCLE_DAYS plus the walk, for NguonC 14.1 days at best on 2026-12-29: 3400 pages, 5 a
+// cycle), with room for failed pages and a longer list, so the list has had its say.
+export const NOT_FOUND_MIN_GAP_MS = 21 * DAY_MS;
 
 const HOUR_MS = 60 * 60 * 1000;
 // Delays applied when a refresh attempt does not end in a successful upsert.
@@ -91,7 +93,8 @@ async function retireFlagged({ flagged, byName, deps, settings, isStopping, log,
  *
  * Only a 404 counts toward unavailability; every other failure is transient and
  * is logged and forgotten. Availability changes only in mode 'apply', after two
- * 404s NOT_FOUND_MIN_GAP_MS apart. Returns counters plus the canonical slugs
+ * 404s NOT_FOUND_MIN_GAP_MS apart with no list page showing the title in between
+ * (`listed`: one did, so the source is kept). Returns counters plus the canonical slugs
  * whose rows changed, for the cycle's invalidation. Every attempt that does not
  * end in a successful upsert defers the source through deps.defer, so a failing
  * source cannot hold the head of the queue. In 'apply', a movie left with no
@@ -101,7 +104,7 @@ async function retireFlagged({ flagged, byName, deps, settings, isStopping, log,
  */
 export async function refreshStaleSources({ mode, providers, deps, settings, isStopping = () => false, log = console }) {
   const stats = {
-    mode, checked: 0, refreshed: 0, unchanged: 0, notFound: 0, transient: 0, conflicts: 0, deferred: 0,
+    mode, checked: 0, refreshed: 0, unchanged: 0, notFound: 0, listed: 0, transient: 0, conflicts: 0, deferred: 0,
     wouldMark: 0, guarded: 0, capped: 0, marked: 0, deleted: 0, unseen: 0, noSourceMovies: 0, changedSlugs: [], durationMs: 0
   };
   if (mode === 'off' || !providers.length) return stats;
@@ -140,7 +143,8 @@ export async function refreshStaleSources({ mode, providers, deps, settings, isS
         log.warn('[worker] stale source 404 record failed for ' + row.provider_slug, recordError.message);
         return null;
       });
-      if (!state) await defer(deps, row, TRANSIENT_RECHECK_MS, log);
+      if (state?.listed) stats.listed += 1;
+      if (!state || state.listed) await defer(deps, row, TRANSIENT_RECHECK_MS, log);
       else if (!state.confirmed) await defer(deps, row, NOT_FOUND_RECHECK_MS, log);
       else {
         flagged.push(row);
@@ -173,7 +177,7 @@ export async function refreshStaleSources({ mode, providers, deps, settings, isS
 
 export function formatStaleStats(stats) {
   return 'mode=' + stats.mode + ' checked=' + stats.checked + ' refreshed=' + stats.refreshed +
-    ' unchanged=' + stats.unchanged + ' notFound=' + stats.notFound + ' transient=' + stats.transient +
+    ' unchanged=' + stats.unchanged + ' notFound=' + stats.notFound + ' listed=' + stats.listed + ' transient=' + stats.transient +
     ' conflicts=' + stats.conflicts + ' deferred=' + stats.deferred +
     ' wouldMark=' + stats.wouldMark + ' guarded=' + stats.guarded + ' capped=' + stats.capped + ' marked=' + stats.marked + ' deleted=' + stats.deleted +
     ' noSourceMovies=' + stats.noSourceMovies + ' unseenSinceSweep=' + stats.unseen +

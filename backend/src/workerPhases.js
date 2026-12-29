@@ -167,14 +167,16 @@ export function createWorkerPhases({
       name: 'invalidate-catalog', step: 8, locked: true, bucket: null, catches: false, when: () => true,
       run: async (ctx) => {
         const changedSlugs = bucketSlugs(phases, ctx, 'catalog');
+        let error = null;
         if (changedSlugs.length > 0) {
-          await invalidateForSlugs(changedSlugs);
+          error = await invalidateForSlugs(changedSlugs);
           log.log('[worker] resource invalidation changed=' + changedSlugs.length + ' home precomputed');
         } else {
           log.warn('[worker] no canonical changes; existing cache remains active');
         }
         ctx.invalidated.add('catalog');
-        return { slugs: [], stats: { invalidated: changedSlugs.length } };
+        // Nothing to invalidate says nothing about the frontend: `checked: 0` leaves an alert as it is.
+        return { slugs: [], stats: { invalidated: changedSlugs.length, ...(!changedSlugs.length && { checked: 0 }), ...(error && { error }) } };
       }
     },
     enrichment('mdblist-ratings', null, () => mdblist()),
@@ -210,16 +212,18 @@ export function createWorkerPhases({
       run: async (ctx) => {
         const changedSlugs = bucketSlugs(phases, ctx, 'enrichment');
         const detailSlugs = bucketSlugs(phases, ctx, 'detail').filter((slug) => !changedSlugs.includes(slug));
+        const errors = [];
         try {
-          if (changedSlugs.length) await invalidateForSlugs(changedSlugs);
+          if (changedSlugs.length) errors.push(await invalidateForSlugs(changedSlugs));
           ctx.invalidated.add('enrichment');
-          if (detailSlugs.length) await invalidateForSlugs(detailSlugs, { detailOnly: true });
+          if (detailSlugs.length) errors.push(await invalidateForSlugs(detailSlugs, { detailOnly: true }));
           ctx.invalidated.add('detail');
         } catch (error) {
           log.warn('[worker] rating invalidation failed', error.message);
           return { slugs: [], stats: { error: errorText(error) } };
         }
-        return { slugs: [], stats: { invalidated: changedSlugs.length, detailOnly: detailSlugs.length } };
+        const error = errors.filter(Boolean).join('; ');
+        return { slugs: [], stats: { invalidated: changedSlugs.length, detailOnly: detailSlugs.length, ...(error && { error }) } };
       }
     },
     // Always runs; the session also builds it when the cycle ends early (workerCycle.js).

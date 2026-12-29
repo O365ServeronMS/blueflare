@@ -71,8 +71,10 @@ export function cycleSignals(outcome, orchestrator) {
     // Said by a pass that had sources to retire; they come back a day later, so three in a row never happens.
     if (name === 'stale-sources' && stats?.wouldMark > 0) add('stale-guard', 'Chặn xoá phim hàng loạt', staleGuardDetail(stats), 1);
   }
-  if (!kind) add('cycle', 'Chu kỳ đồng bộ', null);
-  else if (kind !== 'stopping') {
+  // From a stop signal on the internal driver's phases skip: that cycle ends without an error, but it did not complete.
+  const stopped = kind === 'stopping' || cycle.results.some(({ skipped }) => skipped === 'stopping');
+  if (!kind && !stopped) add('cycle', 'Chu kỳ đồng bộ', null);
+  else if (!stopped) {
     const { phase, error } = summarizeOutcome(outcome);
     add('cycle', 'Chu kỳ đồng bộ', 'dừng ' + (phase ? 'ở ' + phase + ' ' : '') + '(' + kind + '): ' + error, kind === 'fatal' ? 1 : REPEATED);
   }
@@ -138,6 +140,10 @@ export function createAlerts({ send, load, save, orchestrator, watch = async () 
     /** Never throws and never holds up the cycle. */
     cycleEnded(outcome) {
       enqueue(async () => [...cycleSignals(outcome, orchestrator), ...await bounded(watch()).catch(() => [])]);
+    },
+    /** At startup: the process before this one died inside its cycle or before its first, so nobody told that it failed. */
+    cycleCut() {
+      enqueue(async () => [{ key: 'cycle', name: 'Chu kỳ đồng bộ', failed: true, detail: 'worker chết giữa chu kỳ hoặc trước chu kỳ đầu (crash, hết RAM hoặc bị kill)', after: REPEATED }]);
     },
     /** One turn of a loop that runs outside the cycle (AI match, weekly audit): its error, or null when it worked. */
     loopTurn(key, name, error) {

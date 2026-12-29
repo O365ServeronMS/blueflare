@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { collectImageTargets, formatPrewarmStats, prewarmImages } from '../src/prewarm.js';
+import { collectImageTargets, formatPrewarmStats, prewarmImages, prewarmPhaseStats } from '../src/prewarm.js';
+import { cycleSignals } from '../src/alerts.js';
+import { phaseFailure } from '../src/workerPhases.js';
 
 const HERO_THUMB = '11111111-1111-4111-8111-111111111111';
 const HERO_POSTER = '22222222-2222-4222-8222-222222222222';
@@ -183,4 +185,30 @@ test('the log line carries every counter a run should report', () => {
     line,
     'selected=200 cached=143 warmed=52 failed=5 bytes=2048 durationMs=18400 errors=HTTP 404x5'
   );
+});
+
+test('the phase fails when nothing it tried could be warmed; images that are gone and a full cache are normal', async () => {
+  const ids = Array.from({ length: 24 }, (_, index) => '00000000-0000-4000-8000-0000000000' + String(index).padStart(2, '0'));
+  const payload = { items: ids.map((id) => ({ thumb_url: asset(id, 'm') })) };
+  const failure = async (statuses, cached = 0) => {
+    const stats = await prewarmImages([payload], options({
+      retries: 0, store: { find: async (variant, id) => ids.indexOf(id) < cached },
+      fetchImpl: async (url) => new Response(null, { status: statuses[ids.findIndex((id) => url.includes(id)) - cached] ?? 200 })
+    }));
+    return phaseFailure(prewarmPhaseStats(stats));
+  };
+  const every = (status, count = 24) => Array(count).fill(status);
+  assert.equal(await failure(every(500)), 'all 24 items failed');
+  assert.equal(await failure(every(404)), 'all 24 items failed', 'the API knows none of the ids it has just handed out');
+  assert.equal(await failure(every(502, 4), 20), 'all 4 items failed');
+  assert.equal(await failure([...every(502, 4), 404, 404], 18), 'all 4 items failed');
+  assert.equal(await failure(every(500, 23)), null, 'one of them works');
+  assert.equal(await failure(every(404, 4), 20), null);
+  assert.equal(await failure(every(404, 4)), null);
+  assert.equal(await failure([], 24), null);
+  // The normal run: it ends an alert and starts the count again, so it must not read as "nothing due".
+  const full = prewarmPhaseStats(await prewarmImages([payload], options({ store: { find: async () => true } })));
+  const [signal] = cycleSignals({ kind: null, cycle: { driver: 'n8n', results: [{ name: 'image-prewarm', stats: full, failure: phaseFailure(full) }] } }, 'n8n');
+  assert.deepEqual([signal.key, signal.failed], ['phase:image-prewarm', false]);
+  assert.match(phaseFailure(prewarmPhaseStats(await prewarmImages([payload], options({ freeBytes: async () => 1, minFreeBytes: 2 })))), /^low-disk/);
 });

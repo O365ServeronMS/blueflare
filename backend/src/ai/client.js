@@ -23,6 +23,8 @@ const MAX_RETRY_DELAY_MS = 10000;
 const RETRY_BASE_MS = 500;
 const JSON_INSTRUCTION = 'Answer with a single valid JSON value only: no markdown, no code fences, no commentary.';
 const MODEL_GONE = /not a valid model|no endpoints|model[^.]{0,40}(not found|does not exist|not exist|unknown)|unknown model|not supported|unsupported model/i;
+// 9router answers 503, not 429, while every account behind a model waits for its limit to reset.
+const LIMIT_REACHED = /usage limit|rate limit|quota/i;
 const PARAMS_REJECTED = /requested parameters|response_format|json_schema|json_object|structured output/i;
 
 /** The only error the AI module throws for a failed call. `attempts`: [{ provider, model, reason }]. */
@@ -322,7 +324,7 @@ export function createAi(options = {}) {
         }
       } else if (status === 408 || status >= 500) {
         const tries = retried.get(pid) ?? 0;
-        reason = 'http ' + status;
+        reason = 'http ' + status + (LIMIT_REACHED.test(raw) ? ' (limit reached)' : '');
         if (tries < cfg.retries) {
           retried.set(pid, tries + 1);
           pair.nextAt = Math.max(pair.nextAt, now() + retryBaseMs * 2 ** tries);

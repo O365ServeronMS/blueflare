@@ -94,6 +94,7 @@ cycleTest('case 8b: a warm cache costs no request on the next cycle', async () =
   const stats = prewarmStats(worker, logMark);
   assert.equal(stats.cached, stats.selected, stats.line);
   assert.equal(stats.warmed + stats.failed, 0, stats.line);
+  assert.deepEqual(cycle.failed_phases, []);
   assert.deepEqual(callsDuring(fake, cycle, { prefix: '/img/' }), []);
 });
 
@@ -108,6 +109,7 @@ cycleTest('case 8c: with the API stopped the pass logs the failures and the work
   assert.ok(stats.selected > 0 && stats.failed === stats.selected, stats.line);
   assert.equal(stats.warmed, 0);
   assert.match(stats.line, /errors=/);
+  assert.deepEqual(cycle.failed_phases, ['image-prewarm']);
   assert.equal(logLines(worker, /\[err\] .*\[worker\] image prewarm selected=/, logMark).length >= 1, true, 'logged as a warning');
   // The next cycle still runs.
   await waitForCycle(kit, worker, stack.redisUrl, cycle.endedMs + 1);

@@ -4,7 +4,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { CycleAbortedError, CycleRefusedError, summarizeOutcome } from './workerCycle.js';
-import { createHeartbeat, errorDetails, initializeWorker, runWorkerLoop, waitFor } from './workerLoop.js';
+import { createHeartbeat, errorDetails, failedPhaseNames, initializeWorker, runWorkerLoop, waitFor } from './workerLoop.js';
 import { describePhases } from './workerPhases.js';
 
 const PREFIX = '/internal/worker';
@@ -173,7 +173,7 @@ export function createFallback({ intervalMs, startLoop, isCycleOpen, startedAt, 
 
 /**
  * Counterpart of runWorkerLoop: resolves after a clean stop, throws on a fatal failure of either
- * driver, so worker.js ends the process the same way in both modes.
+ * driver, so worker.js ends the process the same way in both modes. `failureStreak`: takeOverHeartbeat's.
  */
 export async function runN8nOrchestrator({
   cycles,
@@ -185,10 +185,11 @@ export async function runN8nOrchestrator({
   host,
   port,
   signal,
+  failureStreak = 0,
   now = Date.now,
   logger = console
 }) {
-  let failureStreak = 0;
+  let failedPhases = [];
   let fatalError = null;
   let reportFatal;
   const fatal = new Promise((resolve) => { reportFatal = resolve; });
@@ -200,7 +201,7 @@ export async function runN8nOrchestrator({
   let latest = null;
   const write = (driver) => (status, details) => {
     const lastCompleted = fallback.lastCompletedIso();
-    latest = [status, { ...details, driver, ...(lastCompleted ? { last_n8n_cycle_at: lastCompleted } : {}) }, now()];
+    latest = [status, { failed_phases: failedPhases, ...details, driver, ...(lastCompleted ? { last_n8n_cycle_at: lastCompleted } : {}) }, now()];
     return writeHeartbeat(...latest);
   };
   // Up to a schedule interval passes between two writes, so one that Valkey missed or lost is written
@@ -222,12 +223,15 @@ export async function runN8nOrchestrator({
     isCycleOpen: cycles.isOpen,
     startLoop: (leave) => runWorkerLoop({
       // Once n8n is back, the loop may still wake up: it must neither run nor report.
-      runCycle: async () => { if (!leave.aborted) await cycles.runAll(); },
+      runCycle: async () => (leave.aborted ? null : cycles.runAll()),
       writeHeartbeat: async (status, details) => {
         if (leave.aborted) return;
         failureStreak = details.failure_streak ?? failureStreak;
+        failedPhases = details.failed_phases ?? failedPhases;
         await write('internal')(status, details);
       },
+      failureStreak,
+      failedPhases,
       intervalMs,
       now,
       sleep: fallback.sleep,
@@ -241,6 +245,7 @@ export async function runN8nOrchestrator({
     if (!kind) {
       fallback.n8nCompleted(endedAt);
       failureStreak = 0;
+      failedPhases = failedPhaseNames(summarizeOutcome(outcome));
       await report('ok', {
         last_cycle_started_at: new Date(cycle.startedAt).toISOString(),
         last_success_at: new Date(endedAt).toISOString(),
@@ -284,11 +289,11 @@ export async function runN8nOrchestrator({
     }
   });
 
-  if (!(await initializeWorker({ initialize, writeHeartbeat: write('n8n'), signal, logger }))) return;
+  if (!(await initializeWorker({ initialize, writeHeartbeat: write('n8n'), failureStreak, signal, logger }))) return;
   try {
     await listen(server, port, host);
   } catch (error) {
-    await report('failed', errorDetails(error, 'startup', 1));
+    await report('failed', errorDetails(error, 'startup', failureStreak + 1));
     throw error;
   }
   logger.log('[worker] n8n mode: control server on ' + host + ':' + server.address().port);

@@ -185,7 +185,7 @@ test('fallback: after a refused begin the internal loop lets the next n8n tick g
 });
 
 /** runN8nOrchestrator on phases hero-trending, work (catalog bucket) and list-snapshot. */
-async function orchestrate({ work = async () => [], intervalMs = 60000, idleMs = 60000, initialize = async () => {} } = {}) {
+async function orchestrate({ work = async () => [], stats = () => ({}), intervalMs = 60000, idleMs = 60000, initialize = async () => {}, ...options } = {}) {
   const port = await freePort();
   const controller = new AbortController();
   mains.push(controller);
@@ -198,7 +198,7 @@ async function orchestrate({ work = async () => [], intervalMs = 60000, idleMs =
   });
   const phases = [
     phase('hero-trending', { locked: false }),
-    phase('work', { bucket: 'catalog', run: async () => ({ slugs: await work(), stats: {} }) }),
+    phase('work', { bucket: 'catalog', run: async () => ({ slugs: await work(), stats: stats() }) }),
     phase('list-snapshot')
   ];
   const cycles = createWorkerCycles({
@@ -210,7 +210,7 @@ async function orchestrate({ work = async () => [], intervalMs = 60000, idleMs =
   const logger = { log: (...args) => lines.push(args.join(' ')), warn: (...args) => lines.push(args.join(' ')), error: (...args) => lines.push(args.join(' ')) };
   const main = runN8nOrchestrator({
     cycles, phases, initialize, writeHeartbeat: async (status, details) => { beats.push({ status, ...details }); },
-    intervalMs, token: TOKEN, host: '127.0.0.1', port, signal: controller.signal, logger
+    intervalMs, token: TOKEN, host: '127.0.0.1', port, signal: controller.signal, logger, ...options
   });
   main.catch(() => {});
   return { port, call: client(port), controller, beats, flushed, lines, main, internalRuns: () => internal,
@@ -253,6 +253,58 @@ test('n8n mode: a cycle over HTTP, its status codes and heartbeats', async () =>
   const last = run.beats.at(-1);
   assert.ok(last.last_cycle_started_at && last.last_success_at && last.last_n8n_cycle_at);
   assert.equal(last.failure_streak, 0);
+  run.controller.abort();
+  await run.main;
+});
+
+/** The heartbeats with one of their fields, without those the watchdog wrote again. */
+const told = (beats, field) => beats.map((beat) => [beat.status, beat.driver, beat[field]])
+  .filter((beat, index, all) => JSON.stringify(beat) !== JSON.stringify(all[index - 1]));
+
+test('n8n mode: heartbeats name the phases that failed in the last completed cycle, whoever drove it', async () => {
+  let error = 'nguonc: HTTP 502';
+  const run = await orchestrate({ intervalMs: 1000, stats: () => (error ? { error } : {}) });
+  await run.listening();
+  const drive = async (executionId, names = ['hero-trending', 'work', 'list-snapshot']) => {
+    const base = '/cycle/' + (await run.call('POST', '/cycle', { body: { executionId } })).body.cycleId;
+    for (const name of names) await run.call('POST', base + '/phase/' + name);
+    return base;
+  };
+  const seen = () => told(run.beats, 'failed_phases');
+  await run.call('POST', (await drive('one')) + '/end');
+  await until(() => run.beats.at(-1).status === 'ok', 'the ok heartbeat');
+  assert.deepEqual(seen(), [['starting', 'n8n', []], ['running', 'n8n', []], ['ok', 'n8n', ['work']]]);
+
+  error = null;
+  await until(() => seen().some(([status, driver]) => status === 'ok' && driver === 'internal'), 'the fallback');
+  assert.deepEqual(seen().slice(3, 5), [['running', 'internal', ['work']], ['ok', 'internal', []]]);
+
+  // n8n is back: it goes on from what the fallback's cycles left, not from its own last one.
+  const from = run.beats.length;
+  await until(async () => (await run.call('POST', '/cycle', { body: { executionId: 'back' } })).status === 200, 'n8n to get its cycle');
+  await until(() => run.beats.slice(from).some((beat) => beat.driver === 'n8n'), 'its first heartbeat');
+  assert.deepEqual(run.beats.slice(from).find((beat) => beat.driver === 'n8n').failed_phases, []);
+  run.controller.abort();
+  await run.main;
+});
+
+test('n8n mode: the streak goes on from the process before and into the fallback loop, until a cycle completes', async () => {
+  let fail = true;
+  const run = await orchestrate({
+    intervalMs: 1000, failureStreak: 1,
+    work: async () => { if (fail) throw Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }); return []; }
+  });
+  await run.listening();
+  const { body } = await run.call('POST', '/cycle', { body: { executionId: 'e1' } });
+  await run.call('POST', '/cycle/' + body.cycleId + '/phase/hero-trending');
+  await run.call('POST', '/cycle/' + body.cycleId + '/phase/work');
+  await until(() => run.beats.at(-1).driver === 'internal' && run.beats.at(-1).status === 'degraded', 'the fallback to fail too');
+  fail = false;
+  assert.deepEqual(told(run.beats, 'failure_streak'), [
+    ['starting', 'n8n', 1], ['running', 'n8n', 1], ['degraded', 'n8n', 2], ['running', 'internal', 2], ['degraded', 'internal', 3]
+  ]);
+  await until(() => run.beats.at(-1).status === 'ok', 'recovery');
+  assert.equal(run.beats.at(-1).failure_streak, 0);
   run.controller.abort();
   await run.main;
 });
@@ -371,10 +423,10 @@ test('n8n mode: a fatal fallback cycle ends main; so does a port that is taken',
   await holder.listening();
   const beats = [];
   await assert.rejects(runN8nOrchestrator({
-    cycles: { isOpen: () => false }, phases: [], initialize: async () => {}, writeHeartbeat: async (status) => { beats.push(status); },
-    intervalMs: 60000, token: TOKEN, host: '127.0.0.1', port: holder.port, signal: new AbortController().signal, logger: silent
+    cycles: { isOpen: () => false }, phases: [], initialize: async () => {}, writeHeartbeat: async (status, details) => { beats.push([status, details.failure_streak]); },
+    failureStreak: 2, intervalMs: 60000, token: TOKEN, host: '127.0.0.1', port: holder.port, signal: new AbortController().signal, logger: silent
   }), /EADDRINUSE/);
-  assert.deepEqual(beats, ['starting', 'failed']);
+  assert.deepEqual(beats, [['starting', 2], ['failed', 3]]);
   holder.controller.abort();
   await holder.main;
 });

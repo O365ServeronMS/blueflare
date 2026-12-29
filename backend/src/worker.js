@@ -4,6 +4,7 @@ import {
   getOrBuild,
   invalidateResponseKeys,
   readAlertState,
+  readWorkerHeartbeat,
   writeAlertState,
   writeWorkerHeartbeat
 } from './cache.js';
@@ -71,9 +72,9 @@ import {
   purgeDeadHostImages
 } from './repository.js';
 import { formatStaleStats, refreshStaleSources } from './staleSources.js';
-import { mergeAlerts } from './duplicateMerge.js';
+import { mergeAlerts, mergeFailure } from './duplicateMerge.js';
 import { mergeDuplicate, planCatalogMerges } from './duplicateMergeRepository.js';
-import { formatPrewarmStats, prewarmImages } from './prewarm.js';
+import { formatPrewarmStats, prewarmImages, prewarmPhaseStats } from './prewarm.js';
 import { createLocalImageStore } from './imageStore.js';
 import { deadImageHosts, setLearnedDeadHosts } from './imageHostRegistry.js';
 import { probeUrl } from './imageHostHealth.js';
@@ -114,7 +115,7 @@ import { discardSnapshotMeta, requestSnapshotBuild } from './listSnapshot.js';
 import { assertOrchestratorConfig, runN8nOrchestrator } from './workerControl.js';
 import { createOpsWatch } from './opsSignals.js';
 import { createWorkerCycles } from './workerCycle.js';
-import { runWorkerLoop } from './workerLoop.js';
+import { runWorkerLoop, takeOverHeartbeat } from './workerLoop.js';
 import { createWorkerPhases } from './workerPhases.js';
 
 const providers = [new NguoncProvider(), new KkphimProvider()];
@@ -259,6 +260,7 @@ async function syncHead(provider) {
     skipped += result.skipped;
     changedSlugs.push(...result.changedSlugs);
     status = result.status;
+    if (!result.itemCount && page === 1) throw new Error('the first page of the list is empty');
     if (!result.itemCount) break;
   }
   return { imported, failed, skipped, status, changedSlugs };
@@ -728,7 +730,7 @@ async function prewarmHotImages() {
   const line = '[worker] image prewarm ' + formatPrewarmStats(stats);
   if (stats.declined || stats.failed) console.warn(line);
   else console.log(line);
-  return { stats: { ...stats, ...(stats.declined ? { error: stats.declined } : {}) } };
+  return { stats: prewarmPhaseStats(stats) };
 }
 
 /**
@@ -754,6 +756,8 @@ async function reconcileDuplicates() {
   const slugs = [];
   let merged = 0;
   let skipped = 0;
+  let failed = 0;
+  let lastError = null;
   for (const pair of pairs.slice(0, config.mergeBatchLimit)) {
     if (stopping) break;
     const label = pair.drop.canonical_slug + ' => ' + pair.keep.canonical_slug +
@@ -770,6 +774,8 @@ async function reconcileDuplicates() {
       }
     } catch (error) {
       skipped += 1;
+      failed += 1;
+      lastError = error.message;
       console.warn('[worker] duplicate merge failed ' + label + ': ' + error.message);
     }
   }
@@ -781,7 +787,8 @@ async function reconcileDuplicates() {
     remaining, skipped, ambiguous: ambiguous.length, stalledCycles: mergeStalledCycles, pendingThreshold: config.mergeAlertPending
   });
   for (const alert of alerts) console.warn('[worker] ALERT duplicate merge ' + alert);
-  return { slugs, stats: { mode, merged, skipped, remaining, ambiguous: ambiguous.length } };
+  const error = mergeFailure({ merged, failed, lastError });
+  return { slugs, stats: { mode, merged, skipped, remaining, ambiguous: ambiguous.length, ...(error && { error }) } };
 }
 
 function mdblistResult(stats) {
@@ -1017,9 +1024,11 @@ async function initialize() {
 
 const driver = {
   initialize,
-  writeHeartbeat: writeWorkerHeartbeat,
   intervalMs: config.syncIntervalMs,
-  signal: stopController.signal
+  signal: stopController.signal,
+  ...await takeOverHeartbeat({
+    readHeartbeat: readWorkerHeartbeat, writeHeartbeat: writeWorkerHeartbeat, signal: stopController.signal, onCut: alerts.cycleCut
+  })
 };
 
 try {

@@ -202,3 +202,8 @@ export function mergeAlerts({ remaining, skipped, ambiguous, stalledCycles, pend
   if (stalledCycles >= stallLimit) alerts.push('no merge progress for ' + stalledCycles + ' cycles with remaining=' + remaining);
   return alerts;
 }
+
+/** Why the pass did not do its work, or null: it tried merges (at least one threw) and could not do a single one. */
+export function mergeFailure({ merged, failed, lastError }) {
+  return failed > 0 && merged === 0 ? 'all ' + failed + ' merges failed: ' + lastError : null;
+}

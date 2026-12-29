@@ -10,13 +10,14 @@ import {
   warmCatalogPayloads
 } from '../src/invalidation.js';
 import { listCacheKey } from '../src/ratingSort.js';
+import { revalidateFrontend } from '../src/frontendRevalidation.js';
 
 // src/invalidation.js with every collaborator injected: the order per-movie keys -> snapshot ->
 // page keys -> rebuild -> revalidate, and that a failing step never skips the ones after it.
 
 const SETTINGS = { listTypes: ['phim-moi-cap-nhat', 'phim-le', 'phim-bo', 'hoat-hinh', 'tv-shows'], depth: 3 };
 
-function harness({ snapshot = async () => true, discard = async () => {}, warm = async () => [], keysResult = 0 } = {}) {
+function harness({ snapshot = async () => true, discard = async () => {}, warm = async () => [], revalidate = async () => {}, keysResult = 0 } = {}) {
   const calls = [];
   const lines = [];
   const invalidate = createInvalidator({
@@ -24,7 +25,7 @@ function harness({ snapshot = async () => true, discard = async () => {}, warm =
     discardSnapshot: async () => { calls.push(['discard']); return discard(); },
     invalidateResponseKeys: async (keys) => { calls.push(['keys', keys]); return keysResult; },
     warm: async (depth) => { calls.push(['warm', depth]); return warm(depth); },
-    revalidateFrontend: async (tags) => { calls.push(['revalidate', tags]); },
+    revalidateFrontend: async (tags) => { calls.push(['revalidate', tags]); return revalidate(tags); },
     settings: SETTINGS,
     log: { log: (line) => lines.push(['log', line]), warn: (line) => lines.push(['warn', line]) }
   });
@@ -139,4 +140,32 @@ test('warmCatalogPayloads: home, list and rating pages to `depth`, through getOr
   assert.deepEqual(seen.at(-1), ['phim-le', 2, 'rating']);
   const homeOnly = await warmCatalogPayloads({ getOrBuild, buildHome, buildList, listTypes: ['phim-le'], depth: 0, ttl: 300 });
   assert.deepEqual(homeOnly.map((payload) => payload.key), ['home'], 'IMAGE_PREWARM_PAGE_DEPTH=0 is home only');
+});
+
+test('invalidateForSlugs resolves to why it did not do its work, or null', async () => {
+  const quiet = { log() {}, warn() {} };
+  // The real revalidator against a frontend that refuses the batches `refuse` picks.
+  const frontend = (refuse) => {
+    let batch = 0;
+    return (tags) => revalidateFrontend(tags, {
+      secret: 's', url: 'http://frontend.invalid/', logger: quiet,
+      fetchImpl: async (url, { body }) => (refuse(batch += 1) ? new Response('{}', { status: 503 }) : Response.json({ ok: true, tags: JSON.parse(body).tags }))
+    });
+  };
+  const reason = (options, ...args) => harness({ revalidate: frontend(() => false), ...options }).invalidate(['phim-a'], ...args);
+  const down = async () => { throw new Error('pg down'); };
+  assert.equal(await reason(), null);
+  assert.equal(await reason({ snapshot: async () => false }), 'list snapshot not refreshed');
+  assert.equal(await reason({ snapshot: down }), 'list snapshot not refreshed');
+  assert.equal(await reason({ warm: down }), 'rebuild: pg down');
+  assert.equal(await reason({ revalidate: frontend(() => true) }), 'frontend revalidation: all 11 items failed');
+  assert.equal(await reason({ snapshot: down, warm: down, revalidate: frontend(() => true) }),
+    'list snapshot not refreshed; rebuild: pg down; frontend revalidation: all 11 items failed');
+
+  // The rule of every pass (phaseFailure): a part that failed is normal, the tags go out again with the next call.
+  const many = Array.from({ length: 40 }, (_, index) => 'phim-' + index);
+  assert.equal(await harness({ revalidate: frontend((batch) => batch === 1) }).invalidate(many), null);
+  assert.equal(await reason({ revalidate: frontend(() => true) }, { detailOnly: true }), null, 'one tag');
+  assert.equal(await harness({ revalidate: frontend(() => true) }).invalidate(many, { detailOnly: true }), 'frontend revalidation: all 40 items failed');
+  assert.equal(await reason({ revalidate: (tags) => revalidateFrontend(tags, { secret: '', url: '' }) }), null, 'not configured');
 });

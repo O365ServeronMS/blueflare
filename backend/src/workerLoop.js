@@ -87,6 +87,9 @@ export function errorDetails(error, stage, failureStreak) {
   };
 }
 
+/** The phases a completed cycle's summary (workerCycle.js) lists as failed, by name: /api/health is public, their errors are not. */
+export const failedPhaseNames = (summary) => (summary?.failedPhases ?? []).map(({ name }) => name);
+
 /** Heartbeat writer that never throws: a failed or hung write (bounded) is only logged. */
 export function createHeartbeat({ writeHeartbeat = async () => {}, heartbeatTimeoutMs = 10000, logger = console }) {
   return async function heartbeat(status, details = {}) {
@@ -100,6 +103,37 @@ export function createHeartbeat({ writeHeartbeat = async () => {}, heartbeatTime
       logger.warn('[worker] heartbeat write failed', error.message);
     }
   };
+}
+
+/**
+ * What this process takes over from the one before it, asked before its own first heartbeat: the failure streak to go
+ * on from, and the heartbeat writer to use.
+ *
+ * A heartbeat left at `running` is a cycle that a crash or an OOM kill cut off, one left at `starting` a process that did
+ * not live to its first (n8n's tick may be 15 minutes away): one more failed cycle, told to `onCut`.
+ * A stop (SIGTERM, as in every deploy) is none, so from the stop signal on every heartbeat carries `stopped_at`, the one
+ * that is there at once: Docker kills a worker that needs longer than 10 s. The status stays what it was, because a
+ * status that a reader does not know would turn /api/health red between two workers. Without an answer from Valkey the
+ * streak is 0.
+ */
+export async function takeOverHeartbeat({
+  readHeartbeat, writeHeartbeat, signal, onCut = () => {}, readTimeoutMs = 3000, now = Date.now, logger = console
+}) {
+  const left = await withDeadline(readHeartbeat(), readTimeoutMs, () => new Error('no answer')).catch(() => null);
+  const cut = ['starting', 'running'].includes(left?.status) && !left.stopped_at;
+  const failureStreak = (Number(left?.failure_streak) || 0) + (cut ? 1 : 0);
+  if (cut) {
+    logger.warn('[worker] WARN the process before this one died inside a cycle or before its first, failure_streak=' + failureStreak);
+    onCut();
+  }
+  let latest = null;
+  const write = (status, details, at = now()) => {
+    latest = [status, details, at];
+    return writeHeartbeat(status, signal.aborted ? { ...details, stopped_at: timestamp(now) } : details, at);
+  };
+  const markStop = createHeartbeat({ writeHeartbeat: async () => latest && write(...latest), logger });
+  signal.addEventListener('abort', () => { void markStop(); }, { once: true });
+  return { failureStreak, writeHeartbeat: write };
 }
 
 function createRetry({ retryBaseMs = 1000, retryMaxMs = 60000, sleep = waitFor, signal, logger = console }, heartbeat) {
@@ -122,9 +156,9 @@ function createRetry({ retryBaseMs = 1000, retryMaxMs = 60000, sleep = waitFor, 
  */
 export async function initializeWorker(options) {
   const { initialize, isTransient = isTransientDependencyError, signal } = options;
+  let { failureStreak = 0 } = options;
   const heartbeat = createHeartbeat(options);
   const retry = createRetry(options, heartbeat);
-  let failureStreak = 0;
   while (!signal?.aborted) {
     await heartbeat('starting', { failure_streak: failureStreak });
     try {
@@ -154,6 +188,9 @@ export async function initializeWorker(options) {
  * doing the same outside the cycle.
  *
  * Without `initialize` (the n8n fallback, workerControl.js) it starts with the first cycle.
+ *
+ * `runCycle` may resolve to the summary of its cycle (workerCycle.js summarizeOutcome): from then on every heartbeat
+ * names the phases that failed in it. `failureStreak` and `failedPhases` are where the driver before this loop left off.
  */
 export async function runWorkerLoop(options) {
   const {
@@ -166,9 +203,10 @@ export async function runWorkerLoop(options) {
     sleep = waitFor,
     signal
   } = options;
-  const heartbeat = createHeartbeat(options);
+  let { failureStreak = 0, failedPhases = [] } = options;
+  const write = createHeartbeat(options);
+  const heartbeat = (status, details) => write(status, { ...details, failed_phases: failedPhases });
   const retry = createRetry(options, heartbeat);
-  let failureStreak = 0;
 
   if (signal?.aborted) return;
   if (initialize && !(await initializeWorker(options))) return;
@@ -182,12 +220,16 @@ export async function runWorkerLoop(options) {
       failure_streak: failureStreak
     });
     try {
-      await withDeadline(
+      const summary = await withDeadline(
         runCycle(),
         cycleTimeoutMs,
         () => new WorkerCycleTimeoutError(cycleTimeoutMs)
       );
-      failureStreak = 0;
+      // From a stop signal on the phases skip their work: such a cycle did not complete.
+      if (!signal?.aborted) {
+        failureStreak = 0;
+        failedPhases = failedPhaseNames(summary);
+      }
       const elapsed = Math.max(0, now() - startedAt);
       await heartbeat('ok', {
         last_cycle_started_at: startedAtIso,

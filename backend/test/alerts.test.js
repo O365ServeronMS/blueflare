@@ -23,6 +23,7 @@ function harness({ orchestrator = 'n8n', stored = null, ...extra } = {}) {
     logger: { warn: (...args) => run.logged.push(args.join(' ')), error: (...args) => run.logged.push('ERROR ' + args.join(' ')) },
     ...extra
   });
+  run.alerts = alerts;
   /** One cycle, `gapMs` after the previous one. */
   run.cycle = async (value, gapMs = HOUR / 4) => {
     alerts.cycleEnded(value);
@@ -41,6 +42,7 @@ test('signals: failed, fine, or nothing to say (skipped, nothing due, stopping)'
   assert.deepEqual(of(outcome([], { driver: 'internal' }), 'n8n'), { cycle: false, n8n: true }, 'the fallback is running');
   const error = new Error('x');
   assert.deepEqual(of(outcome([], { kind: 'stopping', error }), 'n8n'), {});
+  assert.deepEqual(of(outcome([phase('a'), phase('b', { skipped: 'stopping' })], { driver: 'internal' }), 'internal'), { 'phase:a': false }, 'a cycle that a stop cut short did not complete');
   assert.deepEqual(of(outcome([], { kind: 'n8n-idle', error }), 'n8n'), { cycle: true }, 'an aborted n8n cycle does not prove n8n works');
 });
 
@@ -114,6 +116,21 @@ test('a fatal cycle is reported at once, a transient one when it repeats; one me
   for (let i = 0; i < 2; i += 1) await both.cycle(outcome([failing('a'), failing('b')]));
   const [message, ...others] = await both.cycle(outcome([failing('a'), failing('b')]));
   assert.deepEqual([message.split('\n').length, others], [3, []]);
+});
+
+test('a worker that keeps dying inside its cycle is reported by the third process in a row, and over after a good cycle', async () => {
+  let stored = null;
+  const sent = [];
+  for (let i = 0; i < 4; i += 1) {
+    const run = harness({ stored, send: async (text) => { sent.push([i, text]); } });
+    run.alerts.cycleCut();
+    await run.alerts.flush();
+    stored = run.saved;
+  }
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0], 2);
+  assert.match(sent[0][1], /⚠️ Chu kỳ đồng bộ lỗi 3 chu kỳ liền, từ 19:35 24\/12: worker chết giữa chu kỳ/);
+  assert.match((await harness({ stored }).cycle(outcome()))[0], /✅ Chu kỳ đồng bộ đã chạy lại/);
 });
 
 test('n8n: reported when the worker drives itself, over when n8n completes a cycle', async () => {

@@ -16,8 +16,8 @@ import {
   waitForCycle
 } from '../testkit/worker-cycle-helpers.js';
 
-// Worker cycle, cases 4-5 (TEST_WORKER_CYCLE): provider 500 / timeout / malformed JSON and a
-// provider that never answers. Retries follow src/http.js (2 retries for timeouts, network errors
+// Worker cycle, cases 4-6 (TEST_WORKER_CYCLE): provider 500 / timeout / malformed JSON / an empty list, a
+// provider that never answers, and passes that got nothing done. Retries follow src/http.js (2 retries for timeouts, network errors
 // and 408/425/429/5xx; nothing else), the failure lands in provider_health and the cycle and the
 // worker go on. REQUEST_TIMEOUT_MS=1000 keeps each case to a few seconds.
 // Gated on TEST_DATABASE_URL + TEST_REDIS_URL + TEST_WORKER_CYCLE=1 (scripts/verify.sh --full).
@@ -130,6 +130,18 @@ cycleTest('case 4c: detail 500 / timeout / 404 are counted per item without abor
   fake.removeRoute('GET', '/nguonc/api/film/' + slow.slug);
 });
 
+cycleTest('case 4d: an empty first page is a failure of that provider, named in the heartbeat; the other one still syncs', async () => {
+  const { stack, fake, worker, upstream } = parts;
+  const { cycle, logMark } = await failingListCycle(upstream.respond.json({ status: 'success', paginate: { current_page: 1, total_page: 1, total_items: 0 }, items: [] }));
+  assert.deepEqual(cycle.failed_phases, ['nguonc-head']);
+  assert.equal(callsDuring(fake, cycle, { prefix: LIST }).length, 1, 'an answer: not retried');
+  const health = await providerHealth(stack.pool, 'nguonc');
+  assert.match(health.last_error, /first page of the list is empty/);
+  assert.ok(new Date(health.last_failure_at).getTime() >= cycle.startedMs);
+  assert.equal(logLines(worker, /\[worker\] nguonc sync failed/, logMark).length, 1);
+  assert.ok(new Date((await providerHealth(stack.pool, 'kkphim')).last_success_at).getTime() >= cycle.startedMs);
+});
+
 cycleTest('case 5: a never-answering provider aborts after the retries, the cycle completes and the next one runs', async () => {
   const { stack, fake, worker, kit, upstream } = parts;
   fake.setRoute('GET', LIST, upstream.respond.hang());
@@ -155,4 +167,34 @@ cycleTest('the worker is still healthy afterwards and stops cleanly', async () =
   assert.equal((await providerHealth(stack.pool, 'nguonc')).consecutive_failures, 0);
   assert.deepEqual(logLines(worker, /fatal worker failure|23505/), []);
   assert.deepEqual(await worker.stop(), { code: 0, signal: null });
+});
+
+// Merges that all throw, images that all fail and a frontend that refuses every tag: each was a cycle without a fault.
+cycleTest('case 6: passes that got nothing done are failed phases, in the heartbeat of that cycle and in the next running one', async () => {
+  const { stack, fake, kit, upstream, spawn } = parts;
+  // One year apart, so the import keeps two rows and the merge pass has a pair.
+  const twin = {
+    ...full.kkphim[0], _id: 'wckktwin000000000000000000000000', slug: 'wc-kk-twin', imdb: null, name: full.nguonc[0].name, origin_name: full.nguonc[0].original_name,
+    year: full.nguonc[0].year + 1, episodes: full.nguonc[0].episodes, actor: ['Diễn Viên 01 A', 'Diễn Viên 01 B']
+  };
+  catalog.kkphim.push(twin);
+  fake.setRoute('POST', '/revalidate', upstream.respond.status(503));
+  await stack.pool.query("CREATE FUNCTION refuse_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'delete refused'; END $$");
+  await stack.pool.query('CREATE TRIGGER refuse_delete BEFORE DELETE ON movies FOR EACH ROW EXECUTE FUNCTION refuse_delete()');
+  const since = Date.now();
+  // Two pages of each list, the second one empty: that is the end of the list, not a failure.
+  const worker = await spawn({ env: { SYNC_PAGES_PER_RUN: 2, MERGE_DUPLICATES_MODE: 'apply', IMAGE_PREWARM_ENABLED: 'true', IMAGE_PREWARM_MIN_FREE_BYTES: 0, IMAGE_PREWARM_RETRY_BASE_MS: 1 } });
+  try {
+    const cycle = await waitForCycle(kit, worker, stack.redisUrl, since);
+    assert.equal(logLines(worker, /duplicate merge failed wc-ng-01 => wc-kk-twin .*delete refused/).length >= 1, true, worker.tail());
+    assert.deepEqual(cycle.failed_phases, ['duplicate-merge', 'invalidate-catalog', 'image-prewarm']);
+    const running = await kit.waitFor(async () => {
+      const heartbeat = await kit.readHeartbeat(stack.redisUrl);
+      return heartbeat.status === 'running' && Date.parse(heartbeat.last_cycle_started_at) > cycle.startedMs ? heartbeat : null;
+    }, { timeoutMs: 10000, intervalMs: 5, what: 'the next cycle' });
+    assert.ok(running.failed_phases.includes('duplicate-merge'));
+  } finally {
+    await worker.stop();
+    await stack.pool.query('DROP FUNCTION refuse_delete() CASCADE');
+  }
 });

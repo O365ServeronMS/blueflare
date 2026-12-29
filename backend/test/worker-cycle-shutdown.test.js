@@ -12,7 +12,7 @@ import {
   waitForCycle
 } from '../testkit/worker-cycle-helpers.js';
 
-// Worker cycle, case 7 (TEST_WORKER_CYCLE): SIGTERM. The deadline is Docker's default stop grace,
+// Worker cycle, case 7 (TEST_WORKER_CYCLE): SIGTERM, and what the next worker makes of a kill. The deadline is Docker's default stop grace,
 // 10 s (infra/compose.yml sets no stop_grace_period for `worker`); after it the container is
 // SIGKILLed. A clean stop exits 0 (worker.js calls process.exit(), which also flushes coverage).
 // Gated on TEST_DATABASE_URL + TEST_REDIS_URL + TEST_WORKER_CYCLE=1 (scripts/verify.sh --full).
@@ -71,6 +71,57 @@ cycleTest('case 7b: SIGTERM while a detail request is in flight finishes the ope
   // KKPhim is skipped once stopping is set.
   assert.deepEqual(fake.calls({ prefix: '/kkphim/' }).filter((call) => call.at >= sentAt), []);
   assert.equal(logLines(worker, /fatal worker failure/).length, 0);
+});
+
+// The heartbeat left at `running` is all that the next process, and the deploy watching it, get to know.
+cycleTest('case 7e: a kill inside a cycle is one failed cycle for the next worker; a SIGTERM there is none', async () => {
+  const { fake, upstream, spawn, kit, stack } = parts;
+  const slow = { ...full.nguonc[7], slug: 'wc-cut' };
+  fake.setRoute('GET', '/nguonc/api/film/' + slow.slug, upstream.respond.delay(1500, upstream.respond.json(nguoncDetail(slow, fake.imageBaseUrl))));
+  catalog.nguonc.push(slow);
+  const inCycle = async () => {
+    const since = Date.now();
+    // The slow title never gets stored before the process ends, so every worker asks for it again.
+    const worker = await spawn({ env: { SYNC_INTERVAL_MS: 60000, REQUEST_TIMEOUT_MS: 5000 } });
+    extraWorkers.push(worker);
+    await kit.waitFor(() => fake.calls({ prefix: '/nguonc/api/film/' + slow.slug }).some((call) => call.at >= since),
+      { timeoutMs: 20000, intervalMs: 20, what: 'the slow detail request in flight' });
+    return { worker, heartbeat: await kit.readHeartbeat(stack.redisUrl) };
+  };
+  const cut = /\[worker\] WARN the process before this one died inside a cycle or before its first, failure_streak=1/;
+
+  const first = await inCycle();
+  assert.deepEqual([first.heartbeat.status, first.heartbeat.failure_streak, first.heartbeat.failed_phases], ['running', 0, []]);
+  first.worker.child.kill('SIGKILL');
+  await first.worker.exited;
+
+  const second = await inCycle();
+  assert.equal(second.heartbeat.failure_streak, 1);
+  assert.equal(logLines(second.worker, cut).length, 1);
+  const alerts = await kit.waitFor(() => kit.readJson(stack.redisUrl, 'worker:alerts'), { timeoutMs: 5000, intervalMs: 20, what: 'the alert state' });
+  assert.equal(alerts.cycle.count, 1, 'told to the alerts, which speak at the third');
+  second.worker.child.kill('SIGTERM');
+  const stopped = await kit.waitFor(async () => {
+    const heartbeat = await kit.readHeartbeat(stack.redisUrl);
+    return heartbeat.stopped_at ? heartbeat : null;
+  }, { timeoutMs: 1000, intervalMs: 10, what: 'the mark of the stop, before the operation in flight is over' });
+  assert.deepEqual([stopped.status, stopped.failure_streak, stopped.updated_at], ['running', 1, second.heartbeat.updated_at]);
+  assert.equal(second.worker.exit, null, 'still finishing its request');
+  second.worker.child.kill('SIGKILL'); // as Docker does after the grace
+  await second.worker.exited;
+
+  const third = await inCycle();
+  assert.equal(third.heartbeat.failure_streak, 1, 'the stop is not counted, the kill before it is not forgotten');
+  assert.deepEqual(logLines(third.worker, cut), []);
+  assert.deepEqual((await timedStop(third.worker)).exit, { code: 0, signal: null });
+  assert.equal((await kit.readHeartbeat(stack.redisUrl)).failure_streak, 1, 'nor by a cycle that skipped the rest of its work');
+
+  catalog.nguonc.pop();
+  const since = Date.now();
+  const good = await spawn({ env: { SYNC_INTERVAL_MS: 60000 } });
+  extraWorkers.push(good);
+  assert.equal((await waitForCycle(kit, good, stack.redisUrl, since)).failure_streak, 0);
+  assert.deepEqual((await timedStop(good)).exit, { code: 0, signal: null });
 });
 
 // Regression: syncPage ignored SIGTERM until the whole page was done.

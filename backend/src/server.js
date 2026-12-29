@@ -151,6 +151,7 @@ function publicWorkerHeartbeat(heartbeat) {
     last_success_at: heartbeat.last_success_at,
     last_cycle_duration_ms: heartbeat.last_cycle_duration_ms,
     failure_streak: heartbeat.failure_streak,
+    failed_phases: heartbeat.failed_phases ?? [],
     stage: heartbeat.stage,
     driver: heartbeat.driver
   };

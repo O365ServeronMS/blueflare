@@ -37,6 +37,13 @@ violation in an upsert repeating every cycle.
   `/api/health`) and `last_n8n_cycle_at`, the end of the last n8n cycle that completed (absent until one
   has); no `driver` = internal mode. In n8n mode the last heartbeat is written again every minute, with its
   first `updated_at`, so one that Valkey lost comes back.
+- `/api/health` `.worker.heartbeat.failed_phases`: names of the phases that
+  [failed](SYNC.md#who-drives-the-cycle) in the last cycle this worker process completed; `[]` when none did
+  or none is complete. Names only (the endpoint is public): the errors are in the worker log and the alert.
+- `failure_streak`: cycles that failed in a row. A restart keeps it, only a completed cycle sets it back to
+  0; failed tries to start add to it until the start succeeds. A worker that finds the heartbeat of the one before it at `running` or
+  `starting` counts one more: that process died inside its cycle or before its first (crash, OOM kill). A SIGTERM, as in every deploy, does not count:
+  from the signal on the heartbeat (the key, not `/api/health`) carries `stopped_at`, its status unchanged.
 - `GET /api/metrics`: in-memory request, error, latency and cache-status counters, reset on api restart;
   header `x-blueflare-metrics: $METRICS_TOKEN`, 404 while the token is empty. `IMAGE-BUILD` outnumbering
   `IMAGE-DISK-HIT` is normal (Cloudflare holds images a year); judge the image cache by the prewarm line.
@@ -90,6 +97,7 @@ violation in an upsert repeating every cycle.
 | `[worker] tmdb description failed for <slug>` / `not stored for <slug>` (warn) | one TMDB call / write failed | same slug every time |
 | `[worker] review summaries checked=… ok=… error=… inputTokens=… outputTokens=… changed=…` | review summaries, one model call; no line when nothing is due | `error` in every cycle; `outputTokens` far over 1 000 |
 | `[worker] review summaries ai failed titles=N <reason>` / `not stored for <slug>` (warn) | the cycle's model call / one write failed; those titles back off | repeated: ChatGPT quota or login in 9router |
+| `[worker] WARN the process before this one died inside a cycle or before its first, failure_streak=N` (warn) | crash or OOM kill, counted as a failed cycle | any: the [runbook](#worker-exit-and-host-stall-response) |
 | `[worker] image prewarm selected=… cached=… warmed=… failed=… bytes=… durationMs=…` | steady: `warmed=0`, all `cached`; `declined=`: cache unreadable or disk under `IMAGE_PREWARM_MIN_FREE_BYTES` | `failed` (`errors=`) or `declined` |
 | `[worker] hero trending refreshed candidates=… matched=…` | hourly hero list | `hero trending refresh failed` |
 | `[worker] n8n mode: control server on <host>:<port>` | n8n mode started ([SYNC.md](SYNC.md#who-drives-the-cycle)) | |
@@ -178,11 +186,11 @@ message when it starts, one a day while it lasts, one when it is over; what was 
 | Alert | Sent |
 | --- | --- |
 | a phase failed ([rule](SYNC.md#who-drives-the-cycle)) | at the 3rd cycle in a row (a skipped or idle phase does not count) |
-| the cycle ended early: `transient`, `n8n-idle` | at the 3rd in a row |
+| the cycle ended early: `transient`, `n8n-idle`, or the worker died inside it or before its first (told by the next process) | at the 3rd in a row |
 | the cycle ended early: `fatal` (the worker exits) | at once |
 | the worker drives itself in n8n mode (n8n down or unpublished) | at once, about 30 minutes after n8n's last cycle |
 | mass deletes held back: `guarded` or `capped` ([stale sources](SYNC.md#stale-sources)) | at once |
-| the AI match loop or the weekly audit failed | at the 3rd turn in a row |
+| the AI match loop (the model or TMDB did not answer, or every film of the turn failed) or the weekly audit failed | at the 3rd turn in a row; turns that tried nothing (idle, a quota pause, a parked provider) do not count |
 | under 4 GiB free on the host disk | at once |
 | the last backup failed, none for 26 h, or backups went off after having worked (`src/opsSignals.js`) | at once; `BACKUP_ENABLED=false` is silent |
 

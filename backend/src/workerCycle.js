@@ -270,12 +270,12 @@ export function createWorkerCycles({
     };
   }
 
-  /** The internal driver: every phase in order. Rejects with the original error, as runWorkerLoop expects. */
+  /** The internal driver: every phase in order. Resolves to the summary, rejects with the original error, as runWorkerLoop expects. */
   async function runAll() {
     const { cycle } = begin({ driver: 'internal' });
     try {
       for (const phase of phases) await runPhase(cycle.id, phase.name);
-      await end(cycle.id);
+      return summarizeOutcome(await end(cycle.id));
     } catch (error) {
       throw error instanceof CycleAbortedError ? error.cause : error;
     }

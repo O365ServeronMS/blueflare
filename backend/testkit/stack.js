@@ -265,15 +265,16 @@ export async function writeHeartbeat(url, { status = 'ok', updatedAt = new Date(
   }
 }
 
-export async function readHeartbeat(url) {
+export async function readJson(url, key) {
   const client = await redisClient(url);
   try {
-    const raw = await client.get('catalog:worker:heartbeat');
+    const raw = await client.get(key);
     return raw ? JSON.parse(raw) : null;
   } finally {
     await client.quit();
   }
 }
+export const readHeartbeat = (url) => readJson(url, 'catalog:worker:heartbeat');
 
 // ---- spawned processes -------------------------------------------------------------------------
 

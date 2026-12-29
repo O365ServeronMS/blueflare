@@ -174,6 +174,18 @@ export async function prewarmImages(payloads, options = {}) {
   return done();
 }
 
+/**
+ * The stats as the phase reports them (workerPhases.js phaseFailure): how many images were tried and how many failed.
+ * A 404 is an image that is gone and counts as neither, unless the API does not have a single one. With every image
+ * cached there is no `checked`: 0 would mean that the run says nothing (alerts.js), and a full cache is a good one.
+ */
+export function prewarmPhaseStats(stats) {
+  const gone = stats.cached || stats.warmed ? stats.errors['HTTP 404'] ?? 0 : 0;
+  const failed = stats.failed - gone;
+  const tried = stats.warmed + failed;
+  return { ...stats, ...(tried && { checked: tried }), error: stats.declined ?? failed };
+}
+
 export function formatPrewarmStats(stats) {
   const parts = [
     'selected=' + stats.selected,

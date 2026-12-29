@@ -151,8 +151,10 @@ cycleTest('case 10a: a cycle driven phase by phase leaves exactly what an intern
   assert.ok(head.sampleSlugs.length > 0 && head.sampleSlugs.length <= 20);
   assert.equal(results.end.outcome, 'ok');
   // Every TMDB and MDBList address answers 404 in the fake: no hero list, not one title search or rating
-  // works. The passes catch that; each must be reported.
-  assert.deepEqual(results.end.failedPhases.map((phase) => phase.name), ['hero-trending', 'mdblist-ratings', 'tmdb-lookups', 'mdblist-backfill']);
+  // works, and there is no API to build an image. The passes catch that; each must be reported.
+  assert.deepEqual(results.end.failedPhases.map((phase) => phase.name), ['hero-trending', 'mdblist-ratings', 'tmdb-lookups', 'mdblist-backfill', 'image-prewarm']);
+  assert.deepEqual(heartbeat.failed_phases, results.end.failedPhases.map((phase) => phase.name));
+  assert.deepEqual(own.failed_phases, heartbeat.failed_phases, 'the same in internal mode');
   assert.equal(results.end.failedPhases[1].error, 'MDBList returned HTTP 404');
   assert.match(results.end.failedPhases[2].error, /^all \d+ items failed$/);
   assert.deepEqual(await ctx.worker.stop(), { code: 0, signal: null });

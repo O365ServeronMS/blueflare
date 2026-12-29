@@ -1,5 +1,6 @@
 // What the worker does after a set of movies changed, with every collaborator injected so the
 // order can be tested without importing worker.js (top-level await, starts the loops).
+import { phaseFailure } from './workerPhases.js';
 import { listCacheKey, ratingListCacheKey, ratingListInvalidationKeys, RATING_SORT, RATING_SORT_TYPES } from './ratingSort.js';
 
 /**
@@ -81,7 +82,8 @@ export async function warmCatalogPayloads({ getOrBuild, buildHome, buildList, li
  * 2. drop the home and list page keys;
  * 3. rebuild home and the first `depth` list/rating pages;
  * 4. revalidate the Next tags, whose re-render then finds the API warm.
- * A failing step 1 or 3 is logged and the rest still runs.
+ * A failing step 1 or 3 is logged and the rest still runs. Resolves to why steps 1, 3 and 4 did not do their work, or
+ * null; of step 4 only when no tag went through (phaseFailure): the revalidator sends a failed batch again.
  *
  * `detailOnly`: for a change that only `/api/movie/<slug>` shows (the review summary). Drops that key and
  * revalidates the movie's tag; home, the lists and the snapshot hold nothing of it.
@@ -97,14 +99,19 @@ export function createInvalidator({
   log = console
 }) {
   if (typeof discardSnapshot !== 'function') throw new TypeError('createInvalidator: discardSnapshot is required');
+  const revalidate = async (tags) => {
+    const stats = await revalidateFrontend(tags);
+    const failure = phaseFailure({ checked: stats?.tags, error: stats?.failedTags.length });
+    return failure && 'frontend revalidation: ' + failure;
+  };
   return async function invalidateForSlugs(changedSlugs, { minGapMs = 0, detailOnly = false } = {}) {
     if (detailOnly) {
       const names = changedSlugs.map((slug) => 'movie:' + slug); // the Valkey key and the Next tag alike
       await invalidateResponseKeys(names);
       log.log('[worker] invalidate detail slugs=' + changedSlugs.length);
-      await revalidateFrontend(names);
-      return;
+      return revalidate(names);
     }
+    const failures = [];
     const slugKeys = slugInvalidationKeys(changedSlugs);
     if (slugKeys.length) await invalidateResponseKeys(slugKeys);
     const snapshotStarted = now();
@@ -115,6 +122,7 @@ export function createInvalidator({
       log.warn('[worker] list snapshot before invalidation failed: ' + error.message);
     }
     if (!fresh) {
+      failures.push('list snapshot not refreshed');
       log.warn('[worker] list snapshot not refreshed before invalidation; lists and search use SQL until the next build');
       try {
         await discardSnapshot();
@@ -128,10 +136,12 @@ export function createInvalidator({
     try {
       await warm(settings.depth);
     } catch (error) {
+      failures.push('rebuild: ' + error.message);
       log.warn('[worker] invalidation rebuild failed: ' + error.message);
     }
     const rebuildMs = now() - rebuildStarted;
     log.log('[worker] invalidate slugs=' + changedSlugs.length + ' snapshot_ms=' + snapshotMs + ' rebuild_ms=' + rebuildMs);
-    await revalidateFrontend(invalidationTags(changedSlugs, settings));
+    failures.push(await revalidate(invalidationTags(changedSlugs, settings)));
+    return failures.filter(Boolean).join('; ') || null;
   };
 }

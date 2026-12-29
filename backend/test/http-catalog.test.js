@@ -83,6 +83,15 @@ dbTest('/api/health names the driver of the cycle in n8n mode, and only then', a
   assert.ok(!('driver' in (await get('/api/health')).body.worker.heartbeat));
 });
 
+dbTest('/api/health lists the phases that failed in the last cycle, by name; [] when the heartbeat says nothing', async () => {
+  await ctx.kit.writeHeartbeat(ctx.stack.redisUrl, { status: 'running', failed_phases: ['nguonc-head', 'image-prewarm'], stopped_at: '2026-01-01T00:00:00.000Z' });
+  const { body } = await get('/api/health');
+  assert.deepEqual(body.worker.heartbeat.failed_phases, ['nguonc-head', 'image-prewarm']);
+  assert.ok(!('stopped_at' in body.worker.heartbeat));
+  await ctx.kit.writeHeartbeat(ctx.stack.redisUrl, { status: 'ok' });
+  assert.deepEqual((await get('/api/health')).body.worker.heartbeat.failed_phases, []);
+});
+
 dbTest('/api/metrics: 401 without or with a wrong token, 200 with the right one, always no-store', async () => {
   const none = await get('/api/metrics');
   assert.equal(none.status, 401);

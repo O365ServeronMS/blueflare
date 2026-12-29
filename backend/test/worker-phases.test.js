@@ -266,6 +266,17 @@ test('invalidation #2: slugs whose change only the detail page shows leave home 
   assert.deepEqual([failing.stats, failing.done], [{ error: 'down' }, ['enrichment']]);
 });
 
+test('invalidation: what could not be done is a failure of the phase, and the slugs count as sent all the same', async () => {
+  const ctx = context({ 'kkphim-head': ['h'], 'tmdb-credits': ['c'], 'review-summaries': ['a'] });
+  const { phase } = build({ invalidate: async (slugs, { detailOnly } = {}) => (detailOnly ? 'frontend revalidation: all 3 items failed' : 'rebuild: pg down') });
+  const failure = async (name) => phaseFailure((await phase(name).run(ctx)).stats);
+  assert.equal(await failure('invalidate-catalog'), 'rebuild: pg down');
+  assert.equal(await failure('invalidate-enrichment'), 'rebuild: pg down; frontend revalidation: all 3 items failed');
+  assert.deepEqual([...ctx.invalidated], ['catalog', 'enrichment', 'detail']);
+  // Without a change nothing was asked of the frontend: no failure, and no word that it works again (alerts.js).
+  assert.deepEqual((await phase('invalidate-catalog').run(context())).stats, { invalidated: 0, checked: 0 });
+});
+
 test('the default intervals fit the cycle: both backfills run in every one, the hero refreshes every hour', async () => {
   const { config } = await import('../src/config.js');
   let at = 1e12;

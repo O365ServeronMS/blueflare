@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { aiLoopEnabled, runTmdbMatchAiLoop, tmdbMatchAiTick } from '../src/tmdbMatchAiLoop.js';
-import { AiError } from '../src/ai/index.js';
+import { AiError, createAi } from '../src/ai/index.js';
+import { createQuotaLedger } from '../src/aiQuotaLedger.js';
+import { createAlerts } from '../src/alerts.js';
 
 const blockedFor = (message, retryAfterMs) => new AiError(message, { kind: 'unavailable', retryAfterMs });
 
@@ -144,4 +146,103 @@ test('loop: SIGTERM semantics - an aborted signal stops it at once, and mid-tick
   mid.deps.list = async (args) => { const rows = await baseList(args); ctrl.abort(); return rows; }; // SIGTERM arrives while listing
   await runTmdbMatchAiLoop({ ...mid.deps, signal: ctrl.signal, sleep: async () => {} });
   assert.equal(mid.calls.length, 1, 'no second sweep after the stop request');
+});
+
+/** `turns` turns of the loop with the real AI module and the real alerts on one virtual clock; `reply(n)` answers the n-th model call. */
+async function listen({ turns, reply, env = {}, tmdb = client(), films = Infinity, config = {} }) {
+  let clock = Date.UTC(2026, 11, 24, 1);
+  const now = () => clock;
+  const wait = async (ms) => { clock += ms; };
+  const quiet = () => {};
+  const heard = [];
+  const sent = [];
+  let calls = 0;
+  let listed = 0;
+  const ai = createAi({
+    env: { NINEROUTER_BASE_URL: 'http://9router.invalid/v1', NINEROUTER_API_KEY: 'k', ...env },
+    ledger: createQuotaLedger({ now, warn: quiet }), now, sleep: wait, warn: quiet,
+    transport: async () => reply(calls += 1)
+  });
+  const alerts = createAlerts({ send: async (text) => { sent.push(text); }, load: async () => null, save: async () => {}, orchestrator: 'internal', now, logger: { warn: quiet, error: quiet } });
+  const ctrl = new AbortController();
+  let turn = 0;
+  await runTmdbMatchAiLoop({
+    config: settings(config), ai, client: tmdb, state: {}, now, log: quiet, warn: quiet, record: async () => {}, signal: ctrl.signal,
+    list: async ({ limit }) => Array.from({ length: Math.min(limit, 2, films - listed) }, () => movie(listed += 1)),
+    onTurn: (error) => { heard.push(error ? 'failed' : 'worked'); alerts.loopTurn('tmdb-ai-match', 'Vòng AI ghép TMDB', error); },
+    sleep: async (ms) => { await alerts.flush(); await wait(ms); if ((turn += 1) >= turns) ctrl.abort(); }
+  });
+  return { heard, sent, calls };
+}
+const http = (status, body = {}) => new Response(JSON.stringify(body), { status });
+const answered = (content, usage) => http(200, { choices: [{ message: { content }, finish_reason: 'stop' }], ...(usage && { usage }) });
+const ranked = JSON.stringify({ results: ['m0', 'm1'].map((id) => ({ id, chosenId: 'none', confidence: 0.9, reasons: [] })) });
+
+test('alerts: a turn in which nothing worked because of the model or TMDB is heard; Telegram speaks at the third', async () => {
+  const refuses = () => { throw new TypeError('fetch failed'); };
+  for (const [label, options, detail] of [
+    ['9router is down', { reply: refuses, turns: 5 }, /network error/],
+    ['9router answers 500', { reply: () => http(500), turns: 4 }, /http 500/],
+    ['the key is rejected', { reply: () => http(401), turns: 12 }, /http 401/],
+    ['no answer is JSON', { reply: () => answered('xin lỗi'), turns: 3 }, /2 of 2 films failed/],
+    ['TMDB is down', { reply: () => assert.fail('no model call'), tmdb: { get: async () => { throw new Error('TMDB HTTP 500'); } }, turns: 3 }, /100 of 100 films failed/]
+  ]) {
+    const { heard, sent } = await listen(options);
+    assert.deepEqual([...new Set(heard)], ['failed'], label);
+    assert.ok(heard.length >= 3, label + ': heard ' + heard.length);
+    assert.equal(sent.length, 1, label);
+    assert.match(sent[0], /⚠️ Vòng AI ghép TMDB lỗi 3 lượt liền/, label);
+    assert.match(sent[0], detail, label);
+  }
+  const back = await listen({ reply: (call) => (call <= 3 ? refuses() : answered(ranked)), turns: 6 });
+  assert.deepEqual(back.heard.slice(0, 4), ['failed', 'failed', 'failed', 'worked']);
+  assert.match(back.sent[1], /✅ Vòng AI ghép TMDB/);
+});
+
+test('alerts: a used-up quota, an empty backlog and a loop that is off say nothing, neither good nor bad', async () => {
+  const daily = () => http(429, { error: { message: 'Rate limit exceeded: free-models-per-day' } });
+  assert.deepEqual(await listen({ reply: daily, turns: 8 }), { heard: [], sent: [], calls: 1 });
+  // 9router answers its own 503 while every ChatGPT account waits for its limit; the 429 stays between the two of them.
+  const locked = () => http(503, { error: { message: '[codex/gpt-5] The usage limit has been reached (reset after 4h 12m)' } });
+  const waits = await listen({ reply: locked, turns: 8 });
+  assert.deepEqual([waits.heard, waits.sent], [[], []]);
+  assert.ok(waits.calls > 1);
+  // The cap of the role: one answer uses it up, the turns after it wait for the next UTC day.
+  const capped = await listen({ reply: () => answered(ranked, { prompt_tokens: 10, completion_tokens: 500 }), env: { AI_PAID_DAILY_OUTPUT_TOKENS_MATCH: '100' }, turns: 8 });
+  assert.deepEqual(capped, { heard: ['worked'], sent: [], calls: 1 });
+  assert.deepEqual((await listen({ reply: daily, films: 0, turns: 4 })).heard, []);
+  assert.deepEqual((await listen({ reply: daily, config: { tmdbMatchAiMode: 'off' }, turns: 4 })).heard, []);
+  // Failed films leave the listing for hours: the idle turns between two failures must not hide the second.
+  const idle = await listen({ reply: () => http(400, { error: { message: 'boom' } }), films: 2, turns: 5 });
+  assert.deepEqual(idle.heard, ['failed']);
+});
+
+test('alerts: a turn that a stop cuts off says nothing', async () => {
+  const heard = [];
+  const ctrl = new AbortController();
+  await runTmdbMatchAiLoop({
+    ...harness({ lists: { priority: [movie(1)] } }).deps, signal: ctrl.signal, sleep: async () => {},
+    client: { get: async () => { ctrl.abort(); throw new Error('TMDB HTTP 500'); } }, onTurn: (error) => { heard.push(error?.message ?? 'worked'); }
+  });
+  assert.deepEqual(heard, []);
+});
+
+test('alerts: a turn that threw is over with the next one that lists films, also when there is nothing to do', async () => {
+  const heard = [];
+  const ctrl = new AbortController();
+  let turn = 0;
+  await runTmdbMatchAiLoop({
+    ...harness().deps, signal: ctrl.signal, onTurn: (error) => { heard.push(error?.message ?? 'worked'); },
+    list: async () => { if (turn === 1 || turn === 3) throw new Error('pg away'); return []; },
+    sleep: async () => { if ((turn += 1) >= 6) ctrl.abort(); }
+  });
+  assert.deepEqual(heard, ['pg away', 'worked', 'pg away', 'worked'], 'and the idle turns around them say nothing');
+});
+
+test('alerts: one film that works makes the turn a good one', async () => {
+  const good = client();
+  const tmdb = { get: async (path, ...rest) => { if (path.includes('Hỏng')) throw new Error('TMDB HTTP 500'); return good.get(path, ...rest); } };
+  const h = harness({ lists: { priority: [movie(1), { ...movie(2), title: 'Hỏng', original_title: 'Hỏng' }] } });
+  const tick = await tmdbMatchAiTick({ ...h.deps, client: { get: (path, ...rest) => tmdb.get(decodeURIComponent(path), ...rest) } });
+  assert.deepEqual([tick.status, tick.checked, tick.errors, tick.failure], ['worked', 2, 1, null]);
 });

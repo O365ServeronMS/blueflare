@@ -91,7 +91,7 @@ Repo `/home/ubuntu/blueflare`; stack `/opt/stacks/blueflare`, filled only by
 - `backend/.env.example` is the only env catalogue; its header says which keys the stack `.env` must
   define. A new key is live only when the code has no safe default; a secret only a non-default mode
   needs stays commented. `frontend`/`backup`/`n8n` see only the keys under their `environment:` in
-  `infra/compose.yml`. Never print the stack `.env`.
+  `infra/compose.yml`; `api`/`worker` see all but `BACKUP_S3_*`. Never print the stack `.env`.
 
 ## Verification
 

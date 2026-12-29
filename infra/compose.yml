@@ -1,5 +1,14 @@
 name: blueflare
 
+# The api and the worker load the whole .env, but these keys can delete the offsite backups: only `backup` gets them.
+x-no-backup-keys: &no-backup-keys
+  BACKUP_S3_ENDPOINT: ""
+  BACKUP_S3_REGION: ""
+  BACKUP_S3_BUCKET: ""
+  BACKUP_S3_PREFIX: ""
+  BACKUP_S3_ACCESS_KEY_ID: ""
+  BACKUP_S3_SECRET_ACCESS_KEY: ""
+
 services:
   postgres:
     container_name: blueflare-postgres
@@ -109,6 +118,7 @@ services:
     cpus: 3.0
     env_file: ${BLUEFLARE_ENV_FILE:-.env}
     environment:
+      <<: *no-backup-keys
       # Built from POSTGRES_* so the password lives in one key (it must be URL-safe,
       # e.g. `openssl rand -hex`). DATABASE_URL in the stack .env still wins.
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-blueflare}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-blueflare}}
@@ -200,6 +210,7 @@ services:
     command: ["node", "src/worker.js"]
     env_file: ${BLUEFLARE_ENV_FILE:-.env}
     environment:
+      <<: *no-backup-keys
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-blueflare}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-blueflare}}
       REDIS_URL: ${REDIS_URL:-redis://valkey:6379}
       NODE_OPTIONS: --max-old-space-size=384

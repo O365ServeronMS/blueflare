@@ -22,7 +22,7 @@ agent runs it and reports only failures.
 | `coverage` | [ratchet](#coverage-ratchet) on `backend` and `frontend` | always (skips a side with no fresh summary) |
 | `compose` | `docker compose … -f infra/compose.yml config --quiet` with `backend/.env.example` | `infra/` or `.env.example` changed |
 | `shell` | `bash -n` on `scripts/`, `scripts/lib/`, `infra/scripts/`, `infra/backup/` | a shell script changed |
-| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, deploy, rollback and automatic deploy (the real scripts with fake docker, curl and gh: `scripts/lib/deploy-sandbox.mjs`), rollback rev helpers, n8n import on deploy/rollback, `apply-env.sh` and `sync-stack.sh` (fake docker), what `backup.sh` prunes, n8n workflow = phase list, who gets the backup keys (`compose.yml` as docker renders it), the steps of `deploy.yml` and `watch.yml`, when `prod-check.mjs` calls a kept 404 a failure, verify summary, coverage ratchet | `scripts/`, `infra/scripts/`, `infra/backup/`, `.github/workflows/`, the n8n workflows, `compose.yml`, `.env.example` or `workerPhases.js` changed |
+| `scripts` | `node --test scripts/*.test.mjs`: deploy CI gate, deploy, rollback and automatic deploy (the real scripts with fake docker, curl and gh: `scripts/lib/deploy-sandbox.mjs`), rollback rev helpers, n8n import on deploy/rollback, `apply-env.sh` and `sync-stack.sh` (fake docker), what `backup.sh` prunes, n8n workflow = phase list, who gets the backup keys (`compose.yml` as docker renders it), the steps of `deploy.yml`, when `prod-check.mjs` calls a kept 404 a failure, verify summary, coverage ratchet | `scripts/`, `infra/scripts/`, `infra/backup/`, `.github/workflows/`, the n8n workflows, `compose.yml`, `.env.example` or `workerPhases.js` changed |
 | `env-keys` / `env-stray` | live `.env.example` keys exist in the stack `.env` / warning for undocumented stack keys | `.env.example` changed / always; not `--ci` |
 | `docs` | warning: broken links/anchors, CLAUDE.md over budget, doc missing from the map | a `.md` changed |
 | `worker-cycle` / `cycle-cov` / `e2e` | real `worker.js` against fake providers, under c8 / ratchet on `worker-cycle` / `scripts/e2e.sh` | `--full`/`--full-only`, CI |
@@ -150,8 +150,7 @@ Docker for the throwaway services and the Playwright container.
   (`scripts/lib/pull-image.sh`, `backend/testkit/stack.js`).
 - Rules: no secrets, no `pull_request_target`, no self-hosted runner (a fork's pull request would run code
   on the production host), `permissions: contents: read`, checkout with `persist-credentials: false`.
-  `deploy.yml` checks nothing out, uses no action and has only `statuses: read` and `issues: write`;
-  `watch.yml` ([what it looks at](backend/OBSERVABILITY.md#alerts)) has no right at all.
+  `deploy.yml` checks nothing out, uses no action and has only `statuses: read` and `issues: write`.
   GitHub-owned actions stay on their major tag; any other action is pinned to a full commit SHA with a
   version comment.
 - Security scanning is set in the repository settings, not a workflow: CodeQL default setup (JS/TS,

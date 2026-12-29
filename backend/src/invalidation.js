@@ -31,6 +31,15 @@ export function invalidationKeys(changedSlugs, settings) {
   return [...pageInvalidationKeys(settings), ...slugInvalidationKeys(changedSlugs)];
 }
 
+/**
+ * Tells whether an invalidation can drop a key by name, from the same builders as above. Search, cards, person and
+ * the list pages past `depth` cannot be named: they only age out, so cache.js keeps their expired answer briefly.
+ */
+export function createNamedKeyTest(settings) {
+  const pages = new Set(pageInvalidationKeys(settings));
+  return (key) => pages.has(key) || key.startsWith('movie:') || key.startsWith('recommendations:');
+}
+
 /** Next render tags for the same set. */
 export function invalidationTags(changedSlugs, { listTypes, depth }) {
   const tags = ['home', 'list'];

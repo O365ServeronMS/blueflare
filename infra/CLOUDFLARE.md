@@ -46,12 +46,14 @@ video traffic into a hit rate.
 
 ## API routes at the edge
 
-All on `img.bluesia.net`. `<stale>` is `responseCacheStaleSeconds` of the API.
+All on `img.bluesia.net`. `<stale>` is `responseCacheStaleSeconds` of the API, `<swr>` the
+key's own stale window (`staleSecondsFor` in `cache.js`: 300 for search, cards, person and list pages past
+`INVALIDATE_PAGE_DEPTH`, else `<stale>`).
 
 | Route | Edge behaviour | Origin header |
 | --- | --- | --- |
 | `/api/auth/*`, `/api/me/*` | never cached; Caddy answers 404 on the img host, so they are reachable only through the Next proxy on `phim.bluesia.net` (`no-store` there) | `no-store` |
-| `GET /api/cards?slugs=` | public, cacheable; Valkey TTL 60 s, key = sorted slug list only | 200: `public, max-age=60, stale-while-revalidate=<stale>, stale-if-error=<stale>` + `x-blueflare-cache` |
+| `GET /api/cards?slugs=` | public, cacheable; Valkey TTL 60 s, key = sorted slug list only | 200: `public, max-age=60, stale-while-revalidate=<swr>, stale-if-error=<stale>` + `x-blueflare-cache` |
 | `GET /api/person/:slug` | public, cacheable; Valkey TTL 1 h | 200: same as above; unknown slug 404: `public, max-age=30, stale-while-revalidate=60` |
 | `GET /api/movie/:slug`, `/api/recommendations/:slug`, `/api/home-data`, `/api/list`, `/api/search` | public from the origin's point of view; whether Cloudflare stores them depends on the cache rule (next section) | 200: same as above; `/api/movie/:slug` 404: `public, max-age=30, stale-while-revalidate=60` |
 | `/api/health`, `/api/metrics`, `/healthz` | do not cache | `no-store` |

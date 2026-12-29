@@ -12,6 +12,8 @@ export const httpEnabled = Boolean(TEST_DB && TEST_REDIS && /test/i.test(new URL
 // default RESPONSE_CACHE_STALE_SECONDS (86400), which the spawned API does not override.
 export const STALE_SECONDS = 86400;
 export const CACHE_200 = 'public, max-age=60, stale-while-revalidate=' + STALE_SECONDS + ', stale-if-error=' + STALE_SECONDS;
+/** Answers no invalidation can drop by name (invalidation.js) are served stale for 5 minutes at most. */
+export const CACHE_200_UNNAMED = 'public, max-age=60, stale-while-revalidate=300, stale-if-error=' + STALE_SECONDS;
 export const CACHE_404 = 'public, max-age=30, stale-while-revalidate=60';
 export const JSON_TYPE = 'application/json; charset=utf-8';
 /** getOrBuild cache statuses (cache.js): a miss builds from Postgres, a repeat is a Valkey hit. */
@@ -101,14 +103,21 @@ export async function call(baseUrl, path, { method = 'GET', headers = {}, body, 
   const text = buffer.toString('utf8');
   let parsed = null;
   if ((response.headers.get('content-type') || '').includes('application/json') && text) parsed = JSON.parse(text);
-  return { status: response.status, headers: response.headers, text, buffer, body: parsed };
+  return { path, status: response.status, headers: response.headers, text, buffer, body: parsed };
+}
+
+/** Search, cards, person and list pages past INVALIDATE_PAGE_DEPTH (3) have no key an invalidation names. */
+function cacheControlFor(path) {
+  const { pathname, searchParams } = new URL(path, 'http://api.test');
+  const unnamed = /^\/api\/(search|cards|person)(\/|$)/.test(pathname) || (pathname === '/api/list' && Number(searchParams.get('page')) > 3);
+  return unnamed ? CACHE_200_UNNAMED : CACHE_200;
 }
 
 /** A cacheable catalog 200: JSON, the public cache-control and an x-blueflare-cache status. */
 export function assertCatalog200(result, cacheStatus) {
   assert.equal(result.status, 200, result.text.slice(0, 300));
   assert.equal(result.headers.get('content-type'), JSON_TYPE);
-  assert.equal(result.headers.get('cache-control'), CACHE_200);
+  assert.equal(result.headers.get('cache-control'), cacheControlFor(result.path), result.path);
   assert.equal(result.headers.get('x-content-type-options'), 'nosniff');
   if (cacheStatus) assert.equal(result.headers.get('x-blueflare-cache'), cacheStatus);
   else assert.ok(result.headers.get('x-blueflare-cache'), 'x-blueflare-cache present');

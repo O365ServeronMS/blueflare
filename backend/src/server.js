@@ -6,7 +6,8 @@ import {
   closeCache,
   getOrBuild,
   readWorkerHeartbeat,
-  redisHealth
+  redisHealth,
+  staleSecondsFor
 } from './cache.js';
 import { settleWithin } from './concurrency.js';
 import { config } from './config.js';
@@ -121,14 +122,17 @@ function json(response, request, status, payload, headers = {}) {
   response.end(body);
 }
 
+/** Headers of a cached 200: downstream caches may serve an expired copy as long as Valkey does for this key. */
+const cachedHeaders = (key, cacheStatus) => ({
+  'cache-control': 'public, max-age=60, stale-while-revalidate=' + staleSecondsFor(key) +
+    ', stale-if-error=' + config.responseCacheStaleSeconds,
+  'x-blueflare-cache': cacheStatus
+});
+
 async function cachedJson(request, response, key, builder, ttl) {
   const result = await getOrBuild(key, builder, { ttl });
   observeCache(result.cacheStatus);
-  json(response, request, 200, result.data, {
-    'cache-control': 'public, max-age=60, stale-while-revalidate=' +
-      config.responseCacheStaleSeconds + ', stale-if-error=' + config.responseCacheStaleSeconds,
-    'x-blueflare-cache': result.cacheStatus
-  });
+  json(response, request, 200, result.data, cachedHeaders(key, result.cacheStatus));
 }
 
 
@@ -252,7 +256,7 @@ async function route(request, response) {
       json(response, request, 400, { error: parsed.error }, { 'cache-control': 'no-store' });
       return;
     }
-    // Worker invalidates by exact key and cannot enumerate these, so keep the TTL short.
+    // Worker invalidates by exact key and cannot enumerate these, so keep the TTL short; cache.js shortens the stale window.
     await cachedJson(request, response, cardsCacheKey(parsed.slugs), () => buildCards(parsed.slugs), 60);
     return;
   }
@@ -274,11 +278,8 @@ async function route(request, response) {
   if (movieMatch) {
     const slug = decodedSlug(movieMatch[1]);
     if (slug === null) return slugNotFound(request, response, 'Movie not found');
-    const result = await getOrBuild(
-      'movie:' + slug,
-      () => buildMovie(slug),
-      { ttl: 300 }
-    );
+    const key = 'movie:' + slug;
+    const result = await getOrBuild(key, () => buildMovie(slug), { ttl: 300 });
     observeCache(result.cacheStatus);
     if (!result.data) {
       json(response, request, 404, { error: 'Movie not found' }, {
@@ -286,10 +287,7 @@ async function route(request, response) {
       });
       return;
     }
-    json(response, request, 200, result.data, {
-      'cache-control': 'public, max-age=60, stale-while-revalidate=' + config.responseCacheStaleSeconds + ', stale-if-error=' + config.responseCacheStaleSeconds,
-      'x-blueflare-cache': result.cacheStatus
-    });
+    json(response, request, 200, result.data, cachedHeaders(key, result.cacheStatus));
     return;
   }
 
@@ -300,11 +298,8 @@ async function route(request, response) {
     const slug = normalizeKeyPart(decoded, 160);
     const role = normalizeCreditRole(url.searchParams.get('role'));
     const currentPage = page(url.searchParams.get('page'));
-    const result = await getOrBuild(
-      'person:' + slug + ':' + role + ':' + currentPage,
-      () => buildPerson(slug, currentPage, role),
-      { ttl: 3600 }
-    );
+    const key = 'person:' + slug + ':' + role + ':' + currentPage;
+    const result = await getOrBuild(key, () => buildPerson(slug, currentPage, role), { ttl: 3600 });
     observeCache(result.cacheStatus);
     if (!result.data) {
       json(response, request, 404, { error: 'Person not found' }, {
@@ -312,10 +307,7 @@ async function route(request, response) {
       });
       return;
     }
-    json(response, request, 200, result.data, {
-      'cache-control': 'public, max-age=60, stale-while-revalidate=' + config.responseCacheStaleSeconds + ', stale-if-error=' + config.responseCacheStaleSeconds,
-      'x-blueflare-cache': result.cacheStatus
-    });
+    json(response, request, 200, result.data, cachedHeaders(key, result.cacheStatus));
     return;
   }
 

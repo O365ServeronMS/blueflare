@@ -33,8 +33,10 @@ Valkey stay private to the Compose network.
 
 ## Cache
 
-- The API answers a fresh Valkey entry without PostgreSQL work (`cache.js`, `getOrBuild`); a stale
-  entry is served for `RESPONSE_CACHE_STALE_SECONDS` when a refresh fails. A sync precomputes home data
+- The API answers a fresh Valkey entry without PostgreSQL work (`cache.js`, `getOrBuild`). An expired
+  entry is served at once while it is rebuilt: for `RESPONSE_CACHE_STALE_SECONDS` when an invalidation can
+  drop its key by name (home, the first list pages, movie, recommendations), for 5 minutes at most otherwise
+  (search, cards, person, deeper list pages; `staleSecondsFor`). A sync precomputes home data
   and invalidates exactly the changed keys and Next render tags ([SYNC.md](SYNC.md#invalidation)).
 - Valkey is disposable. While it is unreachable the API builds from PostgreSQL without waiting (the
   first connection after boot waits at most 1 s; commands reject instead of queueing) and

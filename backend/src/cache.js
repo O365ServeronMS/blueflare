@@ -2,6 +2,7 @@ import { createClient } from 'redis';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { config } from './config.js';
+import { createNamedKeyTest } from './invalidation.js';
 import {
   createWorkerHeartbeat,
   parseWorkerHeartbeat,
@@ -17,6 +18,15 @@ const inFlight = new Map();
 const FIRST_CONNECT_WAIT_MS = 1000;
 const CLOSE_WAIT_MS = 2000;
 const VERSION_RETRY_MS = 250;
+
+// How long an expired answer may still be served while it is rebuilt, for keys no invalidation can drop.
+const UNNAMED_STALE_SECONDS = 300;
+const canInvalidate = createNamedKeyTest({ listTypes: config.invalidateListTypes, depth: config.invalidatePageDepth });
+
+/** The stale window of a response key: the long one only when a change drops the key by name (invalidation.js). */
+export function staleSecondsFor(key) {
+  return canInvalidate(key) ? config.responseCacheStaleSeconds : Math.min(UNNAMED_STALE_SECONDS, config.responseCacheStaleSeconds);
+}
 
 class ValkeyUnavailable extends Error {}
 
@@ -189,7 +199,7 @@ function refreshInBackground(versionedKey, builder, ttl, staleTtl, cached) {
 
 export async function getOrBuild(key, builder, options = {}) {
   const ttl = options.ttl || config.responseCacheTtlSeconds;
-  const staleTtl = options.staleTtl || config.responseCacheStaleSeconds;
+  const staleTtl = options.staleTtl || staleSecondsFor(key);
   const version = options.version || await cacheVersion();
   const versionedKey = 'response:v' + version + ':' + key;
   const cached = await readCached(versionedKey);

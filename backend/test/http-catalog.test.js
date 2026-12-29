@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import {
   CACHE_200,
+  CACHE_200_UNNAMED,
   HIT,
   JSON_TYPE,
   MISS,
@@ -297,7 +298,24 @@ dbTest('/api/search: empty, 500-char and SQL-meta keywords never 5xx and match l
   assert.ok(slugs(doubleQuote.body).includes('seed-le-quotes'));
 });
 
-dbTest('catalog 200s are public with the documented stale windows', async () => {
-  const result = await get('/api/list?type=phim-le');
-  assert.equal(result.headers.get('cache-control'), CACHE_200);
+dbTest('stale windows: a day for the keys an invalidation drops by name, five minutes for all others', async () => {
+  const redis = await ctx.kit.redisClient(ctx.stack.redisUrl);
+  const actor = SEED.prolificActor.slug;
+  const long = [['/api/home-data', 'home', 300], ['/api/list?type=phim-le&page=3', 'list:phim-le:3', 300],
+    ['/api/movie/seed-le-001', 'movie:seed-le-001', 300], ['/api/recommendations/seed-le-001', 'recommendations:seed-le-001', 3600]];
+  const short = [['/api/search?keyword=cua%20so%20cu', 'search:cua so cu:1', 60], ['/api/cards?slugs=seed-le-001', null, 60],
+    ['/api/person/' + actor, 'person:' + actor + ':all:1', 3600], ['/api/list?type=phim-le&page=4', 'list:phim-le:4', 300]];
+  try {
+    for (const [cases, stale, header] of [[long, 86400, CACHE_200], [short, 300, CACHE_200_UNNAMED]]) {
+      for (const [path, key, fresh] of cases) {
+        const result = await get(path);
+        assert.equal(result.headers.get('cache-control'), header, path);
+        const stored = key ? 'response:v1:' + key : (await redis.keys('response:v1:cards:*'))[0];
+        const ttl = await redis.ttl(stored);
+        assert.ok(ttl > fresh + stale - 120 && ttl <= fresh + stale, path + ' (' + stored + ') expires after ' + ttl + ' s');
+      }
+    }
+  } finally {
+    await redis.close();
+  }
 });

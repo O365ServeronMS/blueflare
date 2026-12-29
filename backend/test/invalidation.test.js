@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createInvalidator,
+  createNamedKeyTest,
   invalidationKeys,
   invalidationTags,
   pageInvalidationKeys,
   slugInvalidationKeys,
   warmCatalogPayloads
 } from '../src/invalidation.js';
+import { listCacheKey } from '../src/ratingSort.js';
 
 // src/invalidation.js with every collaborator injected: the order per-movie keys -> snapshot ->
 // page keys -> rebuild -> revalidate, and that a failing step never skips the ones after it.
@@ -52,6 +54,12 @@ test('invalidateForSlugs: movie keys, snapshot, page keys, rebuild, revalidate; 
   const none = harness();
   await none.invalidate([]);
   assert.deepEqual(none.calls.map(([step]) => step), ['snapshot', 'keys', 'warm', 'revalidate'], 'no per-movie drop for an empty set');
+});
+
+test('createNamedKeyTest: exactly the keys an invalidation can drop; whatever it cannot name is not', () => {
+  const named = createNamedKeyTest(SETTINGS);
+  for (const key of invalidationKeys(['phim-a'], SETTINGS)) assert.equal(named(key), true, key);
+  for (const key of ['search:phim-a:1', 'cards:phim-a', 'person:a:all:1', listCacheKey('phim-le', 4, 'new'), 'new-route:x']) assert.equal(named(key), false, key);
 });
 
 test('invalidateForSlugs detailOnly: the movie key and tag of each slug, nothing of home, the lists or the snapshot', async () => {

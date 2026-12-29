@@ -10,8 +10,10 @@ No Cloudflare token is stored on the VPS.
 
 ## Cache boundaries
 
-- `/_next/static/*`: immutable, fingerprinted assets; use the scoped cache rule
-  in `infra/cloudflare/cloudflare-frontend-static-rule.json` (one year).
+- `/_next/static/*`: fingerprinted assets, `public, max-age=31536000, immutable` from the origin. No cache rule: Cloudflare
+  caches these file types by default and the zone honours the origin's TTL (checked 2026-12-29). Do not add a rule with a TTL
+  of its own: it would also hold a 404 for a year, `no-store` or not. A visitor between two versions does ask for files that
+  are not there any more, and most file names come back with a later build.
 - Public HTML (`/`, `/list/*`, `/movie/*`, `/person/*`): the origin decides. `next.config.ts` sends
   `public, max-age=0, s-maxage=60, stale-while-revalidate=300, stale-if-error=3600, no-transform` (60 s
   fresh at the edge, stale while revalidating up to 5 min, up to 1 h if the origin errors; the browser
@@ -32,9 +34,14 @@ No Cloudflare token is stored on the VPS.
     `scripts/deploy.sh`/`rollback.sh` print an `ACTION (by hand)` line and the operator purges hostname
     `phim.bluesia.net` in the dashboard (Caching > Configuration > Purge Cache > Custom Purge). Skipped,
     the edge converges within the 60 s TTL; that is what an automatic deploy relies on (its line is only in the log).
+    That holds as long as the edge keeps no 404 of a static file. Every [production
+    check](../backend/OPERATIONS.md#production-check) looks at that with names nobody has asked for before, so it does
+    not see a 404 stored earlier: after a change to how long Cloudflare keeps the files or images, purge
+    `phim.bluesia.net` and `img.bluesia.net` once.
 - `/i/m/*` and `/i/d/*`: owned by `img.bluesia.net`, path-only and keyed by
-  `image_assets.id` (`/i/{m,d}/<image_assets.id>.webp`); retain its origin TTL and
-  shared two-variant cache contract (rule: `infra/cloudflare/cloudflare-image-cache-rule.json`).
+  `image_assets.id` (`/i/{m,d}/<image_assets.id>.webp`); the origin's year for an image and the
+  shared two-variant cache contract. No cache rule either, for the same reason. A 404 carries no
+  `Cache-Control`: Cloudflare then keeps it 3 minutes.
 - API JSON: cache according to Blueflare response headers and Valkey state; do
   not cache health or internal revalidation requests.
 - Account routes (`/api/auth/*`, `/api/me/*`) are excluded: 404 on the img host, `no-store` on the phim
@@ -62,17 +69,15 @@ key's own stale window (`staleSecondsFor` in `cache.js`: 300 for search, cards, 
 
 | File | Matches | TTL |
 | --- | --- | --- |
-| `infra/cloudflare/cloudflare-frontend-static-rule.json` | `phim.bluesia.net` `/_next/static/*` | edge and browser one year |
-| `infra/cloudflare/cloudflare-image-cache-rule.json` | `img.bluesia.net` `/i/*` (GET/HEAD) | edge and browser one year (the rule's `ref` is still `blueflare_signed_images`, a leftover name) |
 | `infra/cloudflare/cloudflare-cache-rule.json` | `img.bluesia.net` catalog API allowlist: `/api/home-data`, `/api/list`, `/api/movie/*`, `/api/recommendations/*` | edge 5 min, browser 60 s (overrides origin) |
 | `infra/cloudflare/cloudflare-html-cache-rule.json` | `phim.bluesia.net` `/`, `/list/*`, `/movie/*`, `/person/*` (GET/HEAD), excluding `_rsc` and requests with `RSC`/`Next-Router-Prefetch`/`Next-Router-Segment-Prefetch` headers (Cloudflare ignores `Vary`) | respects origin (`s-maxage=60`, SWR 300, stale-if-error 3600, browser revalidates) |
 | `infra/cloudflare/cloudflare-auth-ratelimit-rule.json` | `/api/auth/*` rate limit (see below) | n/a |
 
 `cloudflare-cache-rule.json` does not list `/api/person/:slug`, `/api/cards`, `/api/search` or
 `/api/health`, so those are cached only by
-Valkey and the browser, not at the edge. Neither image nor API rule applies to video/embed URLs.
+Valkey and the browser, not at the edge. The API rule does not apply to video/embed URLs.
 
-The four cache rules are applied with `scripts/cf-apply-cache-rules.sh [--dry-run]` and a temporary
+The two cache rules are applied with `scripts/cf-apply-cache-rules.sh [--dry-run]` and a temporary
 write token the user supplies in `CF_API_TOKEN` and revokes afterwards (never stored); the
 rate-limit rule is applied by hand. A changed JSON file takes effect only after it is applied:
 a deploy, automatic or not, only copies it to the stack.

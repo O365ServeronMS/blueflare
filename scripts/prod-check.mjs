@@ -12,6 +12,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -107,6 +108,15 @@ check('images', 'ảnh', async () => {
   const urls = ['m', 'd'].map((kind) => html.match(new RegExp(`/i/${kind}/[0-9a-f-]{36}\\.webp`))?.[0]);
   must(urls.every(Boolean), 'home shows no image of one variant');
   for (const url of urls) { const r = await ask('img', url); must(r.status === 200 && r.headers['content-type'] === 'image/webp', `${url} -> ${r.status} ${r.headers['content-type']}`); }
+});
+// A visitor between two versions asks for files that are gone; a 404 that is kept hides the file when it comes back.
+check('gone', 'hạn lưu 404 trên Cloudflare', async () => {
+  const id = randomUUID();
+  for (const [target, url] of [['phim', `/_next/static/chunks/${id}.js`], ['img', `/i/m/${id}.webp`]]) {
+    const r = await ask(target, url);
+    const kept = r.headers['cache-control'] ?? '';
+    must(r.status === 404 && !(Number(kept.match(/max-age=(\d+)/)?.[1]) > 60), `${target}${url} -> ${r.status} ${kept}`);
+  }
 });
 check('health', 'API health', async () => { const h = await json('/api/health'); must(h.status === 'ok', `status ${h.status}`); });
 check('home-data', 'API trang chủ', async () => { const d = await json('/api/home-data'); for (const key of ['heroMovies', 'newMovies', 'phimLe', 'phimBo', 'hoatHinh']) must((d[key]?.items ?? d[key])?.length > 0, `${key} is empty`); });

@@ -194,8 +194,17 @@ message when it starts, one a day while it lasts, one when it is over; what was 
 | under 4 GiB free on the host disk | at once |
 | the last backup failed, none for 26 h, or backups went off after having worked (`src/opsSignals.js`) | at once; `BACKUP_ENABLED=false` is silent |
 
-Not covered: a worker that cannot start, a dead host, the site or the api being down. Those need a check from
-outside the VPS on `https://phim.bluesia.net`.
+Not covered: a worker that cannot start, a dead host, the site or the api being down. For those
+`.github/workflows/watch.yml` looks from outside the VPS every half hour: the home page past the edge cache with its
+movies, one JS file it links, and `postgres`, `valkey`, `worker` in `https://img.bluesia.net/api/health`. Three failed
+tries in about 5 minutes (longer than a deploy takes to restart things) make the run red and GitHub mails it, again
+every half hour while it lasts. Its limits:
+
+- GitHub starts scheduled runs late or drops some when it is busy, and turns the schedule off after 60 days without
+  activity in the repository (it mails that too; Actions > watch > Enable workflow).
+- The mail goes to whoever last changed the `cron` line.
+- `Cloudflare chặn máy kiểm` means that Cloudflare refused GitHub's address, not that the site is down. If it stays, turn
+  the workflow off and use an outside monitor instead.
 
 Setup: create a bot with @BotFather, send it any message, read `chat.id` from
 `https://api.telegram.org/bot<token>/getUpdates`, put both keys in the stack `.env`, `deploy/apply-env.sh`. Test:

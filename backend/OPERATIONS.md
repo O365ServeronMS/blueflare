@@ -122,7 +122,7 @@ next run of it fails. Then start images from before the migration, or it is appl
 ### Production check
 
 `scripts/prod-check.mjs` reads the live site, directly and through Cloudflare: pages, API, images, JS/CSS files,
-code errors in the logs, container restarts, what must stay refused, and four pages in a real browser. No account,
+how long Cloudflare keeps a 404 of those, code errors in the logs, container restarts, what must stay refused, and four pages in a real browser. No account,
 no write, no provider or model call. The browser part is skipped when memory is short or the Playwright image
 of `scripts/e2e.sh` is not on the host. A check fails only when it fails twice, 5 s apart, and rolls a deploy back
 only when it did not fail before it; one that did is printed as `STILL FAILING`. `deploy.sh` leaves both results

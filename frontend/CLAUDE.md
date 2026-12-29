@@ -23,7 +23,8 @@ Not obvious from the file names:
 - `lib/features.ts`: server-only runtime flags; never import it from a `"use client"` file.
 - `lib/playback.ts`: device/source ordering; keep it centralized.
 - `lib/account-proxy.ts`: same-origin proxy to the API: `bf_session`, Origin check, real client IP,
-  hardcoded `CLOUDFLARE_RANGES`.
+  hardcoded `CLOUDFLARE_RANGES`. A failed API call goes through `logFailure`, with the `route` shape only:
+  never a path, slug, id, email or error message.
 
 Tests live next to the code and must match an include glob in `vitest.config.ts`.
 

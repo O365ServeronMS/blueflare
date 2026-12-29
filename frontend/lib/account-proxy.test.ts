@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BODY_LIMIT_BYTES, clientIp, handleAuthCredentials, handleLogout, handleMe, isCloudflareAddress, resolveMePath
@@ -24,7 +25,7 @@ beforeEach(() => {
   vi.stubEnv("INTERNAL_CATALOG_URL", "http://api:3200");
   vi.stubEnv("NODE_ENV", "production");
 });
-afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 describe("origin check", () => {
   it("rejects missing and mismatched Origin on writes without calling the API", async () => {
@@ -107,6 +108,7 @@ describe("logout", () => {
   });
 
   it("clears the cookie even when the API is down or there is no cookie", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
     fetchMock.mockRejectedValue(new Error("down"));
     const res = await handleLogout(req("POST", "/api/auth/logout", { origin: ORIGIN, cookie: `bf_session=${TOKEN}` }));
     expect(res.status).toBe(204);
@@ -278,15 +280,103 @@ describe("body limit on chunked bodies", () => {
   });
 });
 
+describe("failed API calls leave a log line", () => {
+  const ID = "00000000-0000-4000-8000-000000000001";
+  const SECRETS = [TOKEN, ID, "a@b.c", "hunter2", "phim-rieng-tu", "tim-kiem", "203.0.113.9"];
+  const headers = { ...sameOrigin, cookie: `bf_session=${TOKEN}`, "x-forwarded-for": "173.245.48.5", "cf-connecting-ip": "203.0.113.9" };
+  const login = () => handleAuthCredentials(req("POST", "/api/auth/login", headers, '{"email":"a@b.c","password":"hunter2"}'), "login");
+  const me = (method: string, segments: string[], query = "") =>
+    handleMe(req(method, `/api/me/${segments.join("/")}${query}`, headers), segments);
+  // What Node's fetch throws; the message quotes the URL to prove that it is not logged.
+  const refused = () => Object.assign(new TypeError(`fetch failed: http://api:3200/api/me/favorites/phim-rieng-tu ${TOKEN}`), { cause: { code: "ECONNREFUSED" } });
+  let clock = Date.parse("2030-01-01T00:00:00Z");
+  let lines: string[];
+
+  beforeEach(() => {
+    // The throttle is module state: start each test an hour after the last one.
+    vi.useFakeTimers({ toFake: ["Date"], now: clock += 3_600_000 });
+    lines = [];
+    vi.spyOn(console, "error").mockImplementation((...args) => { lines.push(args.map(String).join(" ")); });
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("names the method, the route shape and the error code, and nothing private", async () => {
+    fetchMock.mockImplementation(async () => { throw refused(); });
+    expect((await login()).status).toBe(502);
+    expect((await handleLogout(req("POST", "/api/auth/logout", headers))).status).toBe(204);
+    for (const [method, segments, query] of [
+      ["GET", []], ["PUT", ["favorites", "phim-rieng-tu"]], ["DELETE", ["history", "phim-rieng-tu"]], ["DELETE", ["history"]],
+      ["GET", ["admin", "users"], "?q=tim-kiem"], ["DELETE", ["admin", "users", ID]], ["DELETE", ["admin", "users", ID, "sessions"]]
+    ] as [string, string[], string?][]) expect((await me(method, segments, query)).status).toBe(502);
+    expect(lines).toEqual([
+      "POST route=/api/auth/login", "POST route=/api/auth/logout", "GET route=/api/me", "PUT route=/api/me/favorites/:slug",
+      "DELETE route=/api/me/history/:slug", "DELETE route=/api/me/history", "GET route=/api/me/admin/users",
+      "DELETE route=/api/me/admin/users/:id", "DELETE route=/api/me/admin/users/:id/sessions"
+    ].map((shape) => `[account] api call failed method=${shape} code=ECONNREFUSED`));
+    for (const secret of SECRETS) expect(lines.join("\n")).not.toContain(secret);
+  });
+
+  it("names a timeout and survives a thrown value that is not an error", async () => {
+    fetchMock.mockRejectedValueOnce(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+    fetchMock.mockRejectedValueOnce(undefined);
+    expect((await me("GET", ["favorites"])).status).toBe(502);
+    expect((await me("GET", ["favorites"])).status).toBe(502);
+    expect(lines.map((line) => line.split("code=")[1])).toEqual(["TimeoutError", "unknown"]);
+  });
+
+  it("logs an answer it cannot use: no session after login, or a body that is not JSON", async () => {
+    fetchMock.mockResolvedValueOnce(json(200, { user: { email: "a@b.c" } }));
+    expect((await login()).status).toBe(502);
+    fetchMock.mockResolvedValueOnce(new Response("<html>a@b.c</html>", { status: 200 }));
+    expect((await login()).status).toBe(502);
+    fetchMock.mockResolvedValueOnce(new Response("<html>phim-rieng-tu</html>", { status: 500 }));
+    const res = await me("PUT", ["favorites", "phim-rieng-tu"]);
+    expect([res.status, await res.json()]).toEqual([500, { error: "upstream_error" }]);
+    expect(lines).toEqual([
+      "[account] api call failed method=POST route=/api/auth/login code=NO_SESSION",
+      "[account] api call failed method=POST route=/api/auth/login code=SyntaxError",
+      "[account] api call failed method=PUT route=/api/me/favorites/:slug code=NOT_JSON_500"
+    ]);
+  });
+
+  it("stays silent on answers the API meant to give", async () => {
+    fetchMock.mockResolvedValueOnce(json(401, { error: "invalid_credentials" }));
+    await login();
+    fetchMock.mockResolvedValueOnce(json(429, { error: "rate_limited" }));
+    await me("GET", ["favorites"]);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await me("PUT", ["favorites", "phim-rieng-tu"]);
+    expect(lines).toEqual([]);
+  });
+
+  it("prints one line a minute per route and code, then says how many it skipped", async () => {
+    fetchMock.mockImplementation(async () => { throw refused(); });
+    for (let i = 0; i < 50; i++) await me("PUT", ["favorites", `phim-${i}`]);
+    expect(lines).toHaveLength(1);
+    await me("DELETE", ["favorites", "phim-1"]);
+    expect(lines).toHaveLength(2);
+    vi.setSystemTime(clock + 60_000);
+    await me("PUT", ["favorites", "phim-1"]);
+    expect(lines[2]).toBe("[account] api call failed method=PUT route=/api/me/favorites/:slug code=ECONNREFUSED skipped=49");
+    vi.setSystemTime(clock + 120_000);
+    await me("PUT", ["favorites", "phim-1"]);
+    expect(lines[3]).not.toContain("skipped");
+  });
+
+  it("has no catch that drops the error", () => {
+    expect(readFileSync(new URL("./account-proxy.ts", import.meta.url), "utf8")).not.toMatch(/catch\s*\{/);
+  });
+});
+
 describe("path allow-list", () => {
   it("accepts only contract shapes", () => {
-    expect(resolveMePath([])).toEqual({ path: "/api/me", methods: ["GET"] });
+    expect(resolveMePath([])).toEqual({ path: "/api/me", route: "/api/me", methods: ["GET"] });
     expect(resolveMePath(["import"])?.methods).toEqual(["POST"]);
     expect(resolveMePath(["history", "abc"])?.methods).toEqual(["PUT", "DELETE"]);
     expect(resolveMePath(["history"])?.methods).toEqual(["GET", "DELETE"]);
     expect(resolveMePath(["progress"])).toBeNull();
     const id = "00000000-0000-4000-8000-000000000001";
-    expect(resolveMePath(["admin", "users"])).toEqual({ path: "/api/me/admin/users", methods: ["GET"] });
+    expect(resolveMePath(["admin", "users"])).toEqual({ path: "/api/me/admin/users", route: "/api/me/admin/users", methods: ["GET"] });
     expect(resolveMePath(["admin", "users", id])?.methods).toEqual(["DELETE"]);
     expect(resolveMePath(["admin", "users", id, "sessions"])?.methods).toEqual(["DELETE"]);
     for (const bad of [["admin"], ["admin", "users", "x"], ["admin", "users", id, "other"], ["admin", "other"], ["admin", "users", id, "sessions", "z"]]) {

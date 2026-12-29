@@ -137,6 +137,7 @@ violation in an upsert repeating every cycle.
 | `[api] request failed` (error) | an unhandled request error | any |
 | `[api]` or `[worker] list snapshot stale gen=… age=…s → SQL` (warn) | snapshot (or the search index from it) older than 50 min; SQL until the next build; once per `gen` | worker not completing cycles |
 | `[api] search index refresh failed: …` (warn) | the 5 s search-index poller threw | repeated |
+| `[account] api call failed method=… route=… code=… [skipped=N]` (error, in `blueflare-frontend`) | login, logout or an `/api/me` call got no usable answer (the visitor sees a 502; after a logout nothing, and the session stays valid); one line a minute per route and code in each worker, `skipped` = the ones since its last line. `code`: a network error, `TimeoutError` (10 s), `NOT_JSON_<status>`, `NO_SESSION` | any outside an `api` restart |
 | `[auth] rate-limit store unavailable, using memory counters` | Valkey down; limits per process | beyond the 5 s backoff |
 | `[backup] could not record the backup state (…)` | the backup itself is fine; `ops_state` was not written | repeated: the 26 h alert will be wrong |
 | `[backup] dump … / offsite s3://… / prune local … / prune remote …` | one backup cycle | `upload failed`: the dump is only on the VPS; the daemon logs `backup cycle failed; retrying next interval` and keeps running (only `--once` exits non-zero) |

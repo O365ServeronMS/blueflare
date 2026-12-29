@@ -171,24 +171,28 @@ function safeSlug(value: string | undefined) {
   return value;
 }
 
-/** Map /api/me/<segments> onto an allowed API path, or null when not allowed. */
+/** `route` is `path` with a placeholder for the slug or id: the only form that may be logged. */
+type Target = { path: string; route: string; methods: string[] };
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function resolveAdminPath(rest: string[]): { path: string; methods: string[] } | null {
+function resolveAdminPath(rest: string[]): Target | null {
   const [section, id, action, ...extra] = rest;
   if (section !== "users" || extra.length) return null;
-  if (id === undefined) return action === undefined ? { path: "/api/me/admin/users", methods: ["GET"] } : null;
+  const base = "/api/me/admin/users";
+  if (id === undefined) return action === undefined ? { path: base, route: base, methods: ["GET"] } : null;
   if (!UUID.test(id)) return null;
-  if (action === undefined) return { path: `/api/me/admin/users/${id}`, methods: ["DELETE"] };
-  if (action === "sessions") return { path: `/api/me/admin/users/${id}/sessions`, methods: ["DELETE"] };
+  if (action === undefined) return { path: `${base}/${id}`, route: `${base}/:id`, methods: ["DELETE"] };
+  if (action === "sessions") return { path: `${base}/${id}/sessions`, route: `${base}/:id/sessions`, methods: ["DELETE"] };
   return null;
 }
 
-export function resolveMePath(segments: string[]): { path: string; methods: string[] } | null {
+/** Map /api/me/<segments> onto an allowed API path, or null when not allowed. */
+export function resolveMePath(segments: string[]): Target | null {
   if (segments[0] === "admin") return resolveAdminPath(segments.slice(1));
   const [head, slug, ...extra] = segments;
   if (extra.length) return null;
-  if (!head) return { path: "/api/me", methods: ["GET"] };
+  if (!head) return { path: "/api/me", route: "/api/me", methods: ["GET"] };
   const encoded = slug === undefined ? "" : safeSlug(slug);
   if (slug !== undefined && !encoded) return null;
   const tail = slug === undefined ? "" : `/${encodeURIComponent(encoded)}`;
@@ -200,7 +204,32 @@ export function resolveMePath(segments: string[]): { path: string; methods: stri
   const shape = Object.prototype.hasOwnProperty.call(shapes, head) ? shapes[head] : undefined;
   const methods = shape && (slug === undefined ? shape.bare : shape.slug);
   if (!methods) return null;
-  return { path: `/api/me/${head}${tail}`, methods };
+  return { path: `/api/me/${head}${tail}`, route: `/api/me/${head}${tail && "/:slug"}`, methods };
+}
+
+// ---------------------------------------------------------------- failure log
+
+/*
+ * The browser only sees a 502 (after a logout, nothing at all) and Caddy keeps no access log, so this
+ * line is the one trace of a failed API call. It holds no path and no error message: a message can
+ * quote the URL, and with it a slug or a search.
+ */
+const LOG_EVERY_MS = 60_000;
+const logged = new Map<string, { at: number; skipped: number }>();
+
+function logFailure(method: string, route: string, code: string) {
+  const line = `[account] api call failed method=${method} route=${route} code=${code}`;
+  const last = logged.get(line);
+  const now = Date.now();
+  if (last && now - last.at < LOG_EVERY_MS) { last.skipped += 1; return; }
+  logged.set(line, { at: now, skipped: 0 });
+  console.error(last?.skipped ? `${line} skipped=${last.skipped}` : line);
+}
+
+// Node's fetch throws "fetch failed" and keeps the reason (ECONNREFUSED...) in `cause`.
+function errorCode(error: unknown) {
+  const { name, cause } = (error ?? {}) as { name?: string; cause?: { code?: unknown } };
+  return typeof cause?.code === "string" ? cause.code : name || "unknown";
 }
 
 // ---------------------------------------------------------------- upstream
@@ -232,12 +261,15 @@ function passthroughHeaders(upstream: Response) {
   return extra;
 }
 
-async function relay(upstream: Response, cookies: string[] = []) {
+async function relay(upstream: Response, method: string, route: string, cookies: string[] = []) {
   const extra = passthroughHeaders(upstream);
   if (upstream.status === 204) return jsonResponse(204, undefined, extra, cookies);
   const text = await upstream.text();
   let payload: unknown;
-  try { payload = JSON.parse(text); } catch { payload = { error: "upstream_error" }; }
+  try { payload = JSON.parse(text); } catch (_notJson) {
+    logFailure(method, route, `NOT_JSON_${upstream.status}`);
+    payload = { error: "upstream_error" };
+  }
   return jsonResponse(upstream.status, payload, extra, cookies);
 }
 
@@ -250,16 +282,22 @@ export async function handleAuthCredentials(request: Request, action: "register"
   if (!originAllowed(request)) return BAD_ORIGIN();
   const body = await readBody(request);
   if (body === null) return jsonResponse(413, { error: "payload_too_large" });
+  const route = `/api/auth/${action}`;
   let upstream: Response;
   try {
-    upstream = await callApi(request, `/api/auth/${action}`, "POST", { body });
-  } catch {
+    upstream = await callApi(request, route, "POST", { body });
+  } catch (error) {
+    logFailure("POST", route, errorCode(error));
     return UNAVAILABLE();
   }
-  if (upstream.status !== 200 && upstream.status !== 201) return relay(upstream);
+  if (upstream.status !== 200 && upstream.status !== 201) return relay(upstream, "POST", route);
   let data: any;
-  try { data = await upstream.json(); } catch { data = null; }
-  if (!data || typeof data.token !== "string" || typeof data.expiresAt !== "string" || !data.user) return UNAVAILABLE();
+  let code = "NO_SESSION";
+  try { data = await upstream.json(); } catch (error) { code = errorCode(error); }
+  if (!data || typeof data.token !== "string" || typeof data.expiresAt !== "string" || !data.user) {
+    logFailure("POST", route, code);
+    return UNAVAILABLE();
+  }
   return jsonResponse(upstream.status, { user: data.user }, {}, [sessionCookie(data.token, data.expiresAt)]);
 }
 
@@ -267,7 +305,9 @@ export async function handleLogout(request: Request) {
   if (!originAllowed(request)) return BAD_ORIGIN();
   const token = readSessionToken(request);
   if (token) {
-    try { await callApi(request, "/api/auth/logout", "POST", { token }); } catch { /* cookie is cleared regardless */ }
+    const route = "/api/auth/logout";
+    // The cookie is cleared regardless; the session stays valid in the API until it expires.
+    try { await callApi(request, route, "POST", { token }); } catch (error) { logFailure("POST", route, errorCode(error)); }
   }
   return jsonResponse(204, undefined, {}, [clearedCookie()]);
 }
@@ -301,10 +341,11 @@ export async function handleMe(request: Request, segments: string[]) {
   let upstream: Response;
   try {
     upstream = await callApi(request, target.path + adminQuery(request, target.path), method, { token, body });
-  } catch {
+  } catch (error) {
+    logFailure(method, target.route, errorCode(error));
     return UNAVAILABLE();
   }
-  return relay(upstream, upstream.status === 401 ? [clearedCookie()] : renewedCookie(upstream, token));
+  return relay(upstream, method, target.route, upstream.status === 401 ? [clearedCookie()] : renewedCookie(upstream, token));
 }
 
 // The API sets x-session-expires only when it slid the session forward; re-issue

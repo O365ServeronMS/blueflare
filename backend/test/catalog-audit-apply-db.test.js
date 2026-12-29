@@ -330,6 +330,27 @@ dbTest('catalog audit apply: a move logged before the fill was kept can still be
   assert.deepEqual(await tuple(applied.after.movieId), [SHOW, 'tv', 3], 'what the row held before is not known: left alone');
 });
 
+dbTest('catalog audit apply: the row a NguonC record moves off takes its title, year and episodes from the KKPhim record left on it', async () => {
+  const kk = (season) => seasonRecord('kkphim', 'auditapply-lead-kk' + season, season,
+    { episodeCurrent: 'Hoàn Tất (' + season + '0/' + season + '0)', tmdbId: 970060, tmdbMediaType: 'tv', tmdbSeasonNumber: season });
+  const stray = seasonRecord('nguonc', 'auditapply-lead-phan-4', 4, { episodeCurrent: 'Hoàn tất (23/23)' });
+  const { movie: row } = await repo.upsertCanonical(kk(1));
+  const { rows: [source] } = await pool.query(
+    "INSERT INTO movie_provider_sources (movie_id, provider, provider_movie_id, provider_slug, priority, metadata) VALUES ($1,'nguonc',$2,$3,10,'{}') RETURNING id",
+    [row.id, stray.providerMovieId, stray.providerSlug]);
+  await repo.upsertCanonical(stray);
+  const lead = async (id) => (await pool.query('SELECT title, year, episode_current, primary_provider FROM movies WHERE id=$1', [id])).rows[0];
+  assert.deepEqual(await lead(row.id), { title: 'Auditapply Move (Phần 4)', year: 2024, episode_current: 'Hoàn tất (23/23)', primary_provider: 'nguonc' },
+    'the stray NguonC record wrote its season over the row');
+
+  const answer = (record) => [record.provider, { detail: async () => ({ normalized: record }) }];
+  const deps = { providers: new Map([answer(stray), answer(kk(1))]), upsert: repo.upsertCanonical };
+  const applied = await audit.applyAuditAction({ action: { type: 'move_source', sourceId: Number(source.id) }, detail: { basis: 'season' } }, deps);
+  assert.deepEqual([applied.status, applied.after?.refreshed.length], ['applied', 1], JSON.stringify(applied));
+  assert.deepEqual(await sourcesOf(row.id), ['auditapply-lead-kk1']);
+  assert.deepEqual(await lead(row.id), { title: 'Auditapply Move (Phần 1)', year: 2021, episode_current: 'Hoàn Tất (10/10)', primary_provider: 'kkphim' });
+});
+
 dbTest('catalog audit apply: the page a move_source split off is not folded back into the row it left by a later identity match', async () => {
   // A work-basis move: the OVA's record leaves the series' page, which keeps the TMDB id, for a page of its own.
   const series = providerRecord('auditapply-split-series', {

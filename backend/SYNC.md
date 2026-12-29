@@ -109,8 +109,10 @@ Differences in n8n mode only:
   source gives the id up and stays, so its slug still opens the film (warn `[repository] released provider id`).
   Any other holder keeps the id and the upsert fails with 23505.
 - NguonC wins presentation metadata; KKPhim fills missing fields and stays an alternate stream source.
-  Every source keeps provider id, slug, priority, availability, raw metadata, streams and success
-  timestamps. Row resolution: [IDENTITY.md](IDENTITY.md#resolution-and-upsert).
+  A row left with no available NguonC source (the audit moved it off, or it was retired) is led by the
+  next KKPhim upsert (`primary_provider='kkphim'`) until a NguonC record comes back. Every source keeps
+  provider id, slug, priority, availability, raw metadata, streams and success timestamps. Row resolution:
+  [IDENTITY.md](IDENTITY.md#resolution-and-upsert).
 - Lists expose only `catalog_state='ready'` rows, by default ordered by `catalog_sort_at` (the provider's
   update time), then year and slug, so an old title found by backfill never shows as new;
   `sort=rating` orders by score ([API.md](API.md#list-sort)).

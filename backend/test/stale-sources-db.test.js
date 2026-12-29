@@ -81,6 +81,31 @@ dbTest('retire: one source of two is marked; the last ones delete the movie, its
   assert.equal(await retireSources(movie.id, [ids[1]]), null, 'a second call is a no-op');
 });
 
+dbTest('retire: once its NguonC source is retired, the KKPhim record leads the row until NguonC comes back', async () => {
+  const { upsertCanonical } = await import('../src/repository.js');
+  const { retireSources } = await import('../src/movieDeletion.js');
+  const film = { originalTitle: 'Retire Lead', year: 2016 };
+  const nguonc = providerRecord('retire-lead-nc', { ...film, provider: 'nguonc', title: 'Retire Lead NC', episodeCurrent: 'Trailer' });
+  const kkphim = providerRecord('retire-lead-kk', { ...film, title: 'Retire Lead KK', episodeCurrent: 'Full' });
+  const { movie } = await upsertCanonical(nguonc);
+  assert.equal((await upsertCanonical(kkphim)).movie.id, movie.id);
+  const row = async () => (await pool.query('SELECT title, year, episode_current, primary_provider FROM movies WHERE id=$1', [movie.id])).rows[0];
+  const lead = { title: 'Retire Lead NC', year: 2016, episode_current: 'Trailer', primary_provider: 'nguonc' };
+
+  // A live NguonC source keeps the lead: KKPhim fills nothing it already has, whatever it sends.
+  await upsertCanonical({ ...kkphim, year: 2018 });
+  assert.deepEqual(await row(), lead);
+
+  const nguoncId = await sourceId('retire-lead-nc');
+  await pool.query("UPDATE movie_provider_sources SET not_found_count=2, first_not_found_at=now()-interval '22 days', last_seen_at=now()-interval '23 days' WHERE id=$1", [nguoncId]);
+  assert.deepEqual((await retireSources(movie.id, [nguoncId])).marked, [String(nguoncId)]);
+  await upsertCanonical({ ...kkphim, year: 2018 });
+  assert.deepEqual(await row(), { title: 'Retire Lead KK', year: 2018, episode_current: 'Full', primary_provider: 'kkphim' });
+
+  await upsertCanonical({ ...nguonc, episodeCurrent: 'FULL' });
+  assert.deepEqual(await row(), { ...lead, episode_current: 'FULL' }, 'NguonC back takes the lead again');
+});
+
 dbTest('retire: when the delete fails, no source stays marked', async () => {
   const { retireSources } = await import('../src/movieDeletion.js');
   const { movie, ids } = await heldMovie('retire-b');

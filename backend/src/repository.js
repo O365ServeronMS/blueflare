@@ -424,6 +424,13 @@ async function imdbOwnerSlug(client, current, imdbId, mediaType) {
 }
 
 async function updateMovie(client, current, incoming) {
+  if (incoming.provider !== 'nguonc' && current.primary_provider === 'nguonc') {
+    // NguonC leads only while it still has a live source here: once the audit moved it off or it was
+    // retired, the record that stays would otherwise never correct the title, year or episodes.
+    const live = await client.query(
+      "SELECT 1 FROM movie_provider_sources WHERE movie_id=$1 AND provider='nguonc' AND availability LIMIT 1", [current.id]);
+    if (!live.rowCount) current = { ...current, primary_provider: incoming.provider };
+  }
   const movie = mergedMovie(current, incoming);
   let owner = await imdbOwnerSlug(client, current, movie.imdbId, movie.mediaType);
   if (owner && movie.imdbId !== (current.imdb_id ?? null)) {

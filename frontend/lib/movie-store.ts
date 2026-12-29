@@ -51,6 +51,9 @@ let server: Record<ListKey, SlugEntry[]> = { favorites: [], history: [] };
 let started: Promise<void> | null = null;
 let importing = false;
 let loginUnknown = false;
+// Per list: writes still running, and a count that moves when one starts and when it ends.
+const openWrites: Record<ListKey, number> = { favorites: 0, history: 0 };
+const writeMoves: Record<ListKey, number> = { favorites: 0, history: 0 };
 const listeners = new Set<() => void>();
 
 function emit() {
@@ -202,12 +205,17 @@ async function runImport(only?: Unsynced): Promise<void> {
   }
 }
 
-/** null when the API fails: the list already shown stays, and so does the login. */
+/**
+ * null when the API fails: the list already shown stays, and so does the login. The same for an answer that
+ * overlapped a write: it may predate the write and would undo it on screen.
+ */
 async function fetchList(list: ListKey): Promise<SlugEntry[] | null> {
+  const moves = writeMoves[list];
   try {
     const res = await api("GET", `/api/me/${list}`);
     if (!res.ok) return discardBody(res).then(() => null);
-    return parseServerItems(await res.json().catch(() => null));
+    const items = parseServerItems(await res.json().catch(() => null));
+    return openWrites[list] || writeMoves[list] !== moves ? null : items;
   } catch {
     return null;
   }
@@ -268,48 +276,58 @@ export function getSnapshot(list: ListKey): string {
   return `${mode}|${JSON.stringify(items)}`;
 }
 
+/** Whether the list holds `slug`. Unlike the snapshot it also knows account entries whose card is not in this browser. */
+export function isInList(list: ListKey, slug: string): boolean {
+  return (mode === "user" ? server[list] : readGuestList(list)).some((entry) => entry.slug === slug);
+}
+
 export function parseSnapshot(snapshot: string): { mode: StoreMode; items: StoredMovie[] } {
   const cut = snapshot.indexOf("|");
   return { mode: snapshot.slice(0, cut) as StoreMode, items: JSON.parse(snapshot.slice(cut + 1)) };
 }
 
-function optimisticServerWrite(list: ListKey, next: SlugEntry[], request: () => Promise<boolean>) {
+async function optimisticServerWrite(list: ListKey, next: SlugEntry[], request: () => Promise<boolean>) {
   const previous = server[list];
-  return runOptimistic({
-    previous,
-    next,
-    apply: (value) => {
-      server = { ...server, [list]: value };
-      emit();
-    },
-    request,
-    isCurrent: () => server[list] === next,
-  });
+  openWrites[list] += 1;
+  writeMoves[list] += 1;
+  try {
+    return await runOptimistic({
+      previous,
+      next,
+      apply: (value) => {
+        server = { ...server, [list]: value };
+        emit();
+      },
+      request,
+      isCurrent: () => server[list] === next,
+    });
+  } finally {
+    openWrites[list] -= 1;
+    writeMoves[list] += 1;
+  }
 }
 
-export async function toggleFavorite(movie: MovieCard): Promise<void> {
+/**
+ * Save or remove one favorite. `save` is the opposite of what the button showed at the click, read before any wait:
+ * a click made while the account list still loads must not turn into the other action.
+ */
+export async function toggleFavorite(movie: MovieCard, save = !isInList("favorites", movie.slug)): Promise<void> {
   if (typeof window === "undefined") return;
   await start();
+  if (!save) return removeFromList("favorites", movie.slug);
   if (mode === "user") {
-    const has = server.favorites.some((entry) => entry.slug === movie.slug);
     rememberCards([movie]);
-    const slug = encodeURIComponent(movie.slug);
+    if (isInList("favorites", movie.slug)) return;
     await optimisticServerWrite(
       "favorites",
-      has ? removeSlug(server.favorites, movie.slug) : pushToHead(server.favorites, movie.slug, Date.now(), 500),
-      async () => (await api(has ? "DELETE" : "PUT", `/api/me/favorites/${slug}`)).ok
+      pushToHead(server.favorites, movie.slug, Date.now(), 500),
+      async () => (await api("PUT", `/api/me/favorites/${encodeURIComponent(movie.slug)}`)).ok
     );
     return;
   }
-  const current = readGuestList("favorites");
-  const saved = current.some((item) => item.slug === movie.slug);
-  if (!saved) noteUnsynced("favorites", movie.slug);
-  writeGuestList(
-    "favorites",
-    saved
-      ? current.filter((item) => item.slug !== movie.slug)
-      : [{ ...movie, savedAt: Date.now() }, ...current]
-  );
+  if (isInList("favorites", movie.slug)) return;
+  noteUnsynced("favorites", movie.slug);
+  writeGuestList("favorites", [{ ...movie, savedAt: Date.now() }, ...readGuestList("favorites")]);
 }
 
 /**
@@ -339,16 +357,16 @@ export async function clearHistory(): Promise<void> {
   await optimisticServerWrite("history", [], async () => (await api("DELETE", "/api/me/history")).ok);
 }
 
-/** Replace a whole list (guest) or delete the removed slugs (account). */
-export async function replaceList(list: ListKey, next: StoredMovie[]): Promise<void> {
+/**
+ * Remove one movie from a list: one DELETE for an account. Never takes a next list from the page: the page shows only
+ * entries with a cached card, so the ones it does not show (a hidden title) would be deleted as well.
+ */
+export async function removeFromList(list: ListKey, slug: string): Promise<void> {
   await start();
-  if (mode !== "user") return writeGuestList(list, next);
-  const keep = new Set(next.map((item) => item.slug));
-  for (const entry of server[list]) {
-    if (!keep.has(entry.slug)) {
-      const slug = encodeURIComponent(entry.slug);
-      const path = list === "favorites" ? `/api/me/favorites/${slug}` : `/api/me/history/${slug}`;
-      await optimisticServerWrite(list, removeSlug(server[list], entry.slug), async () => (await api("DELETE", path)).ok);
-    }
-  }
+  if (mode !== "user") return writeGuestList(list, readGuestList(list).filter((item) => item.slug !== slug));
+  await optimisticServerWrite(
+    list,
+    removeSlug(server[list], slug),
+    async () => (await api("DELETE", `/api/me/${list}/${encodeURIComponent(slug)}`)).ok
+  );
 }

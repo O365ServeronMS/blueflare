@@ -150,13 +150,15 @@ describe("guest favorites and history (localStorage)", () => {
     expect(store.readGuestList("favorites").map((m) => m.slug)).toEqual(["old"]);
   });
 
-  test("clearHistory and replaceList write the guest keys", async () => {
+  test("clearHistory and removeFromList write the guest keys", async () => {
     mockFetch(guest);
     const store = await loadStore();
     await store.recordHistory(card("a"));
     await store.clearHistory();
     expect(stored("blueflare:history")).toEqual([]);
-    await store.replaceList("favorites", [{ ...card("z"), savedAt: 5 }]);
+    await store.toggleFavorite(card("y"));
+    await store.toggleFavorite(card("z"));
+    await store.removeFromList("favorites", "y");
     expect(stored("blueflare:favorites").map((m: MovieCard) => m.slug)).toEqual(["z"]);
   });
 
@@ -464,25 +466,101 @@ describe("signed-in user (server lists)", () => {
     expect(items[0].ep).toEqual({ server: "", key: "tap-2", name: "Tập 2" });
   });
 
-  test("clearHistory sends one DELETE; replaceList deletes only the removed slugs", async () => {
+  const wire = (slug: string) => ({ slug, name: slug, thumb_url: `https://img.test/i/m/${slug}.webp`, poster_url: `https://img.test/i/d/${slug}.webp` });
+  const deletes = () => calls.filter((c) => c.method === "DELETE").map((c) => c.url);
+  const shown = (store: Store) => store.parseSnapshot(store.getSnapshot("favorites")).items.map((m) => m.slug);
+
+  /** An account with four favorites, two of them hidden titles: /api/cards has no card for those. */
+  async function withHiddenFavorites() {
     mockFetch({
       ...me(),
-      "GET /api/me/favorites": () => json(200, { items: [{ slug: "a", savedAt: 3 }, { slug: "b", savedAt: 2 }, { slug: "c", savedAt: 1 }] }),
+      "GET /api/me/favorites": () => json(200, { items: ["a", "hidden-1", "b", "hidden-2"].map((slug, i) => ({ slug, savedAt: 9 - i })) }),
       "GET /api/me/history": () => json(200, { items: [{ slug: "h", savedAt: 1 }] }),
       "DELETE /api/me/history": () => json(200, {}),
+      "DELETE /api/me/history/*": () => json(200, {}),
       "DELETE /api/me/favorites/*": () => json(200, {}),
-      "GET /api/cards": () => json(503, {}),
+      "GET /api/cards": () => json(200, { items: [wire("a"), wire("b"), wire("h")] }),
     });
     const store = await loadStore();
     await store.refreshAccountStore();
-    await store.clearHistory();
-    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.url)).toEqual(["/api/me/history"]);
+    await vi.waitFor(() => expect(shown(store)).toEqual(["a", "b"]));
+    return store;
+  }
 
-    await store.replaceList("favorites", [{ ...card("b"), savedAt: 2 }]);
-    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.url)).toEqual([
-      "/api/me/history",
-      "/api/me/favorites/a",
-      "/api/me/favorites/c",
-    ]);
+  test("removing one movie sends exactly one DELETE; entries the page cannot show stay in the account", async () => {
+    const store = await withHiddenFavorites();
+    await store.removeFromList("favorites", "a");
+    expect(deletes()).toEqual(["/api/me/favorites/a"]);
+    expect(shown(store)).toEqual(["b"]);
+    expect(store.isInList("favorites", "hidden-1")).toBe(true);
+
+    await store.removeFromList("history", "h");
+    expect(deletes().at(-1)).toBe("/api/me/history/h");
+    await store.clearHistory();
+    expect(deletes().at(-1)).toBe("/api/me/history");
+    expect(deletes()).toHaveLength(3);
+  });
+
+  test("a favorite without a cached card counts as saved, so the button never offers to save it", async () => {
+    const store = await withHiddenFavorites();
+    expect(store.isInList("favorites", "hidden-1")).toBe(true);
+    await store.toggleFavorite(card("hidden-1"));
+    expect(deletes()).toEqual(["/api/me/favorites/hidden-1"]);
+    expect(store.isInList("favorites", "hidden-1")).toBe(false);
+  });
+
+  test("a save clicked before the account list arrives stays a save", async () => {
+    mockFetch({
+      ...me(),
+      "GET /api/me/favorites": () => json(200, { items: [{ slug: "a", savedAt: 1 }] }),
+      "GET /api/me/history": () => json(200, { items: [] }),
+      "GET /api/cards": () => json(503, {}),
+    });
+    const store = await loadStore();
+    await store.toggleFavorite(card("a")); // the heart was still empty; the account already has it
+    expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
+    expect(store.isInList("favorites", "a")).toBe(true);
+  });
+
+  test("a list answer that overlaps a write is dropped, whichever of the two ends first; the next one counts", async () => {
+    let items = [{ slug: "old", savedAt: 1 }];
+    const gate = { read: Promise.resolve(), write: Promise.resolve() };
+    mockFetch({
+      ...me(),
+      "GET /api/me/favorites": async () => { const seen = items; await gate.read; return json(200, { items: seen }); },
+      "GET /api/me/history": () => json(200, { items: [] }),
+      "PUT /api/me/favorites/*": async () => { await gate.write; return json(200, {}); },
+      "GET /api/cards": () => json(503, {}),
+    });
+    const hold = (side: "read" | "write") => { let open!: () => void; gate[side] = new Promise<void>((resolve) => { open = resolve; }); return open; };
+    const reads = () => calls.filter((c) => c.url === "/api/me/favorites").length;
+    const store = await loadStore();
+    const unsubscribe = store.subscribeMovieStore(() => {}); // a mounted heart: the first load is over before any click
+    await vi.waitFor(() => expect(store.isInList("favorites", "old")).toBe(true));
+
+    // The read starts first and lands after the write is done.
+    const answer = hold("read");
+    let refreshing = store.refreshAccountStore();
+    await vi.waitFor(() => expect(reads()).toBe(2));
+    await store.toggleFavorite(card("new"));
+    answer();
+    await refreshing;
+    expect(store.isInList("favorites", "new")).toBe(true);
+
+    // The write starts first and is still running when the read lands.
+    gate.read = Promise.resolve();
+    const written = hold("write");
+    const writing = store.toggleFavorite(card("newer"));
+    refreshing = store.refreshAccountStore();
+    await refreshing;
+    expect(store.isInList("favorites", "newer")).toBe(true);
+    written();
+    await writing;
+
+    items = [{ slug: "newer", savedAt: 3 }, { slug: "other-device", savedAt: 2 }];
+    await store.refreshAccountStore();
+    expect(store.isInList("favorites", "other-device")).toBe(true);
+    expect(store.isInList("favorites", "new")).toBe(false);
+    unsubscribe();
   });
 });

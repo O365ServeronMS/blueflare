@@ -6,14 +6,15 @@ import type { MovieCard } from "@/lib/types";
 import {
   SERVER_SNAPSHOT,
   getSnapshot,
+  isInList,
   parseSnapshot,
   recordHistory,
-  replaceList,
+  removeFromList,
   subscribeMovieStore,
   toggleFavorite,
   type ListKey,
 } from "@/lib/movie-store";
-import type { EpisodeRef, StoredMovie } from "@/lib/movie-sync";
+import type { EpisodeRef } from "@/lib/movie-sync";
 
 
 function useStoredMovies(list: ListKey) {
@@ -39,15 +40,18 @@ export function useLastEpisode(slug: string): EpisodeRef | undefined {
 
 export function useLocalMovies(key: ListKey) {
   const { items, mode } = useStoredMovies(key);
-  return { items, loading: mode === "loading", setItems: (next: StoredMovie[]) => void replaceList(key, next) };
+  return { items, loading: mode === "loading", remove: (slug: string) => void removeFromList(key, slug) };
 }
 
 export function useFavoriteToggle(movie: MovieCard) {
-  const { items: favorites } = useStoredMovies("favorites");
-  const isFavorite = useMemo(() => favorites.some((item) => item.slug === movie.slug), [favorites, movie.slug]);
+  const isFavorite = useSyncExternalStore(
+    subscribeMovieStore,
+    () => isInList("favorites", movie.slug),
+    () => false
+  );
 
   const toggle = () => {
-    void toggleFavorite(movie);
+    void toggleFavorite(movie, !isFavorite);
   };
 
   return { isFavorite, toggle };

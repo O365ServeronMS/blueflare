@@ -62,6 +62,8 @@ scrolling, a fixed 10-page window or bare prev/next.
   ranges only make the proxy fall back to the peer address.
 - Only a 401 (or a 200 without a user) from `/api/me` means logged out (`loginState`, `lib/account-me.ts`); any
   other failure keeps the known state, and what is saved meanwhile is imported later (`blueflare:unsynced`).
+- A favorites/history action names one movie or the clear (`toggleFavorite`, `removeFromList`, `clearHistory`);
+  never derive a write from the rendered list, which lacks hidden titles. "Is it saved" is `isInList`, not the cards.
 - The signup page reads the public `TURNSTILE_SITE_KEY` at runtime.
 
 ## Playback and loading

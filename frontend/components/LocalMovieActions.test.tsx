@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { renderToString } from "react-dom/server";
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import type { MovieCard } from "@/lib/types";
 import { MovieActions } from "./LocalMovieActions";
@@ -43,6 +44,19 @@ describe("MovieActions (guest)", () => {
     localStorage.setItem("blueflare:favorites", JSON.stringify([{ ...movie, savedAt: 1 }]));
     window.dispatchEvent(new StorageEvent("storage", { key: "blueflare:favorites" }));
     expect(await screen.findByRole("button", { name: "Bỏ khỏi danh sách của tôi" })).toBeTruthy();
+  });
+
+  test("the server HTML shows an unsaved movie; hydration then shows the stored favorite without a mismatch", async () => {
+    localStorage.setItem("blueflare:favorites", JSON.stringify([{ ...movie, savedAt: 1 }]));
+    const container = document.createElement("div");
+    document.body.append(container);
+    container.innerHTML = renderToString(<MovieActions movie={movie} />);
+    expect(container.querySelector("button")!.getAttribute("aria-pressed")).toBe("false");
+    const errors = vi.spyOn(console, "error");
+    render(<MovieActions movie={movie} />, { container, hydrate: true });
+    expect(await screen.findByRole("button", { name: "Bỏ khỏi danh sách của tôi" })).toBeTruthy();
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
   });
 
   test("'Lưu lịch sử' records the movie without an episode", async () => {

@@ -8,7 +8,7 @@ import { toEpisodeRef } from "@/lib/movie-sync";
 import { clearHistory } from "@/lib/movie-store";
 
 export function StoredMovieGrid({ type }: { type: "favorites" | "history" }) {
-  const { items, loading, setItems } = useLocalMovies(type);
+  const { items, loading, remove } = useLocalMovies(type);
 
   if (loading && !items.length) return null;
 
@@ -54,7 +54,7 @@ export function StoredMovieGrid({ type }: { type: "favorites" | "history" }) {
               <button
                 type="button"
                 aria-label={`Xoá ${movie.name} khỏi ${isHistory ? "lịch sử" : "yêu thích"}`}
-                onClick={() => setItems(items.filter((item) => item.slug !== movie.slug))}
+                onClick={() => remove(movie.slug)}
                 className="absolute right-2 top-2 z-30 grid size-8 place-items-center rounded-full bg-black/70 text-white hover:bg-black"
               >
                 <X size={16} aria-hidden />

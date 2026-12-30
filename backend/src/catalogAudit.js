@@ -283,6 +283,7 @@ export async function runCatalogAudit(deps = {}) {
     const { groups, counts, family, holderOf } = analyseCatalog(catalog, { providerIds: settings.providerTmdbMode === 'apply', hiddenTuples });
     summary.counts = counts;
     summary.groups = groups.length;
+    if (isStopping()) summary.stopped = 'stopping'; // the catalog was read in part, maybe down to no group at all
     log('[worker] catalog audit run=' + runId + ' mode=' + mode + ' rows=' + catalog.length + ' groups=' + groups.length +
       ' loadMs=' + (Date.now() - startedAt));
 
@@ -471,26 +472,35 @@ async function flush(deps, changed, log) {
 /**
  * Runs until `signal` aborts: at start (catch-up) and at each weekly slot, one run when due.
  * Sleeps at most an hour at a time so a changed clock or a long outage is noticed.
- * `onTurn(error | null)` hears how each turn ended.
+ * `onAsk(error | null)` hears every hour whether the database could say if a run is due. `onTurn(error | null, after)`
+ * hears only a run: finished, failed, or given up on the model; `after` 1 asks to be told at once, because that one is
+ * not tried again before the next slot. An idle hour says nothing about the last run: it may be a week given up.
  */
 export async function runCatalogAuditLoop(options = {}) {
-  const { signal, onTurn = () => {}, sleep = waitFor } = options;
+  const { signal, onTurn = () => {}, onAsk = () => {}, sleep = waitFor } = options;
   const settings = options.config ?? config;
   const warn = options.warn ?? ((message) => console.warn(message));
   const now = options.now ?? (() => Date.now());
   let failures = 0;
   while (!signal?.aborted) {
     let delay = HOUR_MS;
+    let due = false;
     try {
-      if (settings.catalogAuditMode !== 'off' && await runDue(now(), { db: options.db, settings })) {
-        await runCatalogAudit({ ...options, isStopping: () => Boolean(signal?.aborted) });
+      if (settings.catalogAuditMode !== 'off') {
+        due = await runDue(now(), { db: options.db, settings });
+        onAsk(null);
+      }
+      if (due) {
+        const { status, summary } = await runCatalogAudit({ ...options, isStopping: () => Boolean(signal?.aborted) });
+        // Silent: a shutdown ('stopping', redone after the restart) and no model configured ('ai-off', a setting).
+        if (!summary.stopped) onTurn(null);
+        else if (status === 'partial' && summary.stopped !== 'ai-off') onTurn(new Error('model không dùng được, lượt tuần này bỏ dở (' + summary.stopped + ')'), 1);
       }
       failures = 0;
-      onTurn(null);
       delay = Math.min(HOUR_MS, Math.max(60000, nextSlot(now(), settings.catalogAuditDay, settings.catalogAuditHour) - now()));
     } catch (error) {
       failures += 1;
-      onTurn(error);
+      (due ? onTurn : onAsk)(error);
       delay = retryDelayMs(failures, 5 * 60000, HOUR_MS);
       warn('[worker] catalog audit failed: ' + String(error.message).slice(0, 200));
     }

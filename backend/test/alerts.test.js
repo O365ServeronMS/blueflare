@@ -87,6 +87,10 @@ test('a loop outside the cycle is reported at its third failed turn in a row', a
   assert.deepEqual([await turn(new Error('a')), await turn(new Error('b'))], [[], []]);
   assert.match((await turn(new Error('c')))[0], /Vòng audit danh mục lỗi 3 lượt liền, từ .*: c/);
   assert.match((await turn(null))[0], /✅ Vòng audit danh mục/);
+  // A turn that is not tried again for a week asks to be told at once.
+  alerts.loopTurn('catalog-audit', 'Vòng audit danh mục', new Error('d'), 1);
+  await alerts.flush();
+  assert.deepEqual(run.sent, ['FilmBluesia\n⚠️ Vòng audit danh mục lỗi: d']);
 });
 
 test('a good cycle in between starts the count again', async () => {

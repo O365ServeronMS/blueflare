@@ -191,7 +191,8 @@ message when it starts, one a day while it lasts, one when it is over; what was 
 | the cycle ended early: `fatal` (the worker exits) | at once |
 | the worker drives itself in n8n mode (n8n down or unpublished) | at once, about 30 minutes after n8n's last cycle |
 | mass deletes held back: `guarded` or `capped` ([stale sources](SYNC.md#stale-sources)) | at once |
-| the AI match loop (the model or TMDB did not answer, or every film of the turn failed) or the weekly audit failed | at the 3rd turn in a row; turns that tried nothing (idle, a quota pause, a parked provider) do not count |
+| the AI match loop (the model or TMDB did not answer, or every film of the turn failed), the weekly audit, or its hourly question whether a run is due | at the 3rd turn in a row; turns that tried nothing (idle, a quota pause, a parked provider) do not count and do not end it |
+| the weekly audit gave up on the model (`partial`, `ai-unavailable` or `ai-failed`): not tried again before the next slot | at once and once, no daily reminder; over when an audit finishes |
 | under 4 GiB free on the host disk | at once |
 | the last backup failed, none for 26 h, or backups went off after having worked (`src/opsSignals.js`) | at once; `BACKUP_ENABLED=false` is silent |
 

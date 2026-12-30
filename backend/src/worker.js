@@ -1003,7 +1003,8 @@ function startCatalogAuditLoop() {
   if (auditLoop || config.catalogAuditMode === 'off') return;
   auditLoop = runCatalogAuditLoop({
     signal: stopController.signal,
-    onTurn: (error) => alerts.loopTurn('catalog-audit', 'Vòng audit danh mục', error),
+    onTurn: (error, after) => alerts.loopTurn('catalog-audit', 'Vòng audit danh mục', error, after),
+    onAsk: (error) => alerts.loopTurn('catalog-audit-due', 'Tra lịch audit danh mục', error),
     providers: new Map(providers.map((provider) => [provider.name.toLowerCase(), provider])),
     upsert: upsertGuarded,
     onChanged: (slugs) => invalidateForSlugs(slugs, { minGapMs: OFF_CYCLE_SNAPSHOT_GAP_MS })

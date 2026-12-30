@@ -146,8 +146,8 @@ export function createAlerts({ send, load, save, orchestrator, watch = async () 
       enqueue(async () => [{ key: 'cycle', name: 'Chu kỳ đồng bộ', failed: true, detail: 'worker chết giữa chu kỳ hoặc trước chu kỳ đầu (crash, hết RAM hoặc bị kill)', after: REPEATED }]);
     },
     /** One turn of a loop that runs outside the cycle (AI match, weekly audit): its error, or null when it worked. */
-    loopTurn(key, name, error) {
-      enqueue(async () => [{ key: 'loop:' + key, name, failed: Boolean(error), detail: error ? String(error.message ?? error) : null, after: REPEATED }]);
+    loopTurn(key, name, error, after = REPEATED) {
+      enqueue(async () => [{ key: 'loop:' + key, name, failed: Boolean(error), detail: error ? String(error.message ?? error) : null, after }]);
     },
     flush: () => queue
   };

@@ -634,31 +634,56 @@ test('auditMaxTokens scales with the pack and stops at 32768', () => {
 
 // ---- loop ----------------------------------------------------------------------------------
 
-test('the loop runs a due slot once, sleeps an hour at most, backs off after an error and ends on abort', async () => {
-  const loop = async ({ due = [], fail = 0, mode = 'dry-run' }) => {
-    const stop = new AbortController();
-    const seen = { sleeps: [], runs: 0, warnings: [], asked: 0 };
-    const db = fakeDb([]);
-    const query = async (sql, params) => {
-      if (sql.startsWith('INSERT INTO catalog_audit_runs')) seen.runs += 1;
-      if (!sql.includes('AS finished')) return db.query(sql, params);
-      seen.asked += 1;
-      if (seen.asked <= fail) throw new Error('postgres is away');
-      return { rows: [{ finished: due[seen.asked - 1] ? 0 : 1, failed: 0 }] };
-    };
-    await runCatalogAuditLoop({
-      signal: stop.signal, db: { query }, config: { ...settings, catalogAuditMode: mode, catalogAuditDay: 0, catalogAuditHour: 3 }, log: () => {},
-      ai: { available: () => false }, now: () => Date.UTC(2026, 9, 14), warn: (line) => seen.warnings.push(line),
-      sleep: async (ms) => { seen.sleeps.push(ms); if (seen.sleeps.length === 3) stop.abort(); }
-    });
-    return seen;
+/**
+ * The loop over a fake run table, three turns long. `due`: whether a run is due per turn; `ask`: turns whose question to
+ * the database fails; `rows`, `ai`: what the run finds and asks. `turns` and `asks` are what the two alerts hear.
+ */
+async function auditLoop({ due = [], ask = [], mode = 'dry-run', rows = [], ai = { available: () => false }, breaks = false, stopInRun = false }) {
+  const stop = new AbortController();
+  const seen = { sleeps: [], runs: 0, warnings: [], asked: 0, turns: [], asks: [] };
+  const db = fakeDb(rows);
+  const query = async (sql, params) => {
+    if (sql.startsWith('INSERT INTO catalog_audit_runs')) { seen.runs += 1; if (stopInRun) stop.abort(); }
+    if (breaks && sql.includes('FROM movies m')) throw new Error('bad row');
+    if (!sql.includes('AS finished')) return db.query(sql, params);
+    seen.asked += 1;
+    if (ask.includes(seen.asked)) throw new Error('postgres is away');
+    return { rows: [{ finished: due[seen.asked - 1] ? 0 : 1, failed: 0 }] };
   };
+  await runCatalogAuditLoop({
+    signal: stop.signal, db: { query }, config: { ...settings, catalogAuditMode: mode, catalogAuditDay: 0, catalogAuditHour: 3 }, log: () => {},
+    ai, tmdb, now: () => Date.UTC(2026, 9, 14), warn: (line) => seen.warnings.push(line),
+    onTurn: (error, after) => seen.turns.push(error ? [error.message, after ?? null] : null),
+    onAsk: (error) => seen.asks.push(error?.message ?? null),
+    sleep: async (ms) => { seen.sleeps.push(ms); if (seen.sleeps.length === 3) stop.abort(); }
+  });
+  return seen;
+}
+
+test('the loop runs a due slot once, sleeps an hour at most, backs off after an error and ends on abort', async () => {
   const HOUR = 3600000;
-  assert.deepEqual(await loop({ due: [true, false, false] }), { sleeps: [HOUR, HOUR, HOUR], runs: 1, warnings: [], asked: 3 });
-  assert.deepEqual([(await loop({ mode: 'off' })).asked, (await loop({ mode: 'off' })).runs], [0, 0]);
-  const failing = await loop({ fail: 2 });
+  assert.deepEqual(await auditLoop({ due: [true, false, false] }), { sleeps: [HOUR, HOUR, HOUR], runs: 1, warnings: [], asked: 3, turns: [null], asks: [null, null, null] });
+  const off = await auditLoop({ mode: 'off' });
+  assert.deepEqual([off.asked, off.runs, off.turns, off.asks], [0, 0, [], []]);
+  const failing = await auditLoop({ ask: [1, 2] });
   assert.equal(failing.warnings.length, 2);
   assert.match(failing.warnings[0], /catalog audit failed: postgres is away/);
   assert.ok(failing.sleeps[0] < failing.sleeps[1] && failing.sleeps[1] <= HOUR, 'each failure waits longer');
   assert.equal(failing.sleeps[2], HOUR, 'a good round resets the wait');
+  assert.deepEqual([failing.turns, failing.asks], [[], ['postgres is away', 'postgres is away', null]], 'a question is not a run');
+});
+
+test('the alert hears only turns that prove something: an idle hour does not clear a failed audit', async () => {
+  const { s3, s4 } = diplomat();
+  assert.deepEqual((await auditLoop({ due: [true, false, false], breaks: true })).turns, [['bad row', null]]);
+  const blip = await auditLoop({ due: [true, false, false], ask: [2], breaks: true });
+  assert.deepEqual([blip.turns, blip.asks], [[['bad row', null]], [null, 'postgres is away', null]], 'nor does a database that is back');
+  assert.deepEqual((await auditLoop({ due: [false, false, false] })).turns, []);
+  // A dead model ends the run, and with it the week: heard at once, not at the third time.
+  const dead = { available: () => true, ready: async () => {}, json: async () => { throw new AiError('down', { kind: 'unavailable', retryAfterMs: 7 * 3600000 }); } };
+  const [[message, after], ...later] = (await auditLoop({ due: [true, false, false], ask: [2], rows: [s3, s4], ai: dead })).turns;
+  assert.match(message, /ai-unavailable/);
+  assert.deepEqual([after, later], [1, []]);
+  assert.deepEqual((await auditLoop({ due: [true, false, false], rows: [s3, s4] })).turns, [], 'no model configured is a setting, not a failure');
+  assert.deepEqual((await auditLoop({ due: [true], rows: [s3, s4], ai: dead, stopInRun: true })).turns, [], 'a shutdown is neither');
 });

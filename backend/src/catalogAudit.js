@@ -287,7 +287,10 @@ export async function runCatalogAudit(deps = {}) {
       ' loadMs=' + (Date.now() - startedAt));
 
     // Proposals: deterministic first, then the model for the groups that need judgement.
-    const proposals = new Map(groups.map((g) => [g.key, { actions: deterministicActions(g, family), model: null }]));
+    const proposals = new Map(groups.map((g) => {
+      const actions = deterministicActions(g, family);
+      return [g.key, { actions, rules: actions.length, model: null }];
+    }));
     const modelGroups = groups.filter(needsModel);
     summary.modelGroups = modelGroups.length;
     const ai = deps.ai ?? getAi();
@@ -361,7 +364,7 @@ export async function runCatalogAudit(deps = {}) {
       if (mode !== 'apply') {
         const state = createState(group.rows, { facts, holderOf, family });
         const results = [];
-        for (const verdict of gateProposal(state, proposal.actions)) {
+        for (const verdict of gateProposal(state, proposal.actions, proposal.rules)) {
           const status = verdict.ok ? 'dry-run' : 'blocked';
           results.push({ status, gate: verdict.gate });
           tally(verdict, status, verdict.gate);
@@ -375,7 +378,7 @@ export async function runCatalogAudit(deps = {}) {
         const fresh = (await loadRows(db, group.rows.map((r) => r.id))).filter((r) => r.catalog_state === 'ready');
         const state = createState(fresh, { facts, holderOf, family });
         let broken = false;
-        for (const verdict of gateProposal(state, proposal.actions)) {
+        for (const verdict of gateProposal(state, proposal.actions, proposal.rules)) {
           let outcome;
           if (!verdict.ok) outcome = { status: 'blocked', gate: verdict.gate };
           else if (broken) outcome = { status: 'blocked', gate: 'earlier-action-failed' };

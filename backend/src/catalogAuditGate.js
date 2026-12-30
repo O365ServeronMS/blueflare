@@ -263,23 +263,24 @@ const GATES = {
  * Check a group's proposal in order. Returns one verdict per action:
  * `{ action, ok, gate?, detail }`; a passed action is simulated before the next is checked.
  * Several set_season/rename_slug/move_source actions of one proposal see each other (a source the
- * proposal moves out no longer contradicts the row's new season). After a refused action (report
- * aside) the rest of the proposal is refused too.
+ * proposal moves out no longer contradicts the row's new season). After a refused action of the
+ * model (report aside) the rest of its actions are refused too. The first `rules` actions come from
+ * deterministicActions: each stands on its own evidence, so a refused one refuses nothing else.
  */
-export function gateProposal(state, actions) {
+export function gateProposal(state, actions, rules = 0) {
   const pending = {
     movedSources: new Set(actions.filter((a) => a.type === 'move_source').map((a) => Number(a.sourceId))),
     renamed: new Set(actions.filter((a) => a.type === 'rename_slug').map((a) => a.movieId))
   };
   let failed = false;
-  return actions.map((action) => {
+  return actions.map((action, index) => {
     const gate = GATES[action.type];
     if (!gate) return { action, ok: false, gate: 'unknown-action' };
-    // A later action was proposed on the premise of the earlier ones: once one fails, the rest wait.
+    // The model proposed a later action on the premise of its earlier ones: once one fails, the rest wait.
     if (failed) return { action, ok: false, gate: 'earlier-action-failed' };
     const verdict = gate(state, action, pending);
     if (!verdict.ok) {
-      if (!['report', 'none'].includes(action.type)) failed = true;
+      if (index >= rules && !['report', 'none'].includes(action.type)) failed = true;
       return { action, ok: false, gate: verdict.gate };
     }
     const { apply, ok, ...detail } = verdict;

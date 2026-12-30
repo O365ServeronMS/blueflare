@@ -215,6 +215,35 @@ test('gate: rename_slug needs a slug that names another season, evidence for the
   assert.equal(verdictOf([season('r', 3, 2), season('s', 9, 3), season('t', 8, 3)], rename), 'several-siblings');
 });
 
+/** Season 2 sits on the slug of season 3, and season 3 has two pages: the rule's rename finds two siblings, the model merges them. */
+function doubledSeason() {
+  const page = (id, slug, season, tmdbId = 77) => row({
+    id, canonical_slug: slug, title: 'Thám Tử (Phần ' + season + ')', year: 2020 + season,
+    ...(tmdbId ? { tmdb_id: tmdbId, tmdb_media_type: 'tv', tmdb_season_number: season, tmdb_id_source: 'provider' } : {}),
+    sources: [source(tmdbId ? 'kkphim' : 'nguonc', { title: 'Thám Tử (Phần ' + season + ')', slug: slug + '-' + id, season: tmdbId ? season : null, tmdbId, year: 2020 + season })]
+  });
+  return [page('r', 'tham-tu-phan-3', 2), page('s', 'tham-tu-phan-3-2023', 3), page('t', 'tham-tu-mua-3', 3, null)];
+}
+const rename = { type: 'rename_slug', movieId: 'r' };
+const merge = { type: 'merge_rows', keepId: 's', dropId: 't' };
+const gates = (rows, actions, rules, options) => gateProposal(createState(rows, options), actions, rules).map((v) => v.gate ?? 'ok');
+
+test('gate: a refused rule refuses nothing else; a refused model action still refuses the model\'s later ones', () => {
+  assert.deepEqual(gates(doubledSeason(), [rename, merge], 1), ['several-siblings', 'ok']);
+  assert.deepEqual(gates(doubledSeason(), [rename, { type: 'hide_row', movieId: 'r' }, merge], 2), ['several-siblings', 'has-available-source', 'ok'], 'nor another rule');
+  assert.deepEqual(gates(doubledSeason(), [rename, merge], 0), ['several-siblings', 'earlier-action-failed'], 'the same rename from the model');
+  assert.deepEqual(gates(doubledSeason(), [rename, { ...merge, keepId: 'r' }, merge], 1), ['several-siblings', 'season-differs', 'earlier-action-failed']);
+});
+
+test('gate: a season the model corrects does not wait for the rename a rule could not do yet', () => {
+  const seasons = new Map([[77, { id: 77, name: 'X', original: 'X', seasons: [1, 2, 3].map((n) => ({ n, year: 2020 + n, episodes: 8 })) }]]);
+  const [held] = doubledSeason();
+  // Title and record say 2, the slug 3 and the TMDB season 1: only the last stops the rename, and a week later nothing does.
+  const rows = [{ ...held, tmdb_season_number: 1 }];
+  assert.deepEqual(gates(rows, [rename, { type: 'set_season', movieId: 'r', season: 2 }], 1, { facts: seasons }), ['season-unclear', 'ok']);
+  assert.deepEqual(gates(doubledSeason().slice(0, 1), [rename], 1), ['ok']);
+});
+
 test('gate: fix_alias re-points only to the one row of the season the alias names', () => {
   const rows = () => familyGuy().slice(0, 4).map((r) => (r.id === 'fg03' ? { ...r, aliases: [{ slug: 'family-guy-phan-2' }, { slug: 'family-guy-phan-3' }, { slug: 'family-guy-phan-30' }] } : r));
   const fix = (slug, toMovieId) => verdictOf(rows(), { type: 'fix_alias', slug, toMovieId });
@@ -395,6 +424,20 @@ test('a run gates set_season against a tuple a hidden row holds', async () => {
   };
   await runCatalogAudit({ db, ai, tmdb, config: settings, log: () => {} });
   assert.deepEqual(db.actions.map((a) => [a.action, a.gate]), [['set_season', 'season-held'], ['move_source', 'earlier-action-failed']]);
+});
+
+test('a run merges the double page the model found although the rule\'s rename is refused', async () => {
+  const db = fakeDb(doubledSeason());
+  const ai = {
+    available: () => true, ready: async () => {},
+    json: async (role, messages, options) => {
+      const sent = JSON.parse(messages[1].content.slice(messages[1].content.indexOf('\n') + 1));
+      return { value: options.accept({ groups: [{ key: sent[0].key, actions: [{ ...rename, reason: 'r' }, { ...merge, reason: 'r' }] }] }), model: 'm' };
+    }
+  };
+  await runCatalogAudit({ db, ai, tmdb: { get: async () => null }, config: settings, log: () => {} });
+  assert.deepEqual(db.actions.map((a) => [a.action, a.status, a.gate ?? null]), [['rename_slug', 'blocked', 'several-siblings'], ['merge_rows', 'dry-run', null]]);
+  assert.deepEqual(db.actions.map((a) => Object.keys(a.params)), [['movieId'], ['keepId', 'dropId']], 'the log holds the action, not who proposed it');
 });
 
 test('a refused answer is skipped, an unavailable model makes the run partial', async () => {

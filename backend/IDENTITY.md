@@ -207,7 +207,8 @@ failed. Retries after 5 min, then doubling up to 1 h; after the third failure th
   slot; a pack that times out 3 times is skipped (`failedPacks`). Actions: `set_season`,
   `move_source`, `merge_rows`, `fix_alias`, `rename_slug`, `clear_tmdb`, `report`.
 - **Gate** (`catalogAuditGate.js`): checks every action against the row's titles, slug, sources and TMDB
-  `/tv` facts. A group without enough evidence is `blocked` with a gate reason, never forced. Orphans
+  `/tv` facts. A group without enough evidence is `blocked` with a gate reason, never forced. A
+  refused model action refuses the model's later ones (`earlier-action-failed`); a refused rule refuses nothing else. Orphans
   are hidden; only an applied `merge_rows` deletes a row, through the `tmdbIdentity.js` merge.
 - **Apply** (`CATALOG_AUDIT_MODE=off|dry-run|apply`, default `dry-run` = proposals only):
   `catalogAuditApply.js` re-reads the group first; writes past `CATALOG_AUDIT_MAX_ACTIONS` are recorded dry-run `over-cap`.

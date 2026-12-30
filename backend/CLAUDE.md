@@ -81,8 +81,9 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
 - The model never supplies an id. The AI match picks among real TMDB candidates and the independent
   gate (`decideAiMatch`) decides; at most 3 real attempts per title/original title/year.
 - Catalog audit: the model only names actions on ids of its own group; the pure gate checks each and a
-  refused action refuses the rest of the group; `report` is never applied; apply holds `catalogLock`
-  (shared with the sync cycle) and writes at most `CATALOG_AUDIT_MAX_ACTIONS` a run.
+  refused model action refuses the model's later ones (a refused rule action refuses nothing else);
+  `report` is never applied; apply holds `catalogLock` (shared with the sync cycle) and writes at most
+  `CATALOG_AUDIT_MAX_ACTIONS` a run.
 - Season inference never assigns a `multi-season-span`; declines are not retried for
   `BLOCK_RETRY_DAYS` (constant, 30 days).
 - Undo scripts write the DB only; invalidate the affected slugs afterwards. A snapshot row goes back through

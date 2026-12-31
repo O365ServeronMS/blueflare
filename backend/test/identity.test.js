@@ -7,7 +7,8 @@ import {
   mediaFamily,
   titleSimilarity,
   isControlledFuzzyMatch,
-  reconcileSourceIdentity
+  reconcileSourceIdentity,
+  recordReplaced
 } from '../src/identity.js';
 
 test('normalizeTitle strips Vietnamese diacritics', () => {
@@ -166,4 +167,21 @@ test('differentWork: a translation, a wrong year, another season or missing data
   assert.equal(same('1944', '1944', 2015, 'Trận Chiến', 'Battle', 2001), true, 'a title that is only a number proves nothing');
   assert.equal(same('Cánh Đồng Hoang', null, null, 'Flight Risk', 'Flight Risk', 2025), true, 'no year');
   assert.equal(differentWork(null, { title: 'x', year: 2000 }), false);
+});
+
+test('recordReplaced: another film written over a record, not a corrected year or id', () => {
+  const now = (year, tmdbId, over = {}) => ({ year, tmdbId, tmdbMediaType: 'movie', ...over });
+  // Production, 2026-12-31: The Intern, The Punisher, Snowstorm.
+  assert.equal(recordReplaced({ year: 2015, tmdb_id: 257211 }, '2015', now(2026, 607833)), true);
+  assert.equal(recordReplaced({ year: 2004, tmdb_id: '7220' }, '2004', now(2026, 1439930)), true);
+  assert.equal(recordReplaced({ year: 2024, tmdb_id: 1228992 }, '2024', now(2026, 1244809)), true);
+  assert.equal(recordReplaced({ year: 2004, tmdb_id: 2290 }, '2004', now(2008, 2290)), false, 'year corrected, same show');
+  assert.equal(recordReplaced({ year: 2026, tmdb_id: 1 }, '2015', now(2026, 2)), false, 'corrected to the page\'s year');
+  assert.equal(recordReplaced({ year: 2015, tmdb_id: 1 }, '2026', now(2026, 2)), false, 'always was that far off');
+  assert.equal(recordReplaced({ year: 2015, tmdb_id: 1 }, null, now(2026, 2)), false, 'no stored year');
+  assert.equal(recordReplaced({ year: 2015, tmdb_id: null }, '2015', now(2026, 2)), false);
+  assert.equal(recordReplaced(null, null, now(2026, 2)), false);
+  const tv = { tmdbMediaType: 'tv' };
+  assert.equal(recordReplaced({ year: 2015, tmdb_id: 1 }, '2015', now(2026, 2, tv)), false, 'no season: the id was not checked');
+  assert.equal(recordReplaced({ year: 2015, tmdb_id: 1 }, '2015', now(2026, 2, { ...tv, tmdbSeasonNumber: 1 })), true);
 });

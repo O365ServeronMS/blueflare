@@ -61,6 +61,20 @@ export function reconcileSourceIdentity(incoming, existing) {
   return { providerMovieId: incoming.providerMovieId, rekeyFrom: existing.provider_movie_id };
 }
 
+/**
+ * True when a provider wrote another film over a record it keeps the id and slug of: the record's year moved more
+ * than one from the one stored, away from its page's too, and its TMDB id is not the page's. KKPhim turned The Intern
+ * (2015) into the 2026 remake that way. A year corrected on the same film keeps the id, or lands on the page's year.
+ * 62,876 records of 2026-09-03 against 2026-12-31: 8 moved their year, these conditions hold for the 3 other films.
+ * A tv id without a season is not checked with TMDB before the upsert, so it proves nothing here.
+ */
+export function recordReplaced(row, storedYear, incoming) {
+  if (incoming?.tmdbMediaType === 'tv' && !(Number(incoming.tmdbSeasonNumber) >= 1)) return false;
+  const now = Number(incoming?.year);
+  const far = (year) => Boolean(Number(year) && now) && Math.abs(Number(year) - now) > 1;
+  return Boolean(row?.tmdb_id && incoming?.tmdbId) && Number(row.tmdb_id) !== Number(incoming.tmdbId) && far(storedYear) && far(row.year);
+}
+
 function titleTokens(title) {
   return new Set(normalizeTitle(title)
     .replace(/\b(?:phan|season|part|ss|tap) \d+\b/g, ' ')

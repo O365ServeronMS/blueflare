@@ -36,7 +36,11 @@ Goal: one row per TMDB movie or tv season. A **verified identity** is `tmdb_id` 
 
 `upsertCanonical` (`repository.js`) picks a row in this order:
 
-0. An existing source attachment (provider + provider slug) keeps its row; steps 1-5 only run when none is.
+0. An existing source attachment (provider id or slug) keeps its row; steps 1-5 only run when none is, or when the
+   provider wrote another film over the record (`recordReplaced`: year more than one away from both the stored one and
+   the page's, and another TMDB id). `createUpsertIdentityGuard` checks that id first and fails the upsert when TMDB
+   gives no answer, so it is asked again when its list page is next read. The page left behind keeps its other
+   sources, favorites and history, or is hidden when none is available (warn `[repository] provider replaced record`).
 1. Exact TMDB tuple (id, media type, season); for a tv id without a season, its twin page (below). 2. Exact IMDb id + media family.
 3. Normalized original title + year + media family. 4. Normalized Vietnamese title + year + media family.
 5. Token similarity >= 0.96 with the same year and media family.

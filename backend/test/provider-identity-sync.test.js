@@ -364,6 +364,18 @@ test('upsert guard: no lookup when nothing would be filled', async () => {
   assert.deepEqual(off.gets, []);
 });
 
+test('upsert guard: a record the provider turned into another film is checked by its own year, and fails without an answer', async () => {
+  const existing = { year: 2015, source_year: '2015', tmdb_id: 99, tmdb_media_type: 'movie', tmdb_season_number: null, tmdb_identity_pinned: false };
+  const remake = incomingFilm({ year: 2026 });
+  const fits = guardHarness({ existing, bodies: { '/movie/10': { release_date: '2026-05-01' } } });
+  assert.equal((await fits.guard(remake)).tmdbId, 10);
+  assert.deepEqual(fits.gets, ['/movie/10']);
+  const wrong = guardHarness({ existing, bodies: { '/movie/10': { release_date: '2015-05-01' } } });
+  assert.equal((await wrong.guard(remake)).tmdbId, null, 'the page\'s year does not vouch for it');
+  await assert.rejects(guardHarness({ existing }).guard(remake), /did not confirm/);
+  await assert.rejects(guardHarness({ existing, settings: { providerTmdbLookupsPerCycle: 0 } }).guard(remake), /did not confirm/);
+});
+
 test('upsert guard: a tv season is checked against that season\'s air date', async () => {
   const body = { first_air_date: '2010-01-01', seasons: [{ season_number: 2, air_date: '2020-03-01' }] };
   const ok = guardHarness({ bodies: { '/tv/7': body } });

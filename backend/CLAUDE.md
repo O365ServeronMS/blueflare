@@ -58,8 +58,9 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
   log row.
 - The upsert only *fills* an identity: an empty row, or the empty season of the same tv id; never a
   pinned row, a type conflict or a tuple another row holds. It never re-points a source attached to
-  another row. Every upsert runs through `createUpsertIdentityGuard`; a tuple that fails or cannot be
-  checked is stripped so the provider pass decides it later.
+  another row, except a record the provider turned into another film (`recordReplaced`). Every upsert
+  runs through `createUpsertIdentityGuard`; a tuple that fails or cannot be checked is stripped so the
+  provider pass decides it later.
 - A provider id is never trusted on its own: providers send one id for unrelated films. An id held by a row
   that is a different work (`differentWork`) neither attaches the record to that row nor fills its own. Nor is a
   provider's season: one the record's title does not back is held against TMDB's dates before it is used.

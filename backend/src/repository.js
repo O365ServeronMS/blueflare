@@ -29,6 +29,7 @@ import {
   isControlledFuzzyMatch,
   normalizeTitle,
   reconcileSourceIdentity,
+  recordReplaced,
   slugify
 } from './identity.js';
 import { mergeRecommendationIds, recommendationSource, combineRecommendationRows, RECOMMENDATION_LIMIT } from './recommendations.js';
@@ -378,7 +379,7 @@ async function findLooseIdentity(client, incoming) {
 
 async function findBySource(client, incoming) {
   const result = await client.query(
-    'SELECT m.* FROM movies m ' +
+    "SELECT m.*, s.metadata->>'year' AS source_year FROM movies m " +
     'JOIN movie_provider_sources s ON s.movie_id = m.id ' +
     'WHERE s.provider = $1 AND ' +
     '(s.provider_movie_id = $2 OR s.provider_slug = $3) LIMIT 1',
@@ -591,6 +592,19 @@ async function releaseRetiredId(client, provider, providerMovieId, movieId) {
 }
 
 /**
+ * The page a replaced record left: hidden when no available source stays on it. Returns its slug, changed either way.
+ */
+async function leavePage(client, page, incoming, movie) {
+  const hidden = await client.query(
+    "UPDATE movies m SET catalog_state='unavailable', updated_at=now() WHERE m.id=$1 " +
+    'AND NOT EXISTS (SELECT 1 FROM movie_provider_sources s WHERE s.movie_id=m.id AND s.availability)', [page.id]
+  );
+  console.warn('[repository] provider replaced record provider=' + incoming.provider + ' slug=' + incoming.providerSlug +
+    ' from=' + page.canonical_slug + ' to=' + movie.canonical_slug + ' hidden=' + (hidden.rowCount > 0));
+  return page.canonical_slug;
+}
+
+/**
  * `relocate`: ignore the row the record is attached to now and pick its row afresh (strong
  * identity, then title identity). The catalog audit uses it to move a record off a row of
  * another season; the ON CONFLICT below then re-points the source.
@@ -645,7 +659,10 @@ export async function upsertCanonical(incoming, { relocate = false } = {}) {
     // A record already attached to a row stays there (unless relocating): moving it because its
     // TMDB tuple names another row left the old row ready with no source. providerIdentitySync
     // merges the two rows instead, through tmdbIdentity.js (guard, log, alias, undo).
-    const sourceMovie = relocate ? null : await findBySource(client, incoming);
+    // Not when the provider wrote another film over the record: that one goes to its own page.
+    const attached = relocate ? null : await findBySource(client, incoming);
+    const replaced = recordReplaced(attached, attached?.source_year, lookup);
+    const sourceMovie = replaced ? null : attached;
     lookup = await withoutForeignIds(client, lookup, sourceMovie);
     let movie = sourceMovie;
     if (!movie) movie = (await findStrongIdentity(client, lookup)) || (await findIdentity(client, lookup));
@@ -686,6 +703,7 @@ export async function upsertCanonical(incoming, { relocate = false } = {}) {
         incoming.providerUpdatedAt
       ]
     );
+    if (replaced) hiddenSlugs.push(await leavePage(client, attached, incoming, movie));
     const currentSourceResult = await client.query(
       "SELECT provider_slug, priority, availability, metadata, streams, provider_updated_at FROM movie_provider_sources WHERE provider=$1 AND provider_movie_id=$2 LIMIT 1",
       [incoming.provider, incoming.providerMovieId]

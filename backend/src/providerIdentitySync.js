@@ -24,6 +24,7 @@ import { assignTmdbIdentity } from './tmdbIdentity.js';
 import { createTmdbClient } from './tmdbMatchAi.js';
 import { checkClaimedSeason, doubtfulSeason, inferSeasonFromTmdb } from './tmdbSeasonInfer.js';
 import { nguoncSeason } from './duplicateMerge.js';
+import { recordReplaced } from './identity.js';
 import { findTwinPage } from './repository.js';
 
 export const PASS = 'provider-ids';
@@ -551,28 +552,36 @@ export function createUpsertIdentityGuard({ settings = config, db = pool, client
     if (mediaType === 'tv' && !(Number.isInteger(season) && season >= 1)) return incoming; // upsert fills no tuple without a season
 
     const existing = (await db.query(
-      'SELECT m.year, m.tmdb_id, m.tmdb_media_type, m.tmdb_season_number, m.tmdb_identity_pinned FROM movie_provider_sources s ' +
-      'JOIN movies m ON m.id=s.movie_id WHERE s.provider=$1 AND s.provider_slug=$2 LIMIT 1',
-      [incoming.provider, incoming.providerSlug]
+      "SELECT m.year, m.tmdb_id, m.tmdb_media_type, m.tmdb_season_number, m.tmdb_identity_pinned, s.metadata->>'year' AS source_year FROM movie_provider_sources s " +
+      'JOIN movies m ON m.id=s.movie_id WHERE s.provider=$1 AND (s.provider_slug=$2 OR s.provider_movie_id=$3) ' +
+      'ORDER BY (s.provider_slug=$2) DESC LIMIT 1',
+      [incoming.provider, incoming.providerSlug, incoming.providerMovieId]
     ).catch(() => ({ rows: [] }))).rows[0];
-    if (existing) {
+    // The upsert will give this record a page of its own on the strength of this id: check it as for a new record.
+    const replaced = recordReplaced(existing, existing?.source_year, view);
+    if (existing && !replaced) {
       if (existing.tmdb_identity_pinned === true) return incoming;
       const empty = existing.tmdb_id === null || existing.tmdb_id === undefined;
       const seasonFill = !empty && mediaType === 'tv' && Number(existing.tmdb_id) === id && existing.tmdb_media_type === 'tv' &&
         (existing.tmdb_season_number === null || existing.tmdb_season_number === undefined);
       if (!empty && !seasonFill) return incoming; // a held tuple is never replaced here
     }
-    const year = existing?.year ?? incoming.year;
+    const year = (replaced ? null : existing?.year) ?? incoming.year;
+    // Written without an answer the record would stay on the other film's page, with nothing left to tell it by.
+    const unanswered = () => {
+      if (replaced) throw new Error('TMDB did not confirm the film that replaced ' + incoming.providerSlug + '; asked again next time');
+      return unverified(incoming);
+    };
     const key = mediaType + ':' + id;
     let body = cache.get(key);
     if (body === undefined) {
       const ready = Boolean(tmdb) || Boolean(settings.tmdbEnabled !== false && settings.tmdbApiKey);
       if (!ready) return strip(incoming); // no TMDB at all: nothing will ever check the imdb id either
-      if (used >= budget) return unverified(incoming);
+      if (used >= budget) return unanswered();
       used += 1;
       tmdb ??= createTmdbClient({ concurrency: 2 });
-      try { body = await tmdb.get('/' + mediaType + '/' + id, { language: '' }); } catch { return unverified(incoming); }
-      if (body === undefined) return unverified(incoming);
+      try { body = await tmdb.get('/' + mediaType + '/' + id, { language: '' }); } catch { return unanswered(); }
+      if (body === undefined) return unanswered();
       cache.set(key, body ?? null);
     }
     if (mediaType === 'tv') {

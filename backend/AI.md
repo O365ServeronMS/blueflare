@@ -83,8 +83,9 @@ the AI match loop pick the titles up later, the audit waits inside its run
 quota or timed out, and failed audit packs that ChatGPT answers.
 
 - The call is a plain OpenAI-compatible `POST {NINEROUTER_BASE_URL}/chat/completions` with
-  `Authorization: Bearer`; reasoning goes as `reasoning_effort`. 9router's stack and network:
-  [OPERATIONS.md](OPERATIONS.md#9router-stack).
+  `Authorization: Bearer`; reasoning goes as `reasoning_effort`. `stream: false` is always sent: without it
+  9router streams, and an OpenRouter model behind a combo answers in SSE, which counts as broken JSON.
+  9router's stack and network: [OPERATIONS.md](OPERATIONS.md#9router-stack).
 - Next pair on 401 (key off), 402 / 403 "key limit" (model parked), 408/429/5xx (after
   `AI_RETRIES` tries), network error, timeout, empty answer, bad JSON, schema or `accept`
   failure. A daily 429 without a retry time parks the pair until 00:00 UTC.

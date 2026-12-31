@@ -67,11 +67,19 @@ test('b) a rejected key or a dead model list is unavailable and leaks no key; a 
   assert.deepEqual((await flaky.chat('SAMPLE', user('x'))).attempts.map((a) => a.reason), ['timeout', 'ok']);
 });
 
+test('b2) every request asks for a whole answer: 9router streams one that does not, and its OpenRouter route then sends SSE', async () => {
+  const sse = 'data: {"choices":[{"delta":{"content":"{\\"v\\":1}"}}]}\n\ndata: [DONE]\n\n';
+  const { ai, fetch } = make(env({ NINEROUTER_MODEL_SAMPLE: 'a/one' }), (call) => (call.body.stream === false ? answer('{"v":1}') : { status: 200, body: sse }));
+  assert.deepEqual((await ai.json('SAMPLE', user('x'))).data, { v: 1 });
+  assert.equal((await ai.chat('SAMPLE', user('x'))).text, '{"v":1}');
+  assert.deepEqual(fetch.calls.map((c) => c.body.stream), [false, false]);
+});
+
 test('c) the body is a plain OpenAI call; usage/cost may be absent; reasoning goes as reasoning_effort', async () => {
   const vars = env({ NINEROUTER_MODEL_PRIMARY: 'r/m' });
   const { ai, fetch } = make(vars, () => answer('ok', fullUsage));
   const result = await ai.chat('SAMPLE', user('hi'), { reasoning: 'high', maxTokens: 100 });
-  assert.deepEqual(fetch.calls[0].body, { model: 'r/m', messages: user('hi'), temperature: 0, max_tokens: 100, reasoning_effort: 'high' });
+  assert.deepEqual(fetch.calls[0].body, { model: 'r/m', messages: user('hi'), stream: false, temperature: 0, max_tokens: 100, reasoning_effort: 'high' });
   assert.deepEqual(Object.keys(fetch.calls[0].init.headers).sort(), ['authorization', 'content-type']);
   assert.deepEqual(result.usage, { promptTokens: 10, completionTokens: 5, thoughtTokens: 2, totalTokens: 15, cost: 0.0001 });
 

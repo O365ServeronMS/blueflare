@@ -146,7 +146,8 @@ export function createAi(options = {}) {
         ? [{ ...messages[0], content: messages[0].content + '\n\n' + instruction }, ...messages.slice(1)]
         : [{ role: 'system', content: instruction }, ...messages];
     }
-    const body = { model: model.id, messages: msgs, temperature: opts.temperature ?? 0, max_tokens: maxTokens };
+    // 9router streams a request without `stream`, and an OpenRouter model behind a combo then answers in SSE.
+    const body = { model: model.id, messages: msgs, stream: false, temperature: opts.temperature ?? 0, max_tokens: maxTokens };
     if (format === 'json_schema') body.response_format = { type: 'json_schema', json_schema: { name: 'answer', schema } };
     if (format === 'json_object') body.response_format = { type: 'json_object' };
     const effort = reasoningEffort(opts.reasoning);

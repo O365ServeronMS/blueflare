@@ -8,14 +8,14 @@
 #
 # Steps: memory check -> backend/testkit/e2e-stack.js (throwaway Postgres + Valkey, fake upstream,
 # seed, admin, API) -> next build when stale -> standalone copy (as the Dockerfile) -> cluster.mjs
-# with 2 workers -> Playwright in mcr.microsoft.com/playwright:v1.66.0-noble -> teardown in a trap.
+# with 2 workers -> Playwright in mcr.microsoft.com/playwright:v1.66.1-noble -> teardown in a trap.
 # Never touches production (127.0.0.1:3100/3200, blueflare-* containers, *.bluesia.net).
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 FRONTEND="$ROOT/frontend"
 HEAVY_LOCK=${BF_TEST_HEAVY_LOCK:-/tmp/bf-test-heavy.lock}
-PW_IMAGE=${PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.66.0-noble}
+PW_IMAGE=${PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.66.1-noble}
 E2E_MIN_MIB=${E2E_MIN_MIB:-2500}
 # shellcheck source=lib/pull-image.sh
 source "$ROOT/scripts/lib/pull-image.sh"

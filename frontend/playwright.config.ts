@@ -1,5 +1,5 @@
 // Browser E2E + UI regression suite. Run it through scripts/e2e.sh, which starts the throwaway
-// stack and runs this inside mcr.microsoft.com/playwright:v1.66.0-noble (same version as the
+// stack and runs this inside mcr.microsoft.com/playwright:v1.66.1-noble (same version as the
 // pinned @playwright/test). Specs live in e2e/ as *.spec.ts, outside the vitest globs.
 import { defineConfig } from "@playwright/test";
 

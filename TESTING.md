@@ -119,7 +119,7 @@ change pass; `--allow-drop` is for deleted code.
 
 `scripts/e2e.sh` starts throwaway Postgres/Valkey, the fake upstream, the real API, a production
 frontend build behind `cluster.mjs` (2 workers), then runs Playwright in the pinned container
-`mcr.microsoft.com/playwright:v1.66.0-noble` (`@playwright/test` 1.66.0 exactly; upgrade both together).
+`mcr.microsoft.com/playwright:v1.66.1-noble` (`@playwright/test` 1.66.1 exactly; upgrade both together).
 After an intentional UI change: `scripts/e2e.sh --update-snapshots`, look at the changed PNGs and commit
 them with the change, or `full-tier` fails after the push and blocks the deploy until a fix lands.
 

@@ -254,7 +254,7 @@ services:
   # token, no way to PostgreSQL, Valkey or 9router. UI on loopback only: reach it through an SSH tunnel.
   n8n:
     container_name: blueflare-n8n
-    image: ${N8N_IMAGE:-n8nio/n8n:3.6.8}
+    image: ${N8N_IMAGE:-n8nio/n8n:3.7.9}
     restart: unless-stopped
     mem_limit: 768m
     mem_reservation: 256m

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const { inferSeasonFromTmdb } = await import('../src/tmdbSeasonInfer.js');
+const { checkClaimedSeason, inferSeasonFromTmdb } = await import('../src/tmdbSeasonInfer.js');
 const { refreshSeasonInference } = await import('../src/tmdbSeasonInferSync.js');
 const { resolveSeason, planTmdbIdentityWith } = await import('../src/tmdbIdentity.js');
 
@@ -210,4 +210,47 @@ test('refreshSeasonInference without a TMDB key does nothing', async () => {
   delete deps.client;
   const stats = await refreshSeasonInference(deps);
   assert.equal(stats.skipped, 'no-tmdb');
+});
+
+// ---- checkClaimedSeason: a provider's own season held against its title and TMDB ------------------
+
+test('claimed season: a title that repeats it, or an unmarked first season, needs no TMDB', () => {
+  assert.deepEqual(checkClaimedSeason(row({ title: 'Phim A (Phần 3)', year: 2010 }), 3, null), { season: 3 });
+  assert.deepEqual(checkClaimedSeason(row({ canonical_slug: 'phim-a-phan-3', year: 2010 }), 3, null), { season: 3 });
+  assert.deepEqual(checkClaimedSeason(row({ year: 2010 }), 1, null), { season: 1 });
+});
+
+test('claimed season: KKPhim gives every season one number; the title, then year and episodes, name the right one', () => {
+  const trigun = show(season(0, 2, '2023-01-01'), season(1, 11, '2023-01-07'), season(2, 12, '2026-01-10'));
+  assert.deepEqual(checkClaimedSeason(row({ title: 'Cuộc Diễu Hành Trigun (Phần 1)', year: 2023 }), 2, trigun), { season: 1, corrected: true });
+  // co-kiem-ky-dam (2014, 50 episodes) claims season 2 of a show whose second season is from 2018
+  const swords = show(season(1, 50, '2014-07-02'), season(2, 48, '2018-07-12'));
+  assert.deepEqual(checkClaimedSeason(row({ year: 2014, episode_total: '50' }), 2, swords), { season: 1, corrected: true });
+  // one year off is no refutation by itself: only another season that fits better is
+  const near = show(season(1, 24, '2020-02-17'), season(2, 24, '2021-02-01'));
+  assert.deepEqual(checkClaimedSeason(row({ year: 2020, episode_total: '24' }), 2, near), { season: 1, corrected: true });
+  assert.deepEqual(checkClaimedSeason(row({ year: 2020, episode_total: '24' }), 2, show(season(1, 60, '2017-01-01'), season(2, 24, '2021-02-01'))), { season: 2 });
+});
+
+test('claimed season: a claim TMDB cannot refute stays, one it refutes without naming another is dropped', () => {
+  const s = show(season(1, 12, '2015-01-01'), season(2, 13, '2020-06-01'));
+  assert.deepEqual(checkClaimedSeason(row({ year: 2020 }), 2, s), { season: 2 });
+  assert.deepEqual(checkClaimedSeason(row({ year: null }), 2, s), { season: 2 });
+  assert.deepEqual(checkClaimedSeason(row(), 2, null), { season: 2 });
+  assert.deepEqual(checkClaimedSeason(row({ year: 2024 }), 2, s), { season: null, reason: 'tmdb-year-2020' });
+  // the title's season is not on TMDB: the claim stays while its year fits, otherwise neither is known
+  assert.deepEqual(checkClaimedSeason(row({ title: 'Phim A (Phần 4)' }), 2, s), { season: 2 });
+  assert.deepEqual(checkClaimedSeason(row({ title: 'Phim A (Phần 4)', year: 2024 }), 2, s), { season: null, reason: 'season-vs-title' });
+});
+
+test('claimed season: a claim dated in the very year of the record outweighs a number that counts parts', () => {
+  const s = show(season(1, 12, '2022-01-01'), season(2, 12, '2023-01-01'));
+  assert.deepEqual(checkClaimedSeason(row({ title: 'X (Mùa 2 - Phần 1)', canonical_slug: 'x-mua-2-phan-1', year: 2023 }), 2, s), { season: 2 });
+  assert.deepEqual(checkClaimedSeason(row({ title: 'X (Phần 1)', year: 2022 }), 2, s), { season: 1, corrected: true });
+});
+
+test('claimed season without a TMDB date: corrected only by a season of the exact year', () => {
+  const announced = show(season(1, 12, '2024-01-01'), season(2, 1, null));
+  assert.deepEqual(checkClaimedSeason(row({ year: 2024 }), 2, announced), { season: 1, corrected: true });
+  assert.deepEqual(checkClaimedSeason(row({ year: 2025 }), 2, announced), { season: 2 }, 'may be the new season itself');
 });

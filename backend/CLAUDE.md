@@ -61,7 +61,8 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
   another row. Every upsert runs through `createUpsertIdentityGuard`; a tuple that fails or cannot be
   checked is stripped so the provider pass decides it later.
 - A provider id is never trusted on its own: providers send one id for unrelated films. An id held by a row
-  that is a different work (`differentWork`) neither attaches the record to that row nor fills its own.
+  that is a different work (`differentWork`) neither attaches the record to that row nor fills its own. Nor is a
+  provider's season: one the record's title does not back is held against TMDB's dates before it is used.
 - `movies_imdb_identity_idx`: an imdb_id another season-less row of the same media type holds is
   never filled; when a media_type change makes the row's own imdb_id collide, the upsert clears it
   (warn `[repository] imdb … dropped on type change`) instead of failing; `undoTmdbIdentity` does the
@@ -69,6 +70,8 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
 - `movies.tmdb_identity_pinned` marks an identity a person or the audit settled; the provider pass
   never rewrites a pinned row, and `assignTmdbIdentity` never merges a row pinned without an id. A manual
   batch pins with `pin: true`.
+- A merge may pass a year or title-season conflict only when a NguonC and a KKPhim source both name that season
+  (`sourcesNameSeason`); an IMDb conflict, a pin and `audit-split` always block it.
 - `assignTmdbIdentity` never merges two rows an applied audit `move_source` split, either way round
   (`audit-split`); only undoing that move lets them join again.
 - The provider pass writes only for enabled `PROVIDER_TMDB_TIERS`; season, overwrite and merge share

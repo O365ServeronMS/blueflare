@@ -19,7 +19,8 @@
 import { mergeRatings, hasStaleTmdbScore } from './ratings.js';
 import { config } from './config.js';
 import { pool } from './db.js';
-import { nguoncSeason } from './duplicateMerge.js';
+import { episodeTotalsCompatible, nguoncSeason } from './duplicateMerge.js';
+import { seasonInSlug } from './identity.js';
 import { fetchTmdb } from './tmdb.js';
 import { writeTmdbIdentity } from './repository.js';
 
@@ -89,11 +90,17 @@ function completeness(row) {
 }
 
 /**
- * Survivor of a set of rows describing one page: most distinct provider sources, then one
- * that has KKPhim, then fuller metadata, then the oldest row. `rows[i].providers` is an array.
+ * Survivor of a set of rows describing one page: one whose slug does not name another season than `season`, then
+ * most distinct provider sources, then one that has KKPhim, then fuller metadata, then the oldest row.
+ * `rows[i].providers` is an array.
  */
-export function chooseSurvivor(rows) {
+export function chooseSurvivor(rows, season = null) {
+  const misnamed = (row) => {
+    const named = season === null ? null : seasonInSlug(row.canonical_slug);
+    return named !== null && named !== season;
+  };
   const ranked = [...rows].sort((a, b) =>
+    (Number(misnamed(a)) - Number(misnamed(b))) ||
     (b.providers.length - a.providers.length) ||
     (Number(b.providers.includes('kkphim')) - Number(a.providers.includes('kkphim'))) ||
     (completeness(b) - completeness(a)) ||
@@ -102,7 +109,8 @@ export function chooseSurvivor(rows) {
   const [first, second] = ranked;
   let reason = 'oldest-row';
   if (second) {
-    if (first.providers.length !== second.providers.length) reason = 'more-providers';
+    if (misnamed(first) !== misnamed(second)) reason = 'slug-season';
+    else if (first.providers.length !== second.providers.length) reason = 'more-providers';
     else if (first.providers.includes('kkphim') !== second.providers.includes('kkphim')) reason = 'has-kkphim';
     else if (completeness(first) !== completeness(second)) reason = 'fuller-metadata';
   }
@@ -119,6 +127,29 @@ export function mergeGuard(target, holder, source, { force = false } = {}) {
   const holderSeason = nguoncSeason(holder);
   if (targetSeason !== null && holderSeason !== null && targetSeason !== holderSeason) return 'season-differs';
   return null;
+}
+
+/** Guard refusals that rest on the page's own title or year, which can be stale from an older mix-up. */
+const PAGE_REFUSALS = new Set(['year-differs', 'season-differs']);
+
+/**
+ * One NguonC and one KKPhim source that both claim this show, both name exactly this season in their own title or
+ * slug, and are about as long: one page, whatever year or "(Phần N)" the two rows carry. KKPhim dates later
+ * seasons with the show's first year, and a page can keep the title of a source it lost.
+ * @returns {Promise<string|null>} the id of the row that holds the NguonC source, whose year is the season's.
+ */
+async function sourcesNameSeason(db, target, holder, identity, season) {
+  if (identity.mediaType !== 'tv' || season === null) return null;
+  const sources = (await db.query(
+    "SELECT movie_id, provider, provider_slug AS canonical_slug, metadata->>'title' AS title, metadata->>'episode_total' AS episode_total, " +
+    "metadata->>'tmdb_id' AS tmdb_id, metadata->>'tmdb_type' AS tmdb_type, metadata->>'tmdb_season' AS tmdb_season " +
+    'FROM movie_provider_sources WHERE movie_id = ANY($1::uuid[]) AND availability', [[target.id, holder.id]]
+  )).rows;
+  if (sources.length !== 2 || sources[0].provider === sources[1].provider || sources[0].movie_id === sources[1].movie_id) return null;
+  const same = episodeTotalsCompatible(sources[0], sources[1]) && sources.every((source) =>
+    Number(source.tmdb_id) === identity.id && source.tmdb_type === 'tv' && nguoncSeason(source) === season &&
+    (source.tmdb_season === null || Number(source.tmdb_season) === season));
+  return same ? sources.find((source) => source.provider === 'nguonc')?.movie_id ?? null : null;
 }
 
 async function providersOf(db, ids) {
@@ -187,7 +218,8 @@ async function planWith(db, movieId, input, {
   const holder = holders[0];
   if (holder.catalog_state !== 'ready') return { ...base, action: 'blocked', reason: 'holder-not-ready', season };
   const refused = mergeGuard(target, holder, source, { force: guard });
-  if (refused) return { ...base, action: 'blocked', reason: refused, season };
+  const nguoncRowId = PAGE_REFUSALS.has(refused) ? await sourcesNameSeason(db, target, holder, identity, season) : null;
+  if (refused && !nguoncRowId) return { ...base, action: 'blocked', reason: refused, season };
   // Folding them back would undo the audit's split minutes later: only undoing the move joins them again.
   if (await splitByAudit(db, target.id, holder.id)) return { ...base, action: 'blocked', reason: 'audit-split', season };
   if (respectPin && holder.tmdb_identity_pinned === true) return { ...base, action: 'blocked', reason: 'holder-pinned', season };
@@ -196,12 +228,14 @@ async function planWith(db, movieId, input, {
   if (!allowMerge) return { ...base, action: 'blocked', reason: 'merge-disabled', season, holderId: holder.id, holderSlug: holder.canonical_slug };
   const providers = await providersOf(db, [target.id, holder.id]);
   const rows = [target, holder].map((row) => ({ ...row, providers: providers.get(row.id) || [] }));
-  const { survivor, drops, reason } = chooseSurvivor(rows);
+  const { survivor, drops, reason } = chooseSurvivor(rows, season);
   const drop = drops[0];
   return {
     action: 'merge', season, identity, reason: 'survivor:' + reason,
     survivorId: survivor.id, survivorSlug: survivor.canonical_slug,
-    dropId: drop.id, dropSlug: drop.canonical_slug, target, holder, survivor, drop
+    dropId: drop.id, dropSlug: drop.canonical_slug, target, holder, survivor, drop,
+    // Years this far apart on one season: KKPhim's is the show's first year (sourcesNameSeason), NguonC's the season's.
+    year: refused === 'year-differs' ? rows.find((row) => row.id === nguoncRowId).year : null
   };
 }
 
@@ -332,8 +366,9 @@ export async function restoreUserRows(client, table, rows, movieId) {
   return rows.length - kept.length;
 }
 
-function fillPlan(survivor, drop, sourcesAfter, identity) {
+function fillPlan(survivor, drop, sourcesAfter, identity, year) {
   const values = {};
+  if (year && year !== survivor.year) values.year = year;
   for (const column of FILL_TEXT) if (blank(survivor[column]) && !blank(drop[column])) values[column] = drop[column];
   for (const column of FILL_JSON) if (blank(survivor[column]) && !blank(drop[column])) values[column] = drop[column];
   if (blank(survivor.thumb_source_url) && !blank(drop.thumb_source_url)) {
@@ -425,7 +460,7 @@ async function mergeRows(client, plan, { source, evidence, reason = null }) {
     }
   }
   const sourcesAfter = (await q('SELECT DISTINCT provider FROM movie_provider_sources WHERE movie_id=$1', [survivor.id])).rows.map((r) => r.provider);
-  const fill = fillPlan(survivor, drop, sourcesAfter, identity);
+  const fill = fillPlan(survivor, drop, sourcesAfter, identity, plan.year);
   const changedBefore = pickColumns(survivor, Object.keys(fill));
   await setColumns(client, survivor.id, fill);
 

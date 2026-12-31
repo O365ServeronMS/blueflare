@@ -32,7 +32,7 @@ test('movies never have a season; series need an evident one and are never guess
 
 const row = (over) => ({ id: 'id-' + Math.random(), providers: [], created_at: '2024-01-01T00:00:00Z', ...over });
 
-test('survivor: most providers, then KKPhim, then fuller metadata, then oldest', () => {
+test('survivor: a slug of no other season, then most providers, then KKPhim, then fuller metadata, then oldest', () => {
   const two = row({ id: 'a', providers: ['kkphim', 'nguonc'] });
   const one = row({ id: 'b', providers: ['kkphim'] });
   assert.deepEqual([chooseSurvivor([one, two]).survivor.id, chooseSurvivor([one, two]).reason], ['a', 'more-providers']);
@@ -43,6 +43,11 @@ test('survivor: most providers, then KKPhim, then fuller metadata, then oldest',
   const older = row({ id: 'e', providers: ['kkphim'], created_at: '2020-01-01T00:00:00Z' });
   assert.deepEqual([chooseSurvivor([one, older]).survivor.id, chooseSurvivor([one, older]).reason], ['e', 'oldest-row']);
   assert.equal(chooseSurvivor([one, older, two]).drops.length, 2);
+  // Before all of them: a page whose slug names another season would keep a wrong address.
+  const stale = row({ id: 'f', providers: ['kkphim', 'nguonc'], canonical_slug: 'ca-do-phan-3' });
+  const named = row({ id: 'g', providers: ['nguonc'], canonical_slug: 'ca-do-phan-1-2025' });
+  assert.deepEqual([chooseSurvivor([stale, named], 1).survivor.id, chooseSurvivor([stale, named], 1).reason], ['g', 'slug-season']);
+  assert.equal(chooseSurvivor([stale, named]).survivor.id, 'f', 'without a season the slug says nothing');
 });
 
 test('an inferred identity is not folded into a row with another imdb id or a distant year', () => {
@@ -555,4 +560,38 @@ dbTest('migration 040 pins rows settled by the catalog audit or an undo, and not
   await pool.query(sql);
   const pins = (await pool.query("SELECT canonical_slug, tmdb_identity_pinned p FROM movies WHERE canonical_slug IN ('audited','restored','undone','plain') ORDER BY 1")).rows;
   assert.deepEqual(pins.map((r) => [r.canonical_slug, r.p]), [['audited', true], ['plain', null], ['restored', true], ['undone', true]]);
+});
+
+dbTest('two sources that both name the season join their pages whatever year or title the pages carry; anything less stays blocked', async () => {
+  let id = 5000;
+  const pair = async ({ page = {}, holder = {}, nguonc = {}, kkphim = {}, extra = null, flip = false } = {}) => {
+    id += 1;
+    const tv = { media_type: 'tv', display_type: 'series' };
+    const mine = await movie({ ...tv, slug: 'opm-' + id + '-phan-3', title: 'One Punch Man (Phần 3)', year: 2025, ...page });
+    const theirs = await movie({ ...tv, slug: 'dam-' + id + '-phan-3', title: 'Đấm Phát (Phần 3)', year: 2015,
+      tmdb_id: id, tmdb_media_type: 'tv', tmdb_season_number: 3, ...holder });
+    const live = async (row, provider, slug, meta) => pool.query('UPDATE movie_provider_sources SET metadata=$2::jsonb WHERE id=$1',
+      [await source(row.id, provider, slug + '-' + id), { tmdb_id: id, tmdb_type: 'tv', episode_total: '12', title: 'X (Phần 3)', ...meta }]);
+    await live(flip ? theirs : mine, 'nguonc', 'n', nguonc);
+    await live(flip ? mine : theirs, 'kkphim', 'k', { tmdb_season: 3, ...kkphim });
+    if (extra) await live(theirs, 'kkphim', 'k2', extra);
+    if (flip) await pool.query('UPDATE movie_provider_sources SET availability=false WHERE id=$1', [await source(mine.id, 'nguonc', 'old-' + id)]);
+    const result = await identity.assignTmdbIdentity(mine.id, { tmdbId: id, mediaType: 'tv', season: 3 }, { source: 'provider', guard: true });
+    return result.action === 'merged' ? result.survivorSlug.replace(/-\d{4}-/, ':') : result.reason;
+  };
+  assert.equal(await pair(), 'dam:phan-3');
+  const [kept, merge] = [await one("SELECT * FROM movies WHERE tmdb_id=5001"), await one("SELECT id FROM tmdb_identity_changes WHERE kind='merge'")];
+  assert.deepEqual([kept.title, kept.year], ['Đấm Phát (Phần 3)', 2025], 'NguonC dates the season, KKPhim the show');
+  assert.equal((await identity.undoTmdbIdentity(merge.id)).action, 'undone');
+  assert.equal((await one("SELECT year FROM movies WHERE tmdb_id=5001")).year, 2015);
+  await pair({ flip: true, page: { year: 2015 }, holder: { year: 2025 } });
+  assert.equal((await one("SELECT year FROM movies WHERE tmdb_id=5002")).year, 2025, 'a page that only kept a dead NguonC source does not date the season');
+  assert.equal(await pair({ holder: { slug: 'dam-5003-phan-1', title: 'Đấm Phát (Phần 1)' } }), 'opm:phan-3', 'a stale title does not block, a stale slug does not survive');
+  assert.equal(await pair({ kkphim: { title: 'X (Phần 1)' } }), 'year-differs', 'the KKPhim record itself is another season');
+  assert.equal(await pair({ kkphim: { title: 'X' } }), 'year-differs', 'the season rests on the claim alone');
+  assert.equal(await pair({ kkphim: { tmdb_season: 2 } }), 'year-differs');
+  assert.equal(await pair({ nguonc: { tmdb_id: 1 } }), 'year-differs');
+  assert.equal(await pair({ kkphim: { episode_total: '72' } }), 'year-differs');
+  assert.equal(await pair({ extra: { title: 'X (Phần 3)' } }), 'year-differs', 'a page holding two KKPhim sources is a mix-up of its own');
+  assert.equal(await pair({ page: { imdb_id: 'tt0000001' }, holder: { imdb_id: 'tt0000002' } }), 'imdb-differs');
 });

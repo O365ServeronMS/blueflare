@@ -35,6 +35,7 @@ import { mergeRecommendationIds, recommendationSource, combineRecommendationRows
 import { personSlug } from './people.js';
 import { episodeTotalsCompatible, nguoncSeason, slugsAgree } from './duplicateMerge.js';
 import { typeConflict, upsertIdentityView } from './providerIdentity.js';
+import { declaredSeasons } from './tmdbSeasonInfer.js';
 import { SCORE_MARKS, SUMMARY_MIN_SOURCE_CHARS } from './reviewSummary.js';
 import { DESCRIPTION_MIN_CHARS } from './tmdbDescriptions.js';
 
@@ -227,7 +228,47 @@ async function findStrongIdentity(client, incoming) {
     if (result.rowCount) return result.rows[0];
     return null;
   }
+  // A tv id without a season still names the show: look among its pages before the imdb id picks any season.
+  if (incoming.tmdbId && incoming.tmdbMediaType === 'tv') {
+    const twin = await findTwinPage({
+      year: incoming.year, episode_total: incoming.episodeTotal,
+      title: incoming.title, original_title: incoming.originalTitle, canonical_slug: incoming.providerSlug,
+      normalized_title: incoming.normalizedTitle, normalized_original_title: incoming.normalizedOriginalTitle
+    }, Number(incoming.tmdbId), { db: client });
+    if (twin && !identityConflict(twin, incoming, null)) return twin;
+  }
   return findByImdb(client, incoming);
+}
+
+const TWIN_EPISODE_RATIO = 1.1;
+const episodesIn = (value) => Number(/\d+/.exec(String(value ?? ''))?.[0] ?? 0);
+
+/**
+ * The page of TMDB show `tmdbId` that is this same tv record although the record names no season: same title in
+ * either language, same year, episode totals within 10%. A provider's season for such a page can be wrong, so
+ * TMDB's dates do not lead here. Null unless exactly one page fits, and null when that page or one of its sources
+ * names a later season the record does not name: two seasons of one year can share everything else.
+ * `row` has movies' column names.
+ */
+export async function findTwinPage(row, tmdbId, { db = pool } = {}) {
+  const episodes = episodesIn(row.episode_total);
+  if (!row.year || !episodes) return null;
+  const result = await db.query(
+    "SELECT * FROM movies WHERE tmdb_id=$1 AND tmdb_media_type='tv' AND tmdb_season_number IS NOT NULL AND year=$2 " +
+    "AND catalog_state='ready' AND id IS DISTINCT FROM $3 AND (normalized_title=$4 OR normalized_original_title=$5) ORDER BY id LIMIT 20",
+    [tmdbId, row.year, row.id ?? null, row.normalized_title || null, row.normalized_original_title || null]
+  );
+  const twins = result.rows.filter((page) => {
+    const have = episodesIn(page.episode_total);
+    return have > 0 && Math.max(have, episodes) / Math.min(have, episodes) <= TWIN_EPISODE_RATIO;
+  });
+  if (twins.length !== 1) return null;
+  const sources = (await db.query(
+    "SELECT provider_slug AS canonical_slug, metadata->>'title' AS title, metadata->>'original_title' AS original_title " +
+    'FROM movie_provider_sources WHERE movie_id=$1 AND availability', [twins[0].id]
+  )).rows;
+  const own = declaredSeasons(row);
+  return [twins[0], ...sources].flatMap(declaredSeasons).some((season) => season > 1 && !own.includes(season)) ? null : twins[0];
 }
 
 // A tv IMDb id names the whole series, so every season row carries it: pick the

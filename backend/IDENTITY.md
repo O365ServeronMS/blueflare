@@ -20,6 +20,14 @@ Goal: one row per TMDB movie or tv season. A **verified identity** is `tmdb_id` 
 - Two rows an applied audit `move_source` split (its `before.movieId` and `after.movieId`, either way round) are
   never merged again, not even by the audit's `merge_rows` (blocked `audit-split`), until the move is undone. The
   duplicate merge does not check it, and a match that lands before the action row is recorded still merges.
+- A merge is refused (`mergeGuard`: `year-differs`, `season-differs`, `imdb-differs`) when the two rows contradict
+  each other. Year and season give way (`sourcesNameSeason`) when the two rows hold one NguonC and one KKPhim source that
+  claim the show, name exactly this season in title or slug and are about as long: KKPhim dates later seasons with
+  the show's first year, and a page can keep the title of a source it lost. When the years differ by more
+  than one, the page takes the year of the row that holds the NguonC source.
+  `imdb-differs`, `audit-split` and pins always block.
+- Survivor of a merge (`chooseSurvivor`): a slug that names no other season, then most providers, then KKPhim, then
+  fuller metadata, then the oldest row.
 - A season change resets the row's TMDB artwork like any identity change.
 - `movies_imdb_identity_idx` (008): unique (`imdb_id`, `media_type`) where `imdb_id` is set and
   `tmdb_season_number` is null. `undoTmdbIdentity` reports a dropped imdb id as `imdbCleared`.
@@ -29,7 +37,7 @@ Goal: one row per TMDB movie or tv season. A **verified identity** is `tmdb_id` 
 `upsertCanonical` (`repository.js`) picks a row in this order:
 
 0. An existing source attachment (provider + provider slug) keeps its row; steps 1-5 only run when none is.
-1. Exact TMDB tuple (id, media type, season). 2. Exact IMDb id + media family.
+1. Exact TMDB tuple (id, media type, season); for a tv id without a season, its twin page (below). 2. Exact IMDb id + media family.
 3. Normalized original title + year + media family. 4. Normalized Vietnamese title + year + media family.
 5. Token similarity >= 0.96 with the same year and media family.
 
@@ -37,6 +45,10 @@ Steps 3-5 match only season-less rows. Before them a NguonC record tries its own
 title, year and type, season parsed from title/slug (default 1), a single `ready` candidate with agreeing
 slugs and compatible episode totals. A candidate from steps 2-5 whose TMDB tuple contradicts the record
 is rejected (warn `[repository] identity candidate rejected`).
+
+**Twin page** (`findTwinPage`): the one `ready` page with a season (whatever it is) of the same TMDB show, with the
+same year, the same title in either language and episode totals within 10%. Several such pages, a missing year or
+total, or a page or source of it naming a later season the record does not name, mean no twin.
 
 Fill details (the rules are in [backend/CLAUDE.md](CLAUDE.md#identity)):
 
@@ -47,7 +59,8 @@ Fill details (the rules are in [backend/CLAUDE.md](CLAUDE.md#identity)):
   the `PROVIDER_TMDB_VERIFY` year check, at most `PROVIDER_TMDB_LOOKUPS_PER_CYCLE` per cycle. When TMDB
   names another year, the lookup fails or the budget is spent, the imdb id sent along may still find the
   film's row (step 2) but is not stored (`imdbUnverified`). A TMDB 404, or no TMDB key, strips only the
-  tuple; `PROVIDER_TMDB_VERIFY=false` skips the guard and both ids are used.
+  tuple; `PROVIDER_TMDB_VERIFY=false` skips the guard and both ids are used. The same `/tv` answer runs the
+  season check (below): a corrected season is used to find the page and for the fill, a refused one counts as unverified.
 - **Foreign ids** (`withoutForeignIds`): KKPhim sends one TMDB+IMDb pair for unrelated films (one pair came
   with 22). Before steps 1-2 the row holding the id is compared with the record
   (`identity.js differentWork`: years more than one apart and no related title); a different work's ids are
@@ -70,11 +83,26 @@ Both providers publish `tmdb {id, type, season}` and `imdb {id}` on list and det
   - disagreeing ids, one provider against a held id, and a type contradiction go to the AI match as
     candidates (`providers-disagree`, `single-vs-existing`, `type-mismatch`);
   - season disagreements go to the audit (`provider-season`, NguonC `tmdb-mismatch`) or the monthly
-    season batch (`season-unresolved`); a stored season is rewritten only on two agreeing signals, and a
-    provider's null season never clears one;
-  - a tv id without season uses TMDB `/tv`, an IMDb-only row `/find`;
+    season batch (`season-unresolved`); a stored season is rewritten only on two agreeing signals (a season
+    TMDB corrected brings TMDB's when the stored one rests on the corrected claim), and a provider's null
+    season never clears one;
+  - a tv id without season uses TMDB `/tv`, then for a row without an id its twin page (`twin-page`); an IMDb-only
+    row uses `/find`;
   - an IMDb conflict (`imdb-conflict`) includes two providers naming different imdb ids when one
     matches the row.
+- **Season check** (`checkClaimedSeason`, `PROVIDER_TMDB_VERIFY`, unpinned rows only): KKPhim puts one
+  season's number on every season of some shows. A claim is checked with `/tv/{id}` when the record's title or
+  slug names another season, or names none and the claim is 2 or later. The season the title names wins when
+  TMDB dates it within one year of the record, unless only the claimed one is dated in the record's very year
+  (a part number). Without one, a claim dated in the record's year stands, else the season the inference below
+  finds replaces it (a claim TMDB does not date yet: only by a season dated in the record's year). A claim
+  TMDB dates more than a year away is dropped (the id then counts as one without a season); one TMDB cannot
+  refute stays. A corrected record beside another one from the same provider that is not of that season (or
+  names none), or beside the other provider's record whose title names another, means a page of several
+  seasons: `season-disagree`, nothing written. The audit cannot take such a page apart (its move ends
+  `landed-on-same-row`); a `split-mixed-rows.mjs` plan can. A merge waits (`blocked`, `holder-season`) while
+  the page holding the season has a claim this check moves elsewhere. Without TMDB claims are taken as sent
+  and checked once it is there. Evidence: `seasonChecks`.
 - **Year check** (`PROVIDER_TMDB_VERIFY`, default on): a fill resting on one provider (`single-provider`,
   `season-unknown` with its `/tv` body, or `imdb-find` for an IMDb-only row) is written only when the TMDB title is within one year of the
   row (a known season's air date for tv); an unaired title or a row without a year passes. Otherwise
@@ -86,7 +114,9 @@ Both providers publish `tmdb {id, type, season}` and `imdb {id}` on list and det
   pending/planned/done/blocked; outcome `would-assign`, `would-merge:<slug>`, `assigned`,
   `imdb-conflict`, …). A row whose fingerprint (claims + row tuple + pin + mode/tiers, taken after the
   decision's own writes) is unchanged is not re-decided; it has no rule version, so a rule change
-  re-decides a row only when its claims or row change.
+  re-decides a row only when its claims or row change. Two exceptions: a row with a season to check carries
+  `:season-check` in its fingerprint, and a blocked assign or a pending season question is asked again after
+  7 days (`REVIEW_RETRY_MS`), because it also rests on other rows and on TMDB's season list.
 - Rollout on a new install: full `dry-run` walk, review the CSV, then `fill`, then `season,overwrite`,
   then `merge`.
 
@@ -96,8 +126,7 @@ Both providers publish `tmdb {id, type, season}` and `imdb {id}` on list and det
   `tmdb_match_*` only (credits and lookup fixes, never artwork); `correctGuessedLookupIds` then fixes
   `tmdb_lookup_id` guesses it contradicts.
 - `promoteVerifiedMatches` (`TMDB_IDENTITY_MODE=off|dry-run|apply`, default `off`) turns verified
-  `tmdb_match_*` into a real `tmdb_id`: assign, or merge into the row holding it (survivor = most
-  providers). Dry-run is the report script's job, so the cycle runs it only in `apply`. A failed season
+  `tmdb_match_*` into a real `tmdb_id`: assign, or merge into the row holding it. Dry-run is the report script's job, so the cycle runs it only in `apply`. A failed season
   lookup defers the row to the next cycle; only an answer may block it.
 
 ## Season inference

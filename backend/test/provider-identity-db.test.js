@@ -54,6 +54,22 @@ dbTest('provider identity SQL: claims refresh, row listing, review upsert, imdb 
   const listed = (await sync.listProviderIdentityRows(1000)).find((row) => row.id === a);
   assert.deepEqual([listed.review_key, listed.review_status], ['k2', 'done']);
 
+  // A blocked assign and a season question are asked again on a timer, so they count from their last answer.
+  const moves = async (entry) => {
+    await sync.saveProviderReview({ movieId: a, key: 'k4', ...entry });
+    await pool.query("UPDATE provider_identity_reviews SET decided_at = now() - interval '8 days' WHERE movie_id=$1", [a]);
+    const before = await decidedAt();
+    await sync.saveProviderReview({ movieId: a, key: 'k4', ...entry });
+    return (await decidedAt()) > before;
+  };
+  assert.equal(await moves({ action: 'assign', reason: 'single-provider', tier: 'fill', status: 'blocked', outcome: 'year-differs' }), true);
+  assert.equal(await moves({ action: 'queue', reason: 'season-unresolved', status: 'pending', outcome: 'ambiguous' }), true);
+  assert.equal(await moves({ action: 'queue', reason: 'providers-disagree', status: 'pending', candidates: [{ id: 1, type: 'movie' }] }), false);
+  const due = (await sync.listProviderIdentityRows(1000)).find((row) => row.id === a);
+  assert.deepEqual([due.review_action, due.review_reason, due.review_decided_at instanceof Date], ['queue', 'providers-disagree', true]);
+  assert.deepEqual([due.provider_claims[0].slug, due.provider_claims[0].title], ['pid-a-kk', 'A']);
+  await sync.saveProviderReview({ movieId: a, key: 'k2', action: 'assign', reason: 'providers-agree', tier: 'fill', status: 'done', outcome: 'assigned' });
+
   // imdb: filled when free, refused when another season-less row of the family holds it.
   assert.equal(await sync.fillImdbId({ id: a }, 'tt7777777'), false);
   assert.equal(await sync.fillImdbId({ id: a }, 'tt1234567'), true);
@@ -115,4 +131,35 @@ dbTest('AI match review listing and resolution on a real database', async () => 
   assert.deepEqual([row.status, row.outcome, row.resolved_at !== null], ['done', 'ai-confirmed', true]);
   assert.deepEqual(await ours('apply'), []);
 
+});
+
+dbTest('two seasons end on two pages whichever of them the pass reads first', async () => {
+  const { resolveProviderIdentities, resetProviderIdentityCursor, listProviderIdentityRows } = await import('../src/providerIdentitySync.js');
+  const { config } = await import('../src/config.js');
+  // KKPhim numbers its first season 2; NguonC's record is the real second one.
+  const add = async (slug, title, year, provider, meta, held = null) => {
+    const id = (await pool.query("INSERT INTO movies (canonical_slug, title, normalized_title, year, media_type, display_type, episode_total, catalog_state, tmdb_id, tmdb_media_type, tmdb_season_number) " +
+      "VALUES ($1, $2, $1, $3, 'tv', 'series', '12', 'ready', $4, $5, $6) RETURNING id", [slug, title, year, held && 70, held && 'tv', held])).rows[0].id;
+    await pool.query('INSERT INTO movie_provider_sources (movie_id, provider, provider_movie_id, provider_slug, priority, metadata) VALUES ($1,$2,$3,$3,1,$4::jsonb)',
+      [id, provider, slug, { title, year, episode_total: '12', tmdb_id: 70, tmdb_type: 'tv', ...meta }]);
+  };
+  const show = { number_of_seasons: 2, first_air_date: '2023-01-01', seasons: [1, 2].map((n) => ({ season_number: n, episode_count: 12, air_date: (2022 + n) + '-01-01' })) };
+  const settings = { ...config, providerTmdbMode: 'apply', providerTmdbTiers: ['fill', 'season', 'overwrite', 'merge'], providerTmdbVerify: true, providerTmdbBatch: 100, providerTmdbLookupsPerCycle: 100, providerTmdbOverwritePerDay: 100 };
+  const pass = async (reverse) => {
+    resetProviderIdentityCursor();
+    return resolveProviderIdentities({ settings, client: { get: async () => show }, list: async (...args) => {
+      const rows = await listProviderIdentityRows(...args);
+      return rows.sort((a, b) => (a.canonical_slug < b.canonical_slug ? -1 : 1) * (reverse ? -1 : 1));
+    } });
+  };
+  for (const reverse of [false, true]) {
+    await pool.query('TRUNCATE movies CASCADE');
+    await add('x', 'X', 2023, 'kkphim', { tmdb_season: 2 }, 2);
+    await add('x-phan-2', 'X (Phần 2)', 2024, 'nguonc', {});
+    await pass(reverse);
+    await pool.query("UPDATE provider_identity_reviews SET decided_at = decided_at - interval '8 days'");
+    await pass(reverse);
+    assert.deepEqual((await pool.query('SELECT canonical_slug, tmdb_season_number AS s FROM movies ORDER BY 1')).rows,
+      [{ canonical_slug: 'x', s: 1 }, { canonical_slug: 'x-phan-2', s: 2 }], 'reverse ' + reverse);
+  }
 });

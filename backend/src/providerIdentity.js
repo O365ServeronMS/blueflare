@@ -160,6 +160,12 @@ export function decideProviderIdentity({ row, claims }) {
     for (const claim of group.claims) {
       if (claim.season) seasons.set(claim.season, (seasons.get(claim.season) || new Set()).add(claim.provider));
     }
+    // TMDB gave one record another season than the record beside it from the same provider: the page is several
+    // seasons in one, and rewriting or merging it would carry the others along.
+    // So is a page whose other provider names another season in its own title.
+    const mixed = valid.some((claim) => claim.corrected && valid.some((other) => other !== claim &&
+      ((other.provider === claim.provider && other.season !== claim.season) || (other.named && other.named !== claim.season))));
+    if (mixed) return result({ action: pinned ? 'blocked' : 'queue', reason: pinned ? 'pinned' : 'season-disagree', candidates, seasons: [...seasons.keys()].sort((a, b) => a - b) });
     if (seasons.size > 1) {
       if (marker && seasons.has(marker)) {
         season = marker;
@@ -174,7 +180,9 @@ export function decideProviderIdentity({ row, claims }) {
         return result({ action: pinned ? 'blocked' : 'queue', reason: pinned ? 'pinned' : 'season-vs-title', candidates, seasons: [only], marker });
       }
       season = only;
-      seasonSupport = who.size + (marker === only ? 1 : 0);
+      // A claim TMDB itself corrected (checkClaimedSeason) carries TMDB's word next to the provider's, against a
+      // stored season that rests on that same claim. A season stored from elsewhere is not refuted by it.
+      seasonSupport = who.size + (marker === only ? 1 : 0) + (group.claims.some((claim) => claim.corrected && claim.claimed === have?.season) ? 1 : 0);
     } else if (marker) {
       season = marker;
       seasonSupport = 1;

@@ -34,6 +34,8 @@ function harness(rows, settings = {}, extra = {}) {
     },
     countOverwrites: async () => 0,
     fillImdb: async (row, id) => { imdb.push([row.id, id]); return true; },
+    findTwin: async () => null,
+    findHolder: async () => null,
     client: { get: async () => null },
     ...extra
   };
@@ -397,4 +399,179 @@ test('resolve: a title found through an imdb id alone must fit the year too', as
   };
   assert.deepEqual(await run('2024-05-05'), [1, 1, 'imdb-find']);
   assert.deepEqual(await run('1990-05-05'), [0, 0, 'provider-unverified']);
+});
+
+// ---- seasons a provider numbered wrong ---------------------------------------------------------
+
+const airing = (...years) => ({ number_of_seasons: years.length, first_air_date: years[0] + '-01-01',
+  seasons: years.map((year, i) => ({ season_number: i + 1, episode_count: 24, air_date: year + '-02-01' })) });
+const sourced = (entry, record) => ({ ...entry, ...record });
+const heldSeason = (number, record, extra = {}) => show({
+  tmdb_id: 30, tmdb_media_type: 'tv', tmdb_season_number: number, year: 2020, episode_total: '24',
+  provider_claims: [sourced(claim('kkphim', 30, 'tv', number), record)], ...extra
+});
+const checking = { providerTmdbVerify: true, providerTmdbTiers: ['fill', 'season'] };
+
+test('a stored season that rests on a wrong KKPhim number is rewritten on TMDB\'s word, with the check in the evidence', async () => {
+  const row = heldSeason(2, { slug: 'cong-tu', title: 'Công Tử', year: 2020, episode_total: '24' });
+  const h = harness([row], checking, { client: { get: async () => airing(2020, 2024) } });
+  const stats = await resolveProviderIdentities(h.deps);
+  assert.equal(stats.assigned, 1);
+  assert.deepEqual(h.assigns[0].input, { tmdbId: 30, mediaType: 'tv', season: 1 });
+  assert.equal(h.assigns[0].options.replace, true);
+  assert.equal(h.assigns[0].options.evidence.tier, 'season');
+  assert.deepEqual(h.assigns[0].options.evidence.seasonChecks, [{ slug: 'cong-tu', claimed: 2, season: 1 }]);
+  assert.equal(h.assigns[0].options.evidence.claims[0].season, 2, 'the evidence keeps what the provider sent');
+});
+
+test('the season check asks TMDB only for a claim the source\'s own title does not repeat', async () => {
+  const gets = [];
+  const client = { get: async (path) => { gets.push(path); return airing(2020, 2024); } };
+  const rows = [
+    heldSeason(2, { slug: 'a-phan-2', title: 'A (Phần 2)', year: 2020, episode_total: '24' }, { id: 'a' }),
+    heldSeason(1, { slug: 'b', title: 'B', year: 1999, episode_total: '24' }, { id: 'b' }),
+    heldSeason(2, { slug: 'c', title: 'C', year: 2020, episode_total: '24' }, { id: 'c', tmdb_identity_pinned: true })
+  ];
+  const h = harness(rows, checking, { client });
+  const stats = await resolveProviderIdentities(h.deps);
+  assert.deepEqual([gets, stats.noop, h.assigns.length], [[], 3, 0]);
+});
+
+test('a season TMDB could not be asked about is deferred, not confirmed; the row is decided once more under the check', async () => {
+  const row = heldSeason(2, { slug: 'cong-tu', title: 'Công Tử', year: 2024, episode_total: '24' });
+  const claims = row.provider_claims.map((entry) => claimFromMetadata(entry.provider, entry.meta));
+  row.review_key = reviewFingerprint(row, claims, { ...base, ...checking });
+  const down = harness([row], checking, { client: { get: async () => { throw new Error('timeout'); } } });
+  const failed = await resolveProviderIdentities(down.deps);
+  assert.deepEqual([failed.capped, failed.reasons['lookup-deferred'], down.saved.length], [1, 1, 0]);
+  const up = harness([row], checking, { client: { get: async () => airing(2020, 2024) } });
+  assert.equal((await resolveProviderIdentities(up.deps)).noop, 1);
+  row.review_key = up.saved[0].key;
+  assert.equal((await resolveProviderIdentities(harness([row], checking).deps)).skipped, 1);
+});
+
+test('without TMDB a doubtful season is decided as claimed instead of waiting for ever, and once more when TMDB is there', async () => {
+  const row = heldSeason(2, { slug: 'cong-tu', title: 'Công Tử', year: 2020, episode_total: '24' });
+  const off = harness([row], { ...checking, tmdbEnabled: false }, { client: null });
+  const stats = await resolveProviderIdentities(off.deps);
+  assert.deepEqual([stats.capped, stats.noop, off.saved.length], [0, 1, 1]);
+  row.review_key = off.saved[0].key;
+  assert.equal((await resolveProviderIdentities(harness([row], checking, { client: { get: async () => airing(2020, 2024) } }).deps)).checked, 1);
+});
+
+test('two sources of one page that are different seasons are queued for the audit', async () => {
+  const row = heldSeason(2, { slug: 'ha-than-2', title: 'Hạ Thần 2', year: 2024, episode_total: '24' });
+  row.provider_claims.push(sourced(claim('kkphim', 30, 'tv', 2), { slug: 'ha-than', title: 'Hạ Thần', year: 2020, episode_total: '24' }));
+  const h = harness([row], checking, { client: { get: async () => airing(2020, 2024) } });
+  await resolveProviderIdentities(h.deps);
+  assert.deepEqual([h.saved[0].reason, h.saved[0].status, h.saved[0].outcome], ['season-disagree', 'pending', 'seasons:1,2']);
+});
+
+test('a decision resting on another row or on TMDB\'s season list is asked again after a week; a settled or pinned one is not', () => {
+  const now = Date.parse('2026-12-30T00:00:00Z');
+  const review = (status, action, reason, days) => ({
+    review_key: 'k#x', review_status: status, review_action: action, review_reason: reason, review_decided_at: new Date(now - days * 86_400_000)
+  });
+  const unchanged = (...args) => reviewUnchanged(review(...args), 'k#x', now);
+  assert.equal(unchanged('blocked', 'assign', 'single-provider', 6), true);
+  assert.equal(unchanged('blocked', 'assign', 'single-provider', 7), false);
+  assert.equal(unchanged('pending', 'queue', 'season-unresolved', 8), false);
+  assert.equal(unchanged('pending', 'queue', 'season-vs-title', 8), false);
+  assert.equal(unchanged('pending', 'queue', 'providers-disagree', 99), true, 'the AI match ranks these');
+  assert.equal(unchanged('blocked', 'blocked', 'pinned', 99), true);
+  assert.equal(unchanged('done', 'assign', 'single-provider', 99), true);
+});
+
+test('an unresolved season joins the one page of the show that is the same record; a failed look-up decides nothing', async () => {
+  const row = show({ provider_claims: [claim('nguonc', 20, 'tv')] });
+  const client = { get: async () => ({ number_of_seasons: 3, seasons: [] }) };
+  const asked = [];
+  const found = harness([row], { providerTmdbVerify: true }, { client, findTwin: async (r, id) => { asked.push([r.id, id]); return { canonical_slug: 'bo-kk', tmdb_season_number: 2 }; } });
+  await resolveProviderIdentities(found.deps);
+  assert.deepEqual(asked, [['m1', 20]]);
+  assert.deepEqual(found.assigns[0].input, { tmdbId: 20, mediaType: 'tv', season: 2 });
+  assert.deepEqual([found.assigns[0].options.guard, found.saved[0].reason, found.assigns[0].options.evidence.seasonFrom], [true, 'twin-page', 'twin:bo-kk']);
+  const broken = harness([row], {}, { client, findTwin: async () => { throw new Error('db'); } });
+  const stats = await resolveProviderIdentities(broken.deps);
+  assert.deepEqual([stats.errors, stats.capped, broken.saved.length, broken.assigns.length], [1, 1, 0, 0]);
+});
+
+test('upsert guard: a season KKPhim numbered wrong is replaced, one that fits nowhere strips the tuple', async () => {
+  const tv = (extra) => incomingFilm({ tmdbId: 7, tmdbMediaType: 'tv', tmdbSeasonNumber: 2, title: 'Bộ', episodeTotal: '24', metadata: { tmdb_season: 2 }, ...extra });
+  const guard = () => guardHarness({ bodies: { '/tv/7': airing(2020, 2024) } }).guard;
+  const fixed = await guard()(tv({ year: 2020 }));
+  assert.deepEqual([fixed.tmdbId, fixed.tmdbSeasonNumber, fixed.imdbUnverified, fixed.metadata.tmdb_season], [7, 1, undefined, 2]);
+  assert.equal((await guard()(tv({ year: 2024 }))).tmdbSeasonNumber, 2);
+  const lost = await guard()(tv({ year: 2010 }));
+  assert.deepEqual([lost.tmdbId, lost.imdbId, lost.imdbUnverified], [null, 'tt1', true]);
+  // The row it sits on has the claimed season's year from another source: the record's own year still decides.
+  const mixed = guardHarness({ existing: { year: 2024, tmdb_id: null, tmdb_identity_pinned: null }, bodies: { '/tv/7': airing(2020, 2024) } });
+  assert.equal((await mixed.guard(tv({ year: 2010 }))).tmdbId, null);
+});
+
+test('a row an earlier merge of the batch deleted is not decided: its review would name no movie', async () => {
+  const rows = [film({ id: 'a', provider_claims: [claim('nguonc', 10)] }), film({ id: 'b', tmdb_id: 10, tmdb_media_type: 'movie', provider_claims: [claim('kkphim', 10)] })];
+  const h = harness(rows, { providerTmdbTiers: ['fill', 'merge'] }, {
+    assign: async () => ({ action: 'merged', survivorId: 'a', dropId: 'b', dropSlug: 'kk', slugs: ['nc', 'kk'] })
+  });
+  const stats = await resolveProviderIdentities(h.deps);
+  assert.deepEqual([stats.merged, stats.checked, h.saved.map((entry) => entry.movieId), stats.slugs], [1, 1, ['a'], ['nc', 'kk']]);
+});
+
+test('a page of several seasons is never rewritten or merged on one record\'s corrected season', async () => {
+  // cuoc-dieu-hanh-trigun-phan-2 held both seasons under the title "(Phần 1)": the marker sent the whole page to season 1.
+  const client = { get: async () => airing(2020, 2024) };
+  const page = (other) => {
+    const row = heldSeason(2, { slug: 'trigun-phan-1', title: 'Trigun (Phần 1)', year: 2020, episode_total: '24' }, { title: 'Trigun (Phần 1)' });
+    row.provider_claims.push(other);
+    return row;
+  };
+  const run = async (row) => { const h = harness([row], checking, { client }); await resolveProviderIdentities(h.deps); return h; };
+  const second = await run(page(sourced(claim('kkphim', 30, 'tv', 2), { slug: 'trigun-phan-2', title: 'Trigun (Phần 2)', year: 2024 })));
+  assert.deepEqual([second.assigns.length, second.saved[0].reason, second.saved[0].status], [0, 'season-disagree', 'pending']);
+  const silent = await run(page(sourced(claim('kkphim', null), { slug: 'trigun-ban-khac', title: 'Trigun', year: 2021 })));
+  assert.deepEqual([silent.assigns.length, silent.saved[0].reason], [0, 'season-disagree'], 'a record without ids may be another season');
+  const nguonc = await run(page(sourced(claim('nguonc', 30, 'tv'), { slug: 'trigun', title: 'Trigun', year: 2020 })));
+  assert.deepEqual(nguonc.assigns[0].input, { tmdbId: 30, mediaType: 'tv', season: 1 }, 'the other provider\'s record is no second season');
+});
+
+test('a correction outvotes a stored season only when that season rests on the claim it corrects', async () => {
+  // sieu-nhan-vu-tru: season 6 was settled from elsewhere, KKPhim claims 30 and dates the page with the show's first years.
+  const row = { ...heldSeason(30, { slug: 'sieu-nhan', title: 'Siêu Nhân', year: 2020, episode_total: '24' }), tmdb_season_number: 2 };
+  const h = harness([row], checking, { client: { get: async () => airing(2020, 2024) } });
+  await resolveProviderIdentities(h.deps);
+  assert.deepEqual([h.assigns.length, h.saved[0].reason], [0, 'season-single-dissent']);
+});
+
+test('a season the other provider\'s title contradicts is not corrected into it', async () => {
+  const row = heldSeason(2, { slug: 'x', title: 'X', year: 2020, episode_total: '24' });
+  row.provider_claims.push(sourced(claim('nguonc', 30, 'tv'), { slug: 'x-phan-2', title: 'X (Phần 2)', year: 2020, episode_total: '24' }));
+  const h = harness([row], checking, { client: { get: async () => airing(2020, 2024) } });
+  await resolveProviderIdentities(h.deps);
+  assert.deepEqual([h.assigns.length, h.saved[0].reason], [0, 'season-disagree']);
+});
+
+test('no season is taken from a page TMDB is about to move, and an unanswered look-up decides nothing', async () => {
+  const row = show({ id: 'nc', title: 'X (Phần 2)', canonical_slug: 'x-phan-2', year: 2021, episode_total: '24',
+    provider_claims: [sourced(claim('nguonc', 30, 'tv'), { slug: 'x-phan-2', title: 'X (Phần 2)', year: 2021 })] });
+  const holder = { ...heldSeason(2, { slug: 'x', title: 'X', year: 2020, episode_total: '24' }), id: 'kk' };
+  const run = async (held, get) => {
+    const h = harness([row], checking, { client: { get }, findHolder: async (identity, except) => { assert.deepEqual([identity.id, identity.season, except], [30, 2, 'nc']); return held; } });
+    return { ...h, stats: await resolveProviderIdentities(h.deps) };
+  };
+  const waits = await run(holder, async () => airing(2020, 2021));
+  assert.deepEqual([waits.assigns.length, waits.saved[0].status, waits.saved[0].action, waits.saved[0].outcome, waits.stats.lookups], [0, 'blocked', 'assign', 'holder-season', 1]);
+  const right = await run({ ...heldSeason(2, { slug: 'x-2', title: 'X', year: 2021, episode_total: '24' }), id: 'kk' }, async () => airing(2020, 2021));
+  assert.equal(right.assigns.length, 1);
+  const down = await run(holder, async () => { throw new Error('timeout'); });
+  assert.deepEqual([down.assigns.length, down.saved.length, down.stats.capped], [0, 0, 1]);
+});
+
+test('a page that took another in is not decided from the sources it had before', async () => {
+  const rows = [film({ id: 'a', provider_claims: [claim('nguonc', 10)] }), film({ id: 'b', tmdb_id: 10, tmdb_media_type: 'movie', provider_claims: [claim('kkphim', 10)] })];
+  const h = harness(rows, { providerTmdbTiers: ['fill', 'merge'] }, {
+    assign: async () => ({ action: 'merged', survivorId: 'b', dropId: 'a', dropSlug: 'nc', slugs: ['nc', 'kk'] })
+  });
+  const stats = await resolveProviderIdentities(h.deps);
+  assert.deepEqual([stats.merged, stats.checked, h.saved.length], [1, 1, 0]);
 });

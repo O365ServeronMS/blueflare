@@ -5,6 +5,8 @@
  * Conservative on purpose: an answer needs a year and an episode count that agree with exactly
  * one season, and no explicit season number in the titles that says otherwise. Everything else
  * is a null season with a reason, so the caller can leave the row alone.
+ *
+ * checkClaimedSeason holds the season a provider claims for its own record against the same TMDB answer.
  */
 import { nguoncSeason } from './duplicateMerge.js';
 
@@ -128,4 +130,41 @@ function seasonSpan(seasons, year, total) {
     }
   }
   return null;
+}
+
+/** A provider's season for its own record that needs TMDB's word: the title names another one, or names none and it is not the first. */
+export function doubtfulSeason(record, claimed) {
+  const marker = nguoncSeason(record);
+  return marker === null ? claimed > 1 : marker !== claimed;
+}
+
+/**
+ * The season one provider record is, when the provider claims `claimed` for it. KKPhim puts one season's number
+ * on every season of some shows, so a claim the record's own title does not repeat is held against TMDB's dates.
+ * record: { title, original_title, canonical_slug (the provider's slug), year, episode_total }; show: GET /tv/{id}.
+ * A claim TMDB cannot refute stays. `corrected` marks a season TMDB gave instead of the claimed one.
+ * Backtest 2026-12-30, 255 unmarked KKPhim records claiming season 2 or later: 82 corrected, 55 refused, 118 kept.
+ * @returns {{season: number, corrected?: true} | {season: null, reason: string}}
+ */
+export function checkClaimedSeason(record, claimed, show) {
+  if (!doubtfulSeason(record, claimed)) return { season: claimed };
+  const year = Number(record?.year);
+  const airYear = (number) => yearOf((Array.isArray(show?.seasons) ? show.seasons : []).find((s) => s?.season_number === number)?.air_date);
+  const gap = (number) => {
+    const aired = airYear(number);
+    return aired === null || !Number.isInteger(year) || year <= 0 ? null : Math.abs(aired - year);
+  };
+  const claimedGap = gap(claimed);
+  const marker = nguoncSeason(record);
+  if (marker !== null) {
+    const markerGap = gap(marker);
+    // "Mùa 2 - Phần 1": a claim dated in the record's very year outweighs a number that may count parts.
+    if (markerGap !== null && markerGap <= MAX_YEAR_GAP && !(claimedGap === 0 && markerGap > 0)) return { season: marker, corrected: true };
+    return claimedGap !== null && claimedGap > MAX_YEAR_GAP ? no('season-vs-title') : { season: claimed };
+  }
+  if (claimedGap === 0) return { season: claimed };
+  const inferred = inferSeasonFromTmdb(record, show).season;
+  // An undated claim may be a season about to air: last year's season with as many episodes is no proof against it.
+  if (inferred && inferred !== claimed && (claimedGap !== null || gap(inferred) === 0)) return { season: inferred, corrected: true };
+  return claimedGap !== null && claimedGap > MAX_YEAR_GAP ? no('tmdb-year-' + airYear(claimed)) : { season: claimed };
 }

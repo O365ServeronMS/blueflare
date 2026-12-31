@@ -8,7 +8,8 @@
  *     keys in the source metadata, called by worker.js syncPage.
  *  2. Resolve: a keyset walk over ready rows that decides each one from its sources' claims and
  *     writes through tmdbIdentity.js (logged in tmdb_identity_changes, undoable). Every decision
- *     lands in provider_identity_reviews; an unchanged fingerprint is skipped next time.
+ *     lands in provider_identity_reviews; an unchanged fingerprint is skipped next time. A claimed tv
+ *     season the source's title does not back is checked with TMDB first (tmdbSeasonInfer.js).
  *
  * PROVIDER_TMDB_MODE=off|dry-run|apply; apply writes only the tiers in PROVIDER_TMDB_TIERS
  * (fill, season, overwrite, merge). Season and overwrite writes share PROVIDER_TMDB_OVERWRITE_PER_DAY.
@@ -21,8 +22,9 @@ import {
 } from './providerIdentity.js';
 import { assignTmdbIdentity } from './tmdbIdentity.js';
 import { createTmdbClient } from './tmdbMatchAi.js';
-import { inferSeasonFromTmdb } from './tmdbSeasonInfer.js';
+import { checkClaimedSeason, doubtfulSeason, inferSeasonFromTmdb } from './tmdbSeasonInfer.js';
 import { nguoncSeason } from './duplicateMerge.js';
+import { findTwinPage } from './repository.js';
 
 export const PASS = 'provider-ids';
 export const IDENTITY_KEYS = ['tmdb_id', 'tmdb_type', 'tmdb_season', 'imdb_id'];
@@ -82,19 +84,44 @@ export async function refreshListClaims(provider, items, normalize, { settings =
 
 const resolveCursor = { afterId: null };
 
+const PROVIDER_CLAIMS =
+    'COALESCE((SELECT jsonb_agg(jsonb_build_object(\'provider\', s.provider, \'slug\', s.provider_slug, ' +
+    "  'title', s.metadata->'title', 'original_title', s.metadata->'original_title', 'year', s.metadata->'year', " +
+    "  'episode_total', s.metadata->'episode_total', 'meta', " +
+    "  jsonb_build_object('tmdb_id', s.metadata->'tmdb_id', 'tmdb_type', s.metadata->'tmdb_type', " +
+    "  'tmdb_season', s.metadata->'tmdb_season', 'imdb_id', s.metadata->'imdb_id')) ORDER BY s.provider, s.provider_slug) " +
+    '  FROM movie_provider_sources s WHERE s.movie_id=m.id AND s.availability), \'[]\'::jsonb) AS provider_claims';
+
 /** Ready rows in id order with their available sources' identity claims and the last review. */
 export async function listProviderIdentityRows(limit, { afterId = null, db = pool } = {}) {
   const result = await db.query(
-    'SELECT m.*, COALESCE((SELECT jsonb_agg(jsonb_build_object(\'provider\', s.provider, \'meta\', ' +
-    "  jsonb_build_object('tmdb_id', s.metadata->'tmdb_id', 'tmdb_type', s.metadata->'tmdb_type', " +
-    "  'tmdb_season', s.metadata->'tmdb_season', 'imdb_id', s.metadata->'imdb_id')) ORDER BY s.provider, s.provider_slug) " +
-    '  FROM movie_provider_sources s WHERE s.movie_id=m.id AND s.availability), \'[]\'::jsonb) AS provider_claims, ' +
-    'r.claims_key AS review_key, r.status AS review_status, r.outcome AS review_outcome ' +
+    'SELECT m.*, ' + PROVIDER_CLAIMS + ', ' +
+    'r.claims_key AS review_key, r.status AS review_status, r.outcome AS review_outcome, ' +
+    'r.action AS review_action, r.reason AS review_reason, r.decided_at AS review_decided_at ' +
     'FROM movies m LEFT JOIN provider_identity_reviews r ON r.movie_id=m.id ' +
     "WHERE m.catalog_state='ready' AND ($2::uuid IS NULL OR m.id > $2::uuid) ORDER BY m.id LIMIT $1",
     [Math.max(1, Math.floor(limit)), afterId]
   );
   return result.rows;
+}
+
+/** The page that already holds this tv season, with its claims; null when there is none. */
+export async function findSeasonHolder({ id, season }, exceptId, { db = pool } = {}) {
+  const result = await db.query(
+    'SELECT m.*, ' + PROVIDER_CLAIMS + " FROM movies m WHERE m.tmdb_id=$1 AND m.tmdb_media_type='tv' AND m.tmdb_season_number=$2 AND m.id<>$3 LIMIT 1",
+    [id, season, exceptId]
+  );
+  return result.rows[0] ?? null;
+}
+
+const REVIEW_RETRY_MS = 7 * 86_400_000;
+
+/**
+ * Decisions that also rest on what the fingerprint does not hold: a blocked assign on the row in its way, a season
+ * question on this row's title and on TMDB's season list. They are asked again after REVIEW_RETRY_MS.
+ */
+function restsOnOthers({ status, action, reason }) {
+  return (status === 'blocked' && action === 'assign') || (status === 'pending' && SEASON_REVIEW_REASONS.has(reason));
 }
 
 /** One review row per movie; a settled ('done') row gets resolved_at. */
@@ -106,13 +133,14 @@ export async function saveProviderReview(entry, { db = pool } = {}) {
     'tier=EXCLUDED.tier, status=EXCLUDED.status, outcome=EXCLUDED.outcome, candidates=EXCLUDED.candidates, ' +
     // decided_at only moves when the decision itself changes: a new fingerprint (tiers, mode) with
     // the same queued question must not reopen a review the AI match already ranked.
-    'claims=EXCLUDED.claims, resolved_at=EXCLUDED.resolved_at, decided_at=CASE WHEN ' +
+    // One that is asked again on a timer counts from its last answer.
+    'claims=EXCLUDED.claims, resolved_at=EXCLUDED.resolved_at, decided_at=CASE WHEN NOT $10::boolean AND ' +
     'provider_identity_reviews.status=EXCLUDED.status AND provider_identity_reviews.action=EXCLUDED.action ' +
     'AND provider_identity_reviews.reason IS NOT DISTINCT FROM EXCLUDED.reason ' +
     'AND provider_identity_reviews.candidates IS NOT DISTINCT FROM EXCLUDED.candidates ' +
     'THEN provider_identity_reviews.decided_at ELSE now() END',
     [entry.movieId, entry.key, entry.action, entry.reason ?? null, entry.tier ?? null, entry.status, entry.outcome ?? null,
-      JSON.stringify(entry.candidates ?? null), JSON.stringify(entry.claims ?? null)]
+      JSON.stringify(entry.candidates ?? null), JSON.stringify(entry.claims ?? null), restsOnOthers(entry)]
   );
 }
 
@@ -137,6 +165,8 @@ export async function fillImdbId(row, imdbId, { db = pool } = {}) {
   return result.rowCount > 0;
 }
 
+const SEASON_CHECK_MARK = ':season-check';
+
 function settingsFingerprint(settings) {
   return settings.providerTmdbMode + ':' + [...(settings.providerTmdbTiers || [])].sort().join(',');
 }
@@ -147,10 +177,13 @@ export function reviewFingerprint(row, claims, settings) {
     row.imdb_id ?? '', row.tmdb_identity_pinned === true ? 'p' : '', settingsFingerprint(settings)].join(':');
 }
 
-/** Skip a row whose fingerprint is unchanged, or one the AI match settled on the same claims. */
-export function reviewUnchanged(row, fingerprint) {
+/** Skip a row whose fingerprint is unchanged and not due again, or one the AI match settled on the same claims. */
+export function reviewUnchanged(row, fingerprint, now = Date.now()) {
   if (!row.review_key) return false;
-  if (row.review_key === fingerprint) return true;
+  if (row.review_key === fingerprint) {
+    return !(restsOnOthers({ status: row.review_status, action: row.review_action, reason: row.review_reason }) &&
+      now - new Date(row.review_decided_at).getTime() >= REVIEW_RETRY_MS);
+  }
   const claimsPart = fingerprint.slice(0, fingerprint.indexOf('#') + 1);
   return row.review_status === 'done' && String(row.review_outcome || '').startsWith('ai-') && row.review_key.startsWith(claimsPart);
 }
@@ -158,6 +191,18 @@ export function reviewUnchanged(row, fingerprint) {
 function claimsOf(row) {
   const list = Array.isArray(row.provider_claims) ? row.provider_claims : [];
   return list.map((entry) => claimFromMetadata(entry.provider, entry.meta));
+}
+
+/**
+ * [{ index, claim, record }] of the claims whose season has to be checked with TMDB. A pinned row is settled, and
+ * PROVIDER_TMDB_VERIFY=false turns this check off with the others.
+ */
+function claimsToCheck(row, claims, settings) {
+  if (row.tmdb_identity_pinned === true || settings.providerTmdbVerify === false) return [];
+  return claims.map((claim, index) => {
+    const source = row.provider_claims[index];
+    return { index, claim, record: { title: source.title, original_title: source.original_title, canonical_slug: source.slug, year: source.year, episode_total: source.episode_total } };
+  }).filter(({ claim, record }) => claim.season && doubtfulSeason(record, claim.season));
 }
 
 /** Season of a tv id with no season anywhere: one TMDB season, else the season inference. */
@@ -182,7 +227,7 @@ export function pickFindResult(body) {
 }
 
 /**
- * One resolve batch. deps (tests): settings, list, assign, save, countOverwrites, fillImdb, client.
+ * One resolve batch. deps (tests): settings, list, assign, save, countOverwrites, fillImdb, findTwin, findHolder, client.
  * Returns stats with `slugs` (survivor and dropped slugs of every write) for cache invalidation.
  */
 export async function resolveProviderIdentities(deps = {}) {
@@ -197,6 +242,8 @@ export async function resolveProviderIdentities(deps = {}) {
   const assign = deps.assign ?? assignTmdbIdentity;
   const saveReview = deps.save ?? saveProviderReview;
   const fillImdb = deps.fillImdb ?? fillImdbId;
+  const findTwin = deps.findTwin ?? findTwinPage;
+  const findHolder = deps.findHolder ?? findSeasonHolder;
   const apply = mode === 'apply';
   const rows = await list(settings.providerTmdbBatch, { afterId: resolveCursor.afterId });
   resolveCursor.afterId = rows.length >= settings.providerTmdbBatch ? rows[rows.length - 1].id : null;
@@ -218,20 +265,68 @@ export async function resolveProviderIdentities(deps = {}) {
   }) : 0;
   const bump = (reason) => { if (reason) stats.reasons[reason] = (stats.reasons[reason] || 0) + 1; };
   const slugs = new Set();
+  const dropped = new Set();
+  const joined = new Set();
+  const shows = new Map();
+  /** GET /tv/{id}, once per batch; undefined when TMDB gave no answer. */
+  const tvShow = async (id) => {
+    if (!shows.has(id)) {
+      const body = await tmdb('/tv/' + id);
+      if (body === undefined) return undefined;
+      shows.set(id, body);
+    }
+    return shows.get(id);
+  };
+  // true when a source of the page that holds this season belongs to another one, undefined when TMDB gave no answer.
+  const holderOfAnotherSeason = async (row, { identity, reason }) => {
+    const holder = await findHolder(identity, row.id);
+    if (!holder) return false;
+    for (const { claim, record } of tmdbReady ? claimsToCheck(holder, claimsOf(holder), settings) : []) {
+      if (claim.tmdbId !== identity.id) continue;
+      const show = await tvShow(claim.tmdbId);
+      if (show === undefined) return undefined;
+      const found = checkClaimedSeason(record, claim.season, show);
+      if (found.season ? found.season !== identity.season : reason !== 'twin-page' && nguoncSeason(record) !== identity.season) return true;
+    }
+    return false;
+  };
 
   for (const row of rows) {
+    // A merge earlier in this batch deleted this row: its sources are the survivor's now, and a review would name no movie.
+    // One that took a row in has other sources than it was read with: its turn comes with the next walk.
+    if (dropped.has(row.id) || joined.has(row.id)) { stats.skipped += 1; continue; }
     const claims = claimsOf(row);
-    const fingerprint = reviewFingerprint(row, claims, settings);
+    // Without TMDB nothing could ever answer: the claims are decided as they are, and once more when TMDB is there.
+    const toCheck = tmdbReady ? claimsToCheck(row, claims, settings) : [];
+    // The mark decides every such row once more under the season check, and no other row.
+    const keyOf = (state) => reviewFingerprint(state, claims, settings) + (toCheck.length ? SEASON_CHECK_MARK : '');
+    const fingerprint = keyOf(row);
     if (reviewUnchanged(row, fingerprint)) { stats.skipped += 1; continue; }
     stats.checked += 1;
-    let decision = decideProviderIdentity({ row, claims });
+    const judged = claims.map((claim, index) => ({ ...claim, named: nguoncSeason({ title: row.provider_claims[index].title, canonical_slug: row.provider_claims[index].slug }) }));
+    const seasonChecks = [];
+    let seasonMissed = false;
+    for (const { index, claim, record } of toCheck) {
+      const show = await tvShow(claim.tmdbId);
+      if (show === undefined) { seasonMissed = true; break; }
+      const found = checkClaimedSeason(record, claim.season, show);
+      if (found.season === claim.season) continue;
+      judged[index] = { ...judged[index], season: found.season, corrected: found.corrected === true, claimed: claim.season };
+      seasonChecks.push({ slug: record.canonical_slug, claimed: claim.season, season: found.season, ...(found.reason ? { reason: found.reason } : {}) });
+    }
+    if (seasonMissed) {
+      // No answer from TMDB is not a confirmed season: no fingerprint, asked again the next time round.
+      stats.capped += 1;
+      bump('lookup-deferred');
+      continue;
+    }
+    let decision = decideProviderIdentity({ row, claims: judged });
     const review = { movieId: row.id, key: fingerprint, claims: claims.filter((claim) => claim.tmdbId || claim.imdbId) };
     // The stored key describes the row as it is after this decision's writes, so a row is not
     // decided a second time only because its own imdb/tmdb columns were just filled.
     let current = row;
-    const save = (entry) => saveReview({ ...entry, key: reviewFingerprint(current, claims, settings) });
+    const save = (entry) => saveReview({ ...entry, key: keyOf(current) });
     let lookupMissed = false;
-    let showBody;
 
     if (decision.action === 'find') {
       const body = await tmdb('/find/' + decision.imdbId + '?external_source=imdb_id');
@@ -249,14 +344,19 @@ export async function resolveProviderIdentities(deps = {}) {
     }
 
     if (decision.action === 'resolve-season') {
-      const show = await tmdb('/tv/' + decision.identity.id);
-      showBody = show;
+      const show = await tvShow(decision.identity.id);
       if (show === undefined) lookupMissed = true;
       else {
         const found = seasonFromShow(row, show);
         decision = found.season
           ? { ...decision, action: 'assign', identity: { ...decision.identity, season: found.season }, seasonFrom: 'tmdb' }
           : { ...decision, action: 'queue', reason: 'season-unresolved', detail: found.reason, candidates: [{ id: decision.identity.id, type: 'tv' }] };
+        if (!found.season && !row.tmdb_id) {
+          let twin;
+          try { twin = await findTwin(row, decision.identity.id); } catch { stats.errors += 1; twin = undefined; }
+          if (twin === undefined) lookupMissed = true;
+          else if (twin) decision = { ...decision, action: 'assign', tier: 'fill', reason: 'twin-page', identity: { ...decision.identity, season: Number(twin.tmdb_season_number) }, seasonFrom: 'twin:' + twin.canonical_slug };
+        }
       }
     }
 
@@ -264,7 +364,7 @@ export async function resolveProviderIdentities(deps = {}) {
     // and fit the row's year, otherwise the id goes to the AI match as a candidate instead.
     if (decision.action === 'assign' && VERIFY_REASONS.has(decision.reason) && settings.providerTmdbVerify !== false) {
       const { id, mediaType } = decision.identity;
-      const body = mediaType === 'tv' && showBody !== undefined ? showBody : await tmdb('/' + mediaType + '/' + id);
+      const body = await (mediaType === 'tv' ? tvShow(id) : tmdb('/movie/' + id));
       if (body === undefined) lookupMissed = true;
       else {
         const why = providerYearCheck(row, decision.identity, body);
@@ -274,6 +374,13 @@ export async function resolveProviderIdentities(deps = {}) {
           decision = { ...decision, imdb, action: 'queue', reason: 'provider-unverified', detail: why, candidates: [{ id, type: mediaType }] };
         }
       }
+    }
+
+    // The page to merge into may itself hold a season TMDB corrects; it has to move first, whichever row comes first.
+    let holderMisplaced = false;
+    if (!lookupMissed && decision.action === 'assign' && decision.identity.mediaType === 'tv' && decision.identity.season) {
+      try { holderMisplaced = await holderOfAnotherSeason(row, decision); } catch { stats.errors += 1; holderMisplaced = undefined; }
+      if (holderMisplaced === undefined) lookupMissed = true;
     }
 
     // imdb: fill only, never overwrite; conflicts are reported in the review, not in tmdb_identity_changes.
@@ -319,7 +426,14 @@ export async function resolveProviderIdentities(deps = {}) {
         bump('daily-cap');
         continue; // no fingerprint: retried tomorrow
       }
-      const evidence = { pass: PASS, tier, reason: decision.reason, claims: review.claims, ...(decision.seasonFrom ? { seasonFrom: decision.seasonFrom } : {}) };
+      if (holderMisplaced) {
+        stats.blocked += 1;
+        bump('holder-season');
+        await save({ ...review, action: 'assign', reason: decision.reason, tier, candidates: decision.candidates ?? null, status: 'blocked', outcome: withImdb('holder-season') });
+        continue; // asked again after REVIEW_RETRY_MS
+      }
+      const evidence = { pass: PASS, tier, reason: decision.reason, claims: review.claims, ...(decision.seasonFrom ? { seasonFrom: decision.seasonFrom } : {}),
+        ...(seasonChecks.length ? { seasonChecks } : {}) };
       const result = await assign(row.id, {
         tmdbId: decision.identity.id, mediaType: decision.identity.mediaType, season: decision.identity.season ?? null
       }, {
@@ -337,6 +451,7 @@ export async function resolveProviderIdentities(deps = {}) {
         stats[result.action] += 1;
         if (capped || result.action === 'merged') overwrites += 1;
         for (const slug of result.slugs) slugs.add(slug);
+        if (result.action === 'merged') { dropped.add(result.dropId); joined.add(result.survivorId); }
         // The merge kept the holder and deleted this row: its review row would break the foreign key.
         // The survivor's own review is re-decided on its next turn (its identity columns changed).
         if (result.action === 'merged' && result.dropId === row.id) continue;
@@ -411,7 +526,8 @@ export function resetProviderIdentityCursor() {
  * Year check for the ids the sync upsert would write straight into an empty row (the one write path
  * that does not go through resolveProviderIdentities). Called by the worker before upsertCanonical,
  * never inside its transaction. Returns the record unchanged when nothing would be filled or the TMDB
- * title fits the row's year; otherwise the record without its TMDB tuple, so upsert fills nothing and
+ * title fits the row's year (a tv season the provider numbered wrong is replaced by the one checkClaimedSeason
+ * finds); otherwise the record without its TMDB tuple, so upsert fills nothing and
  * providerIdentitySync later decides it (the ids stay in the source metadata). A missing key, an
  * exhausted per-cycle budget or a failed lookup also strip the tuple: unverified ids are never written.
  * One TMDB lookup per row that is about to be filled, cached by title for the process.
@@ -431,7 +547,7 @@ export function createUpsertIdentityGuard({ settings = config, db = pool, client
     const id = Number(view.tmdbId);
     const mediaType = view.tmdbMediaType;
     if (!Number.isSafeInteger(id) || id <= 0 || !['movie', 'tv'].includes(mediaType)) return incoming;
-    const season = mediaType === 'tv' ? Number(view.tmdbSeasonNumber) : null;
+    let season = mediaType === 'tv' ? Number(view.tmdbSeasonNumber) : null;
     if (mediaType === 'tv' && !(Number.isInteger(season) && season >= 1)) return incoming; // upsert fills no tuple without a season
 
     const existing = (await db.query(
@@ -458,6 +574,16 @@ export function createUpsertIdentityGuard({ settings = config, db = pool, client
       try { body = await tmdb.get('/' + mediaType + '/' + id, { language: '' }); } catch { return unverified(incoming); }
       if (body === undefined) return unverified(incoming);
       cache.set(key, body ?? null);
+    }
+    if (mediaType === 'tv') {
+      const record = { title: incoming.title, original_title: incoming.originalTitle, canonical_slug: incoming.providerSlug, year: incoming.year, episode_total: incoming.episodeTotal };
+      const found = checkClaimedSeason(record, season, body);
+      if (!found.season) return unverified(incoming);
+      if (found.corrected) {
+        // The record goes to its own season's page; its source metadata keeps the number the provider sent.
+        season = found.season;
+        incoming = { ...incoming, tmdbSeasonNumber: season };
+      }
     }
     const why = providerYearCheck({ year }, { id, mediaType, season }, body);
     if (!why) return incoming;

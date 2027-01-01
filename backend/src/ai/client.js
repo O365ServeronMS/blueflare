@@ -288,7 +288,7 @@ export function createAi(options = {}) {
           if (!reason) {
             try {
               const value = opts.accept ? await opts.accept(mode === 'json' ? data : text) : (mode === 'json' ? data : text);
-              result = { text, data, value, model: model.id, provider: provider.name, key: key.name, format, usage, attempts, latencyMs };
+              result = { text, data, value, model: model.id, served: json.model ?? null, provider: provider.name, key: key.name, format, usage, attempts, latencyMs };
             } catch (error) {
               reason = 'rejected: ' + String(error?.message ?? error).slice(0, 160);
               if (error?.permanent || error?.kind === 'content') { refused.add(mid); contentSeen = true; } else skipped.add(pid);

@@ -608,8 +608,10 @@ async function leavePage(client, page, incoming, movie) {
  * `relocate`: ignore the row the record is attached to now and pick its row afresh (strong
  * identity, then title identity). The catalog audit uses it to move a record off a row of
  * another season; the ON CONFLICT below then re-points the source.
+ * `admit(row, incoming)`: asked before an existing row is written over; false rolls everything back and throws an
+ * error with `refusedRow`. The result's `previous` is that row as it was (null for a new one).
  */
-export async function upsertCanonical(incoming, { relocate = false } = {}) {
+export async function upsertCanonical(incoming, { relocate = false, admit = null } = {}) {
   if (!incoming.providerMovieId || !incoming.providerSlug) {
     throw new Error('Provider movie identity is incomplete');
   }
@@ -668,6 +670,10 @@ export async function upsertCanonical(incoming, { relocate = false } = {}) {
     if (!movie) movie = (await findStrongIdentity(client, lookup)) || (await findIdentity(client, lookup));
     // createUpsertIdentityGuard could not vouch for the ids: the imdb id may lead to the film's row, not be stored.
     if (lookup.imdbUnverified) lookup = { ...lookup, imdbId: null };
+    if (movie && admit && !admit(movie, incoming)) {
+      throw Object.assign(new Error('the row ' + movie.canonical_slug + ' is not this record\'s'), { refusedRow: movie });
+    }
+    const previous = movie;
     const previousFingerprint = movie ? movieFingerprint(movie) : null;
     const previousSourceResult = await client.query(
       "SELECT provider_slug, priority, availability, metadata, streams, provider_updated_at FROM movie_provider_sources WHERE provider=$1 AND provider_movie_id=$2 LIMIT 1",
@@ -711,7 +717,7 @@ export async function upsertCanonical(incoming, { relocate = false } = {}) {
     const changed = !previousFingerprint || previousFingerprint !== movieFingerprint(movie) ||
       sourceFingerprint(previousSource) !== sourceFingerprint(currentSourceResult.rows[0]);
     await client.query('COMMIT');
-    return { movie, changed, hiddenSlugs, filledFrom };
+    return { movie, changed, hiddenSlugs, filledFrom, previous };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

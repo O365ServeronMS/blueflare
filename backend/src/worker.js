@@ -100,7 +100,7 @@ function upsertSerially(record, options) {
   upsertTail = run.catch(() => {});
   return run;
 }
-const upsertGuarded = async (normalized, options) => upsertSerially(await upsertIdentityGuard(normalized), options);
+const upsertGuarded = async (normalized, options) => upsertSerially(await upsertIdentityGuard(normalized, options), options);
 import { backfillMdblistRatings, formatMdblistStats, mdblistFailure, syncMdblistRatings } from './mdblistRatingsSync.js';
 import {
   fetchTmdbRecommendations,

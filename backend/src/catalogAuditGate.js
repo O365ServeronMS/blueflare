@@ -11,13 +11,14 @@
  *   fix_alias   {slug, toMovieId}     re-point an alias naming another season to the row of that season
  *   rename_slug {movieId}             replace a canonical slug naming another season
  *   hide_row    {movieId}             no available source: catalog_state 'unavailable' (never deleted)
- *   clear_tmdb  {movieId}             drop an inferred TMDB id every KKPhim record contradicts
+ *   clear_tmdb  {movieId}             recorded for a human, never applied: no record of a row proves its entry wrong
  *   report      {movieId, note}       needs a human (wrong movie/tv type, ...); never applied
  *   none        {}
  * Pure: no I/O.
  */
 import { normalizeTitle, rowSeason, seasonInSlug, seasonInText } from './identity.js';
-import { baseTitle, sourceSeason } from './catalogAuditExtract.js';
+import { baseTitle, sourceEpisodes, sourceSeason } from './catalogAuditExtract.js';
+import { sharedPeople } from './duplicateMerge.js';
 
 export const ACTIONS = Object.freeze(['set_season', 'move_source', 'merge_rows', 'fix_alias', 'rename_slug', 'hide_row',
   'clear_tmdb', 'report', 'none']);
@@ -65,10 +66,6 @@ export function createState(rows, { facts = new Map(), holderOf = () => null, fa
       row.tmdb_season_number = season;
       tuples.set(tupleKey(Number(row.tmdb_id), row.tmdb_media_type, season), row.id);
     },
-    clearTuple(row) {
-      tuples.delete(tupleKey(Number(row.tmdb_id), row.tmdb_media_type, row.tmdb_season_number));
-      Object.assign(row, { tmdb_id: null, tmdb_media_type: null, tmdb_season_number: null, tmdb_id_source: null });
-    },
     sourceRow(sourceId) {
       for (const row of byId.values()) {
         const source = row.sources.find((s) => Number(s.id) === Number(sourceId));
@@ -103,6 +100,20 @@ function seasonEvidence(row, season, skip = new Set()) {
   return { support, against };
 }
 
+/** Same original title, the one name both providers copy; a row without one agrees with nobody. */
+const sameOriginal = (a, b) => Boolean(a.original_title) && normalizeTitle(a.original_title) === normalizeTitle(b.original_title);
+const yearGap = (a, b) => (int(a) && int(b) ? Math.abs(int(a) - int(b)) : null);
+
+/** As many episodes declared; counted from the streams only when a record declares none, for an upload may be incomplete. */
+function sameEpisodes(a, b) {
+  const [x, y] = [a, b].map((source) => int(source.metadata?.episode_total));
+  return x > 0 && y > 0 ? x === y : sourceEpisodes(a) === sourceEpisodes(b);
+}
+
+/** The page an existing row stands for and the record about to be written over it are one work. */
+export const sameWork = (row, record) => (sameOriginal(row, { original_title: record.originalTitle }) && (yearGap(row.year, record.year) ?? 2) <= 1) ||
+  sharedPeople(row, record) >= 2;
+
 const fail = (gate) => ({ ok: false, gate });
 const pass = (detail = {}) => ({ ok: true, ...detail });
 
@@ -124,7 +135,34 @@ function gateSetSeason(state, params, pending) {
   if (!tmdbSeason) return fail('season-not-on-tmdb');
   if (has(row.year) && has(tmdbSeason.year) && Math.abs(Number(row.year) - tmdbSeason.year) > 1) return fail('tmdb-year');
   if (state.holder(Number(row.tmdb_id), 'tv', season, row.id)) return fail('season-held');
+  if (row.tmdb_identity_pinned === true) return fail('pinned');
   return pass({ slugs: [row.canonical_slug], apply: () => state.setTuple(row, season) });
+}
+
+/**
+ * A season only the provider's TMDB claim names (KKPhim puts one season's number on every season of some shows):
+ * the record must have aired nearer to the claimed season than to the row's, the episode count breaking a tie.
+ * A season TMDB does not list yet refutes nothing.
+ */
+function refuseClaimedSeason(state, row, source, claimed, current) {
+  const facts = state.facts.get(Number(row.tmdb_id));
+  if (!facts) return 'no-tmdb-facts';
+  const [theirs, ours] = [claimed, current].map((n) => facts.seasons.find((s) => s.n === n));
+  if (!theirs) return null;
+  const [far, near] = [theirs, ours].map((s) => yearGap(source.metadata?.year, s?.year));
+  if (far === null || near === null) return 'season-no-year';
+  if (far > 1 || far > near) return 'season-air-year';
+  if (far < near) return null;
+  const count = sourceEpisodes(source);
+  return count > 0 && Math.abs(count - theirs.episodes) < Math.abs(count - ours.episodes) ? null : 'season-tie';
+}
+
+/** Of all the records of a series page, only this one has the episode count of the TMDB season the page stands for: it is the others that stray. */
+function aloneFitsEntry(state, row, source, current) {
+  if (row.tmdb_media_type !== 'tv' || !has(row.tmdb_id)) return false;
+  const count = state.facts.get(Number(row.tmdb_id))?.seasons.find((s) => s.n === (current ?? 1))?.episodes;
+  const fits = (s) => int(s.metadata?.episode_total) === count;
+  return count > 1 && row.sources.filter(fits).length === 1 && fits(source);
 }
 
 function gateMoveSource(state, params) {
@@ -134,16 +172,34 @@ function gateMoveSource(state, params) {
   if (!row.sources.some((s) => s !== source && available(s))) return fail('last-source');
   const described = sourceSeason(source);
   const current = rowSeason(row);
+  const meta = source.metadata || {};
+  const claimed = int(meta.tmdb_id) > 0 && has(row.tmdb_id) ? { id: int(meta.tmdb_id) === Number(row.tmdb_id), type: meta.tmdb_type === row.tmdb_media_type } : null;
+  // The season rests on the claim alone: no title and no slug of the record names one.
+  const claimOnly = has(described.signals.tmdb) && ['title', 'original', 'slug'].every((name) => !has(described.signals[name]));
   let basis = null;
   if (row.media_type === 'tv' && has(described.season) && !described.conflict &&
-    (described.strength >= 2 || has(described.signals.tmdb)) && has(current) && described.season !== current) basis = 'season';
+    (described.strength >= 2 || has(described.signals.tmdb)) && has(current) && described.season !== current &&
+    !(claimOnly && claimed && !claimed.id)) basis = 'season'; // a season of another show says nothing about this one
+  if (basis && claimOnly && row.tmdb_media_type === 'tv' && has(row.tmdb_id)) {
+    const refused = refuseClaimedSeason(state, row, source, described.season, current);
+    if (refused) return fail(refused);
+  }
   if (!basis) {
-    const meta = source.metadata || {};
     const names = [normalizeTitle(meta.title), normalizeTitle(meta.original_title)].filter(Boolean);
     const keys = titleKeys(row);
     if (names.length && names.every((name) => !keys.has(name) && !keys.has(baseTitle(name)))) basis = 'title';
   }
   if (!basis) return fail('belongs-here');
+  if (basis === 'title') {
+    // TMDB numbers films and series apart: the row's own number with the other kind is the same claim, mistyped.
+    if (claimed?.id && !claimed.type) return fail('tmdb-other-kind');
+    // The other provider's copy of this very record stays: they belong together.
+    if (row.sources.some((s) => s !== source && s.provider_slug === source.provider_slug &&
+      (yearGap(s.metadata?.year, meta.year) ?? 0) <= 1 && sameEpisodes(s, source))) return fail('twin-stays');
+    if (aloneFitsEntry(state, row, source, current)) return fail('fits-the-entry');
+  }
+  // Pinned by the audit's own set_season whose move never got done (the loader says so), the page still waits for it.
+  if (row.tmdb_identity_pinned === true && !(row.unfinished_moves || []).some((id) => Number(id) === Number(source.id))) return fail('pinned');
   const target = [...state.byId.values()].find((other) => other !== row && basis === 'season' &&
     rowSeason(other) === described.season && sameBase(other, row) && other.media_type === row.media_type);
   return pass({
@@ -167,6 +223,8 @@ function gateMergeRows(state, params) {
   if (withId.imdb_id && without.imdb_id && withId.imdb_id !== without.imdb_id) return fail('imdb-differs');
   const a = titleKeys(withId);
   if (![...titleKeys(without)].some((key) => a.has(key))) return fail('title-differs');
+  // A Vietnamese title alone is shared by unrelated films.
+  if (!has(rowSeason(withId)) && !sameOriginal(withId, without) && sharedPeople(withId, without) < 2) return fail('only-title-agrees');
   return pass({
     withId: withId.id, without: without.id, slugs: [withId.canonical_slug, without.canonical_slug],
     apply: () => {
@@ -235,18 +293,6 @@ function gateHideRow(state, params) {
   return pass({ slugs: [row.canonical_slug], apply: () => { state.byId.delete(row.id); } });
 }
 
-function gateClearTmdb(state, params) {
-  const row = state.byId.get(params.movieId);
-  if (!row) return fail('unknown-row');
-  if (!has(row.tmdb_id)) return fail('no-tmdb-id');
-  if (row.tmdb_id_source !== 'inferred') return fail('not-inferred');
-  const named = row.sources.filter((s) => s.provider === 'kkphim' && available(s)).map((s) => s.metadata || {})
-    .filter((meta) => int(meta.tmdb_id) > 0 && ['movie', 'tv'].includes(meta.tmdb_type));
-  if (!named.length) return fail('no-kkphim-tuple');
-  if (named.some((meta) => int(meta.tmdb_id) === Number(row.tmdb_id) && meta.tmdb_type === row.tmdb_media_type)) return fail('a-source-agrees');
-  return pass({ slugs: [row.canonical_slug], apply: () => state.clearTuple(row) });
-}
-
 const GATES = {
   set_season: gateSetSeason,
   move_source: gateMoveSource,
@@ -254,7 +300,7 @@ const GATES = {
   fix_alias: gateFixAlias,
   rename_slug: gateRenameSlug,
   hide_row: gateHideRow,
-  clear_tmdb: gateClearTmdb,
+  clear_tmdb: () => fail('report-only'),
   report: () => fail('report-only'),
   none: () => fail('none')
 };
@@ -264,10 +310,12 @@ const GATES = {
  * `{ action, ok, gate?, detail }`; a passed action is simulated before the next is checked.
  * Several set_season/rename_slug/move_source actions of one proposal see each other (a source the
  * proposal moves out no longer contradicts the row's new season). After a refused action of the
- * model (report aside) the rest of its actions are refused too. The first `rules` actions come from
+ * model (report and clear_tmdb aside) the rest of its actions are refused too. The first `rules` actions come from
  * deterministicActions: each stands on its own evidence, so a refused one refuses nothing else.
+ * `check(action, state, movedSources)` (catalogAuditCheck.js) is asked last, before the action is simulated:
+ * null to pass, or `{ gate, detail }`; a gate refuses, `detail` is kept with the verdict either way.
  */
-export function gateProposal(state, actions, rules = 0) {
+export function gateProposal(state, actions, rules = 0, check = () => null) {
   const pending = {
     movedSources: new Set(actions.filter((a) => a.type === 'move_source').map((a) => Number(a.sourceId))),
     renamed: new Set(actions.filter((a) => a.type === 'rename_slug').map((a) => a.movieId))
@@ -280,10 +328,16 @@ export function gateProposal(state, actions, rules = 0) {
     if (failed) return { action, ok: false, gate: 'earlier-action-failed' };
     const verdict = gate(state, action, pending);
     if (!verdict.ok) {
-      if (index >= rules && !['report', 'none'].includes(action.type)) failed = true;
+      if (index >= rules && !['report', 'clear_tmdb', 'none'].includes(action.type)) failed = true;
       return { action, ok: false, gate: verdict.gate };
     }
     const { apply, ok, ...detail } = verdict;
+    const checked = check(action, state, pending.movedSources, detail);
+    if (checked?.detail?.length) detail.check = checked.detail;
+    if (checked?.gate) {
+      failed = true;
+      return { action, ok: false, gate: checked.gate, detail };
+    }
     apply();
     return { action, ok: true, detail };
   });

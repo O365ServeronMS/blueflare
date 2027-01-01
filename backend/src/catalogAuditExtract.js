@@ -238,7 +238,7 @@ export function groupForModel(group, tmdbFacts = new Map()) {
     original: row.original_title || null,
     year: row.year ?? null,
     type: row.media_type + (row.display_type ? '/' + row.display_type : ''),
-    tmdb: has(row.tmdb_id) ? { id: Number(row.tmdb_id), type: row.tmdb_media_type, season: row.tmdb_season_number ?? null, source: row.tmdb_id_source || 'provider' } : null,
+    tmdb: has(row.tmdb_id) ? { id: Number(row.tmdb_id), type: row.tmdb_media_type, season: row.tmdb_season_number ?? null, source: row.tmdb_id_source || 'provider', ...(row.tmdb_identity_pinned === true && !row.unfinished_moves?.length ? { pinned: true } : {}) } : null,
     season: rowSeason(row),
     flags: group.flagged[row.id] || [],
     aliases: (row.aliases || []).map((a) => a.slug),
@@ -275,10 +275,25 @@ export function tvFacts(show) {
 
 const ROW_COLUMNS = 'm.id, m.canonical_slug, m.title, m.original_title, m.normalized_title, m.normalized_original_title, ' +
   'm.media_type, m.display_type, m.year, m.tmdb_id, m.tmdb_media_type, m.tmdb_season_number, m.tmdb_id_source, m.imdb_id, ' +
-  'm.catalog_state, m.episode_total';
+  'm.catalog_state, m.episode_total, m.actors, m.directors, m.tmdb_identity_pinned';
+
+/**
+ * The sources an audit run was to move off a page after correcting its season (which pins it) and did not: the write
+ * failed, the second look got no answer, or the run hit its cap. Only while page and source still stand as that run left
+ * them, and until a later run has decided on that source, or someone undid its move.
+ */
+const UNFINISHED_MOVES = "CASE WHEN m.tmdb_identity_pinned THEN ARRAY(SELECT DISTINCT s.id FROM catalog_audit_actions fix " +
+  "JOIN catalog_audit_actions move ON move.run_id=fix.run_id AND move.group_key=fix.group_key AND move.id>fix.id AND move.action='move_source' " +
+  "JOIN movie_provider_sources s ON s.id=(move.params->>'sourceId')::bigint AND s.movie_id=m.id " +
+  "WHERE fix.action='set_season' AND fix.status='applied' AND fix.params->>'movieId'=m.id::text " +
+  "AND (fix.params->>'season')::int=m.tmdb_season_number AND (move.status IN ('failed','dry-run') " +
+  "OR (move.status='blocked' AND move.gate IN ('check-unanswered','check-stale','earlier-action-failed'))) " +
+  "AND NOT EXISTS (SELECT 1 FROM catalog_audit_actions later WHERE later.action='move_source' AND later.params->>'sourceId'=s.id::text " +
+  "AND (later.status='undone' OR (later.id>move.id AND (later.status='applied' OR (later.status='blocked' " +
+  "AND later.gate NOT IN ('check-unanswered','check-stale','earlier-action-failed'))))))) END AS unfinished_moves, ";
 
 function rowsQuery(where) {
-  return `SELECT ${ROW_COLUMNS}, ` +
+  return `SELECT ${ROW_COLUMNS}, ` + UNFINISHED_MOVES +
     "COALESCE((SELECT jsonb_agg(jsonb_build_object('id', s.id, 'provider', s.provider, 'provider_movie_id', s.provider_movie_id, " +
     "'provider_slug', s.provider_slug, 'availability', s.availability, 'not_found_count', s.not_found_count, " +
     "'first_not_found_at', s.first_not_found_at, 'last_success_at', s.last_success_at, " +

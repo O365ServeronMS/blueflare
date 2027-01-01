@@ -4,8 +4,10 @@
  *   2. fetch TMDB /tv facts for the tv ids in groups the model looks at,
  *   3. propose: deterministic rules (orphans, aliases/slugs naming another season) and the model
  *      (AI role DEDUPE) for the groups that need judgement,
- *   4. gate every proposed action (catalogAuditGate.js) and, in apply mode, write it
- *      (catalogAuditApply.js) under the catalog lock so it never overlaps a sync cycle.
+ *   4. gate every proposed action (catalogAuditGate.js),
+ *   5. hold what passed against the records themselves, asking the model twice (catalogAuditCheck.js),
+ *   6. gate again with those answers and, in apply mode, write (catalogAuditApply.js) under the
+ *      catalog lock so it never overlaps a sync cycle. Nothing slow runs under the lock.
  * Every proposal lands in catalog_audit_actions (dry-run/applied/blocked/failed) for the report
  * and undo scripts. Never on a request path. The model never writes: it only names actions on ids
  * of its group, and the gate decides.
@@ -18,6 +20,7 @@ import { createTmdbClient } from './tmdbMatchAi.js';
 import { analyseCatalog, groupForModel, loadCatalog, loadHiddenTuples, loadRows, needsModel, tvFacts } from './catalogAuditExtract.js';
 import { ACTIONS, createState, deterministicActions, gateProposal } from './catalogAuditGate.js';
 import { applyAuditAction } from './catalogAuditApply.js';
+import { CHECKED_ACTIONS, draftCheck, secondLook, UNSETTLED_GATES } from './catalogAuditCheck.js';
 import { retryDelayMs, waitFor } from './workerLoop.js';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -85,9 +88,9 @@ export const AUDIT_SYSTEM_PROMPT = [
   '- merge_rows {keepId, dropId}: two rows are the same movie or the same season (one has a TMDB id, the other not).',
   '- fix_alias {slug, toMovieId}: an alias slug naming season N belongs to the group\'s row of season N.',
   '- rename_slug {movieId}: the row\'s canonical slug names another season than the row.',
-  '- clear_tmdb {movieId}: the row\'s TMDB id is wrong (kkphim sources name another one).',
-  '- report {movieId, note}: something is wrong that none of the actions fixes (e.g. a series stored as a movie); a human will look.',
+  '- report {movieId, note}: something is wrong that none of the actions fixes (e.g. a series stored as a movie, or a wrong TMDB id); a human will look.',
   '- none {}: the group is fine.',
+  'A row whose tmdb says "pinned" was settled before: neither set_season nor move_source on it, report instead.',
   'Rules: use only ids that appear in the group. Order matters: fix seasons before moving sources. Prefer the evidence of several agreeing signals; never move a source that agrees with its row. When unsure, answer none. Every action has a short English "reason".',
   'Answer only a JSON object {"groups":[{"key":"<group key>","actions":[{"type":"...", ...params, "reason":"..."}]}]} with one entry per group. No markdown.'
 ].join('\n');
@@ -167,7 +170,7 @@ export function packGroups(groups, { maxGroups = 8, maxTokens = 16000, charsPerT
 // ---- group memory --------------------------------------------------------------------------
 
 // Bump to invalidate every remembered group (e.g. after the prompt or the gate changed meaning).
-export const AUDIT_MEMORY_VERSION = '1';
+export const AUDIT_MEMORY_VERSION = '2';
 
 /**
  * Hash of what the model would be shown for a group, stable across runs: order-free (rows, sources,
@@ -227,6 +230,20 @@ async function fetchFacts(groups, client, isStopping) {
   return facts;
 }
 
+/** The actions of one group its gate lets through that need the second look, each with its question. */
+function draftsOf(state, actions, rules) {
+  const drafts = [];
+  gateProposal(state, actions, rules, (action, now, leaving, found) => {
+    const draft = draftCheck(action, now, leaving, found);
+    if (draft) drafts.push({ action, draft });
+    return null;
+  });
+  return drafts;
+}
+
+/** What a recorded action keeps of the second look, beside what undo reads. */
+const withCheck = (outcome, verdict) => (verdict.detail?.check && outcome.after ? { ...outcome, after: { ...outcome.after, check: verdict.detail.check } } : outcome);
+
 /**
  * One audit run. deps: { db, ai, tmdb, providers (Map name -> provider), upsert, onChanged(slugs),
  * isStopping, log, lock }. Returns the summary stored on the run row.
@@ -241,7 +258,7 @@ export async function runCatalogAudit(deps = {}) {
   const lock = deps.lock ?? catalogLock;
   const sleep = deps.sleep ?? waitFor;
   const runId = await startRun(db, mode);
-  const summary = { mode, counts: null, groups: 0, modelGroups: 0, requests: 0, statuses: {}, actions: {}, gates: {}, model: null, stopped: null, refusedPacks: 0, failedPacks: 0, aiWaitMs: 0,
+  const summary = { mode, counts: null, groups: 0, modelGroups: 0, requests: 0, check: null, statuses: {}, actions: {}, gates: {}, model: null, stopped: null, refusedPacks: 0, failedPacks: 0, aiWaitMs: 0,
     memoryMode: 'off', memorySkipped: 0, memoryWouldSkip: 0, memoryWouldSkipApplied: 0, memoryRemembered: 0 };
   const memoryMode = ['dry-run', 'apply'].includes(settings.catalogAuditMemoryMode) ? settings.catalogAuditMemoryMode : 'off';
   const memoryDays = Math.max(1, Math.floor(settings.catalogAuditMemoryDays ?? 28));
@@ -257,11 +274,11 @@ export async function runCatalogAudit(deps = {}) {
   };
   const changed = new Set();
   let applied = 0;
-  // One pack, waiting out an unavailable model.
-  const propose = async (ai, pack) => {
+  // One request, waiting out an unavailable model.
+  const waitOut = async (ask) => {
     for (let timeouts = 0; ;) {
       try {
-        return await proposeBatch(ai, pack, { signal: deps.signal });
+        return await ask();
       } catch (error) {
         if (!(error instanceof AiError) || error.kind !== 'unavailable' || isStopping()) throw error;
         if (error.attempts.some((a) => a.reason === 'timeout') && ++timeouts >= MAX_PACK_TIMEOUTS) {
@@ -273,6 +290,27 @@ export async function runCatalogAudit(deps = {}) {
         log('[worker] catalog audit run=' + runId + ' waiting ' + Math.ceil(ms / 1000) + 's for the model: ' + String(error.message).slice(0, 200));
         await sleep(ms, deps.signal);
         if (isStopping()) throw error;
+      }
+    }
+  };
+  /** `ask` each pack in turn. A refused or failed one is counted and skipped; a dead model ends the asking. */
+  const askPacks = async (packs, ask) => {
+    let failedRun = 0; // consecutive packs the AI module gave up on
+    for (const pack of packs) {
+      if (isStopping()) { summary.stopped = 'stopping'; break; }
+      try {
+        await waitOut(() => ask(pack));
+        failedRun = 0;
+      } catch (error) {
+        if (error instanceof AiError && error.kind === 'content') { summary.refusedPacks += 1; failedRun = 0; continue; }
+        if (error instanceof AiError && error.kind === 'unavailable') { summary.stopped = isStopping() ? 'stopping' : 'ai-unavailable'; break; }
+        if (error instanceof AiError && error.kind === 'failed') {
+          summary.failedPacks += 1;
+          warn('[worker] catalog audit run=' + runId + ' pack failed: ' + String(error.message).slice(0, 200));
+          if (++failedRun >= 3) { summary.stopped = 'ai-failed'; break; }
+          continue;
+        }
+        throw error;
       }
     }
   };
@@ -296,10 +334,10 @@ export async function runCatalogAudit(deps = {}) {
     summary.modelGroups = modelGroups.length;
     const ai = deps.ai ?? getAi();
     let facts = new Map();
-    let failedRun = 0; // consecutive packs the AI module gave up on
+    let tmdb = null;
     if (modelGroups.length && ai.available('DEDUPE')) {
       await ai.ready();
-      const tmdb = deps.tmdb ?? (settings.tmdbEnabled && settings.tmdbApiKey ? createTmdbClient({ concurrency: 2 }) : null);
+      tmdb = deps.tmdb ?? (settings.tmdbEnabled && settings.tmdbApiKey ? createTmdbClient({ concurrency: 2 }) : null);
       if (tmdb) facts = await fetchFacts(modelGroups, tmdb, isStopping);
       let shaped = modelGroups.map((g) => groupForModel(g, facts));
       if (memoryMode !== 'off') {
@@ -312,43 +350,41 @@ export async function runCatalogAudit(deps = {}) {
         if (memoryMode === 'apply') { summary.memorySkipped = remembered.length; shaped = shaped.filter((g) => !fresh.has(hashes.get(g.key))); }
         else { summary.memoryWouldSkip = remembered.length; for (const g of remembered) wouldSkip.add(g.key); }
       }
-      for (const pack of packGroups(shaped, { maxGroups: settings.catalogAuditBatch, maxTokens: settings.catalogAuditBatchTokens })) {
-        if (isStopping()) { summary.stopped = 'stopping'; break; }
-        try {
-          const { proposals: answer, model } = await propose(ai, pack);
-          summary.requests += 1;
-          summary.model = model;
-          failedRun = 0;
-          for (const [key, actions] of answer) {
-            const entry = proposals.get(key);
-            // Deterministic fixes first (a refused model action then cannot hold them back), the model's after, minus duplicates.
-            const seen = new Set(entry.actions.map(actionKey));
-            entry.actions = [...entry.actions, ...actions.filter((a) => !seen.has(actionKey(a)))];
-            entry.model = model;
-            entry.modelActions = actions.length;
-            answered.add(key);
-          }
-        } catch (error) {
-          if (error instanceof AiError && error.kind === 'content') { summary.refusedPacks += 1; failedRun = 0; continue; }
-          if (error instanceof AiError && error.kind === 'unavailable') { summary.stopped = isStopping() ? 'stopping' : 'ai-unavailable'; break; }
-          if (error instanceof AiError && error.kind === 'failed') {
-            summary.failedPacks += 1;
-            warn('[worker] catalog audit run=' + runId + ' pack failed: ' + String(error.message).slice(0, 200));
-            if (++failedRun >= 3) { summary.stopped = 'ai-failed'; break; }
-            continue;
-          }
-          throw error;
+      const packs = packGroups(shaped, { maxGroups: settings.catalogAuditBatch, maxTokens: settings.catalogAuditBatchTokens });
+      await askPacks(packs, async (pack) => {
+        const { proposals: answer, model } = await proposeBatch(ai, pack, { signal: deps.signal });
+        summary.requests += 1;
+        summary.model = model;
+        for (const [key, actions] of answer) {
+          const entry = proposals.get(key);
+          // Deterministic fixes first (a refused model action then cannot hold them back), the model's after, minus duplicates.
+          const seen = new Set(entry.actions.map(actionKey));
+          entry.actions = [...entry.actions, ...actions.filter((a) => !seen.has(actionKey(a)))];
+          entry.model = model;
+          entry.modelActions = actions.length;
+          answered.add(key);
         }
-      }
+      });
     } else if (modelGroups.length) {
       summary.stopped = 'ai-off';
     }
+
+    // The second look: outside the lock, for it fetches records and may wait for the model.
+    const stateOf = (rows) => createState(rows, { facts, holderOf, family });
+    const look = await secondLook(groups.map((group) => {
+      const proposal = proposals.get(group.key);
+      const wanted = proposal.actions.some((a) => CHECKED_ACTIONS.has(a.type));
+      return { key: group.key, drafts: wanted ? draftsOf(stateOf(group.rows), proposal.actions, proposal.rules) : [] };
+    }), { ai, providers: deps.providers ?? new Map(), tmdb, askPacks, signal: deps.signal, isStopping });
+    summary.check = look.stats;
+    // A provider or TMDB that did not answer leaves the run as empty as a dead model does: not a week to call good.
+    if (look.stats.unanswered * 2 > look.stats.cases) summary.stopped ??= 'check-unanswered';
 
     // Remember a group the model answered once nothing came of it: no valid action ('none'), or only
     // actions the pure gate refused ('blocked'). Anything applied, failed, dry-run or cut short is not a settled "nothing".
     const remember = async (group, proposal, results) => {
       if (memoryMode === 'off' || !answered.has(group.key) || !hashes.has(group.key)) return;
-      if (results.some((r) => r.status !== 'blocked' || r.gate === 'earlier-action-failed')) return;
+      if (results.some((r) => r.status !== 'blocked' || r.gate === 'earlier-action-failed' || UNSETTLED_GATES.has(r.gate))) return;
       const outcome = proposal.modelActions === 0 ? 'none' : 'blocked';
       try {
         await db.query(MEMORY_SQL.upsert,
@@ -363,9 +399,8 @@ export async function runCatalogAudit(deps = {}) {
       const proposal = proposals.get(group.key);
       if (!proposal.actions.length) { await remember(group, proposal, []); continue; }
       if (mode !== 'apply') {
-        const state = createState(group.rows, { facts, holderOf, family });
         const results = [];
-        for (const verdict of gateProposal(state, proposal.actions, proposal.rules)) {
+        for (const verdict of gateProposal(stateOf(group.rows), proposal.actions, proposal.rules, look.verify(group.key))) {
           const status = verdict.ok ? 'dry-run' : 'blocked';
           results.push({ status, gate: verdict.gate });
           tally(verdict, status, verdict.gate);
@@ -377,15 +412,14 @@ export async function runCatalogAudit(deps = {}) {
       const results = [];
       await lock.run(async () => {
         const fresh = (await loadRows(db, group.rows.map((r) => r.id))).filter((r) => r.catalog_state === 'ready');
-        const state = createState(fresh, { facts, holderOf, family });
         let broken = false;
-        for (const verdict of gateProposal(state, proposal.actions, proposal.rules)) {
+        for (const verdict of gateProposal(stateOf(fresh), proposal.actions, proposal.rules, look.verify(group.key))) {
           let outcome;
           if (!verdict.ok) outcome = { status: 'blocked', gate: verdict.gate };
           else if (broken) outcome = { status: 'blocked', gate: 'earlier-action-failed' };
           else if (applied >= settings.catalogAuditMaxActions) outcome = { status: 'dry-run', gate: 'over-cap' };
           else {
-            outcome = await applyAuditAction(verdict, { ...deps, runId });
+            outcome = withCheck(await applyAuditAction(verdict, { ...deps, runId }), verdict);
             if (outcome.status === 'applied') { applied += 1; appliedIn.add(group.key); for (const slug of outcome.slugs || []) changed.add(slug); }
             // the state the next action was gated on did not happen
             if (outcome.status !== 'applied') broken = true;
@@ -410,6 +444,7 @@ export async function runCatalogAudit(deps = {}) {
       [runId, status, summary.groups, JSON.stringify(summary), status === 'failed' ? 'interrupted' : null]);
     log('[worker] catalog audit run=' + runId + ' ' + status + ' statuses=' + JSON.stringify(summary.statuses) +
       ' requests=' + summary.requests + (summary.refusedPacks || summary.failedPacks ? ' refusedPacks=' + summary.refusedPacks + ' failedPacks=' + summary.failedPacks : '') + (summary.aiWaitMs ? ' aiWaitMs=' + summary.aiWaitMs : '') + (summary.stopped ? ' stopped=' + summary.stopped : '') +
+      (summary.check.cases ? ' check=' + JSON.stringify(summary.check) : '') +
       (memoryMode !== 'off' ? ' memory=' + memoryMode + ' memorySkipped=' + summary.memorySkipped + ' memoryWouldSkip=' + summary.memoryWouldSkip +
         ' memoryWouldSkipApplied=' + summary.memoryWouldSkipApplied + ' memoryRemembered=' + summary.memoryRemembered : ''));
     return { runId, status, summary };
@@ -422,8 +457,8 @@ export async function runCatalogAudit(deps = {}) {
 
 /**
  * Apply one group's recorded, not yet applied actions (`dry-run`, e.g. over the run cap) of its latest
- * run, re-gated on the current rows; stops at the first action that does not apply. Used by
- * scripts/catalog-audit-apply.mjs. deps: { db, tmdb, providers, upsert, lock }. Returns `{ results, slugs }`.
+ * run, re-gated on the current rows and given the second look; stops at the first action that does not apply. Used by
+ * scripts/catalog-audit-apply.mjs. deps: { db, ai, tmdb, providers, upsert, lock }. Returns `{ results, slugs }`.
  */
 export async function applyRecordedGroup(groupKey, deps = {}) {
   const db = deps.db ?? pool;
@@ -439,20 +474,30 @@ export async function applyRecordedGroup(groupKey, deps = {}) {
   const rows = catalog.filter((r) => ids.has(r.id) || slugs.has(r.canonical_slug));
   const facts = deps.tmdb ? await fetchFacts([{ rows }], deps.tmdb, () => false) : new Map();
   const actions = recorded.map((a) => ({ type: a.action, ...a.params, reason: a.reason }));
+  const stateOf = (now) => createState(now, { facts, holderOf, family });
+  const askPacks = async (packs, ask) => { for (const pack of packs) await ask(pack); };
+  const look = await secondLook([{ key: groupKey, drafts: draftsOf(stateOf(rows), actions, 0) }],
+    { ai: deps.ai ?? getAi(), providers: deps.providers, tmdb: deps.tmdb, askPacks });
   const results = [];
   const changed = new Set();
   await (deps.lock ?? catalogLock).run(async () => {
-    const verdicts = gateProposal(createState(rows, { facts, holderOf, family }), actions);
+    // Read again: the providers and the model took their time, and a sync may have passed.
+    const fresh = (await loadRows(db, rows.map((r) => r.id))).filter((r) => r.catalog_state === 'ready');
+    const verdicts = gateProposal(stateOf(fresh), actions, 0, look.verify(groupKey));
     let broken = false;
+    let waiting = false;
     for (const [i, verdict] of verdicts.entries()) {
+      // No answer, no decision: this one and what was built on it stay recorded for the next try.
+      waiting ||= !verdict.ok && UNSETTLED_GATES.has(verdict.gate);
+      if (waiting) { results.push({ id: Number(recorded[i].id), action: verdict.action.type, status: 'dry-run', gate: verdict.gate ?? null }); continue; }
       let outcome;
       if (!verdict.ok) outcome = { status: 'blocked', gate: verdict.gate };
       else if (broken) outcome = { status: 'blocked', gate: 'earlier-action-failed' };
-      else outcome = await applyAuditAction(verdict, { ...deps, runId: recorded[i].run_id });
+      else outcome = withCheck(await applyAuditAction(verdict, { ...deps, runId: recorded[i].run_id }), verdict);
       if (outcome.status !== 'applied') broken = true;
       for (const slug of outcome.slugs || []) changed.add(slug);
       await db.query('UPDATE catalog_audit_actions SET status=$2, gate=$3, before=$4::jsonb, after=$5::jsonb, slugs=$6, identity_change_id=$7 WHERE id=$1',
-        [recorded[i].id, outcome.status, outcome.gate ?? null, JSON.stringify(outcome.before ?? null), JSON.stringify(outcome.after ?? null),
+        [recorded[i].id, outcome.status, outcome.gate ?? null, JSON.stringify(outcome.before ?? null), JSON.stringify(outcome.after ?? verdict.detail ?? null),
           outcome.slugs?.length ? outcome.slugs : recorded[i].slugs, outcome.identityChangeId ?? null]);
       results.push({ id: Number(recorded[i].id), action: verdict.action.type, status: outcome.status, gate: outcome.gate ?? null });
     }
@@ -494,7 +539,7 @@ export async function runCatalogAuditLoop(options = {}) {
         const { status, summary } = await runCatalogAudit({ ...options, isStopping: () => Boolean(signal?.aborted) });
         // Silent: a shutdown ('stopping', redone after the restart) and no model configured ('ai-off', a setting).
         if (!summary.stopped) onTurn(null);
-        else if (status === 'partial' && summary.stopped !== 'ai-off') onTurn(new Error('model không dùng được, lượt tuần này bỏ dở (' + summary.stopped + ')'), 1);
+        else if (status === 'partial' && summary.stopped !== 'ai-off') onTurn(new Error((summary.stopped === 'check-unanswered' ? 'thẩm tra không có câu trả lời cho phần lớn đề xuất' : 'model không dùng được') + ', lượt tuần này bỏ dở (' + summary.stopped + ')'), 1);
       }
       failures = 0;
       delay = Math.min(HOUR_MS, Math.max(60000, nextSlot(now(), settings.catalogAuditDay, settings.catalogAuditHour) - now()));

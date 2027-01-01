@@ -1,5 +1,5 @@
 /**
- * Catalog audit, step 4: write one gated action and keep what undo needs. Each action is its own
+ * Catalog audit, last step: write one gated action and keep what undo needs. Each action is its own
  * transaction (move_source: the ingest's own transaction plus a check afterwards). Returns
  * `{ status: 'applied'|'blocked'|'failed', gate?, before, after, identityChangeId?, slugs }`.
  * `undoAuditAction` reverses an applied action from the stored snapshot.
@@ -10,7 +10,7 @@ import { pool } from './db.js';
 import { rowSeason, seasonInSlug } from './identity.js';
 import { assignTmdbIdentity, revertTmdbFill, rewriteTmdbIdentity, tmdbFillSnapshot, undoTmdbIdentity } from './tmdbIdentity.js';
 import { sourceSeason } from './catalogAuditExtract.js';
-import { preferredSlug } from './catalogAuditGate.js';
+import { preferredSlug, sameWork } from './catalogAuditGate.js';
 
 async function inTransaction(run) {
   const client = await pool.connect();
@@ -131,12 +131,49 @@ async function hideRow(action) {
   });
 }
 
-/** Re-fetch one provider record and ingest it; `relocate` lets it pick its row afresh. */
-async function reingest(deps, source, relocate) {
+/**
+ * What a record writes over the page it lands on, and undo puts back. Not media_type and imdb_id: they sit in unique
+ * indexes, and a conflict there would stop the record from going back at all.
+ */
+const PAGE_COLUMNS = ['title', 'original_title', 'normalized_title', 'normalized_original_title', 'display_type', 'year', 'overview',
+  'thumb_source_url', 'poster_source_url', 'thumb_asset_id', 'poster_asset_id', 'quality', 'language', 'status', 'episode_current',
+  'episode_total', 'duration', 'actors', 'directors', 'genres', 'countries', 'ratings', 'primary_provider', 'provider_updated_at', 'catalog_sort_at',
+  'catalog_state'];
+const PAGE_JSON = new Set(['actors', 'directors', 'genres', 'countries', 'ratings']);
+const plain = (value) => JSON.parse(JSON.stringify(value ?? null));
+const unlike = (a, b) => JSON.stringify(plain(a)) !== JSON.stringify(plain(b));
+
+/** `{ column: [before, written] }` of an existing page; null for one the record created. */
+function overwrittenColumns(previous, movie) {
+  if (!previous) return null;
+  const changed = PAGE_COLUMNS.filter((column) => unlike(previous[column], movie[column]));
+  return Object.fromEntries(changed.map((column) => [column, [plain(previous[column]), plain(movie[column])]]));
+}
+
+/** Put the columns back that still hold what the record wrote; one a sync has rewritten since is left alone. */
+async function restoreColumns(client, movieId, overwrote) {
+  const row = (await client.query('SELECT * FROM movies WHERE id=$1 FOR UPDATE', [movieId])).rows[0];
+  // A page with a source to play stays up, whatever it was before.
+  const playable = (await client.query('SELECT 1 FROM movie_provider_sources WHERE movie_id=$1 AND availability LIMIT 1', [movieId])).rowCount > 0;
+  const columns = row ? PAGE_COLUMNS.filter((column) => overwrote[column] && !unlike(row[column], overwrote[column][1]) && !(column === 'catalog_state' && playable)) : [];
+  // An image nobody used may have been purged since: its page keeps the one it has, or the record could not go back at all.
+  for (const kind of ['thumb', 'poster']) {
+    const asset = columns.includes(kind + '_asset_id') && overwrote[kind + '_asset_id'][0];
+    if (asset && !(await client.query('SELECT 1 FROM image_assets WHERE id=$1', [asset])).rowCount) {
+      for (const column of [kind + '_asset_id', kind + '_source_url']) if (columns.includes(column)) columns.splice(columns.indexOf(column), 1);
+    }
+  }
+  if (!columns.length) return;
+  await client.query('UPDATE movies SET ' + columns.map((column, i) => column + '=$' + (i + 2)).join(', ') + ', updated_at=now() WHERE id=$1',
+    [movieId, ...columns.map((column) => (PAGE_JSON.has(column) ? JSON.stringify(overwrote[column][0]) : overwrote[column][0]))]);
+}
+
+/** Re-fetch one provider record and ingest it; `relocate` lets it pick its row afresh, `admit` refuses a row it would pick. */
+async function reingest(deps, source, { relocate = false, admit = null } = {}) {
   const provider = deps.providers?.get(source.provider);
   if (!provider) throw new Error('provider ' + source.provider + ' not enabled');
   const { normalized } = await provider.detail(source.provider_slug);
-  return deps.upsert(normalized, { relocate });
+  return deps.upsert(normalized, { relocate, admit });
 }
 
 async function moveSource(action, detail, deps) {
@@ -147,34 +184,47 @@ async function moveSource(action, detail, deps) {
   const others = (await pool.query('SELECT * FROM movie_provider_sources WHERE movie_id=$1 AND id<>$2 AND availability', [source.movie_id, source.id])).rows;
   if (!others.length) return blocked('last-source');
   const startedAt = (await pool.query('SELECT now() AS at')).rows[0].at;
-  const { movie, filledFrom } = await reingest(deps, source, true);
   const described = sourceSeason(source).season;
   const before = { sourceId: Number(source.id), movieId: source.movie_id, slug: source.canonical_slug };
+  const otherSeason = (row) => detail.basis === 'season' && rowSeason(row) !== null && rowSeason(row) !== described;
+  // An existing page is asked before the record writes over it: the expected one, that season, or for a record
+  // moved because it is another work, a page of that very work.
+  const admit = (row, record) => row.id === source.movie_id || (!otherSeason(row) && (!detail.expect || row.id === detail.expect) &&
+    (detail.basis === 'season' || sameWork(row, record)));
+  let landed;
+  try {
+    landed = await reingest(deps, source, { relocate: true, admit });
+  } catch (error) {
+    if (!error.refusedRow) throw error;
+    return { status: 'failed', gate: 'landed-wrong-row', before, after: { movieId: error.refusedRow.id, slug: error.refusedRow.canonical_slug, written: false }, slugs: [] };
+  }
+  const { movie, filledFrom, previous } = landed;
   if (movie.id === source.movie_id) return { ...blocked('landed-on-same-row'), rollback: false, before };
   const created = new Date(movie.created_at) >= new Date(startedAt);
   const fill = filledFrom ? tmdbFillSnapshot(movie, filledFrom) : null;
-  const landedSeason = rowSeason(movie);
-  const wrong = detail.basis === 'season' && landedSeason !== null && landedSeason !== described;
-  if (wrong || (detail.expect && movie.id !== detail.expect && !created)) {
-    await putSourceBack(before, { movieId: movie.id, created, fill });
+  const overwrote = overwrittenColumns(created ? null : previous, movie);
+  // The TMDB season the record brought can still turn the page into another season's.
+  if (otherSeason(movie)) {
+    await putSourceBack(before, { movieId: movie.id, created, fill, overwrote });
     return { status: 'failed', gate: 'landed-wrong-row', before, after: { movieId: movie.id }, slugs: [] };
   }
   // The row it left still carries fields that record wrote: re-ingest what stays on it.
   const refreshed = [];
   for (const other of others) {
-    try { await reingest(deps, other, false); refreshed.push(Number(other.id)); } catch { /* the next sync retries */ }
+    try { await reingest(deps, other); refreshed.push(Number(other.id)); } catch { /* the next sync retries */ }
   }
   return {
-    status: 'applied', before, after: { movieId: movie.id, slug: movie.canonical_slug, created, refreshed, fill },
+    status: 'applied', before, after: { movieId: movie.id, slug: movie.canonical_slug, created, refreshed, fill, overwrote },
     slugs: [source.canonical_slug, movie.canonical_slug]
   };
 }
 
-/** `fill` (the TMDB tuple the record brought to the row it landed on) is missing on actions logged before it was kept. */
-async function putSourceBack(before, { movieId: landedId, created, fill }) {
+/** `fill` (the TMDB tuple the record brought to the row it landed on) and `overwrote` are missing on actions logged before they were kept. */
+async function putSourceBack(before, { movieId: landedId, created, fill, overwrote }) {
   await inTransaction(async (client) => {
     await client.query('UPDATE movie_provider_sources SET movie_id=$2, updated_at=now() WHERE id=$1', [before.sourceId, before.movieId]);
     if (fill) await revertTmdbFill(client, landedId, fill, { reason: 'catalog-audit:undo_move_source', evidence: { pass: 'catalog-audit', sourceId: before.sourceId } });
+    if (overwrote) await restoreColumns(client, landedId, overwrote);
     if (created) {
       const left = await client.query('SELECT 1 FROM movie_provider_sources WHERE movie_id=$1 LIMIT 1', [landedId]);
       if (!left.rowCount) await client.query("UPDATE movies SET catalog_state='unavailable', updated_at=now() WHERE id=$1", [landedId]);

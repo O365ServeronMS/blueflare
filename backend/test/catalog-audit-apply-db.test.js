@@ -271,6 +271,84 @@ const undoMove = async (source, applied) => {
   assert.equal((await audit.undoAuditAction(await store('move_source', { sourceId: Number(source.id) }, applied))).action, 'undone');
 };
 
+/** A film's page that also holds KKPhim's record of another film, moved out because its title is another. */
+async function strayFilm(answer) {
+  const own = providerRecord('auditapply-film', { provider: 'nguonc', title: 'Auditapply Film', originalTitle: 'Auditapply Film' });
+  const { movie: row } = await repo.upsertCanonical(own);
+  const { rows: [source] } = await pool.query(
+    "INSERT INTO movie_provider_sources (movie_id, provider, provider_movie_id, provider_slug, priority, metadata) VALUES ($1,'kkphim',$2,$3,20,'{}') RETURNING id",
+    [row.id, answer.providerMovieId, answer.providerSlug]);
+  const deps = { providers: new Map([['kkphim', { detail: async () => ({ normalized: answer }) }], ['nguonc', { detail: async () => ({ normalized: own }) }]]), upsert: repo.upsertCanonical };
+  return { row, source, move: () => audit.applyAuditAction({ action: { type: 'move_source', sourceId: Number(source.id) }, detail: { basis: 'title', expect: null } }, deps) };
+}
+const pageOf = async (id) => (await pool.query('SELECT title, original_title, year, overview, actors, tmdb_id::int AS tmdb_id, updated_at FROM movies WHERE id=$1', [id])).rows[0];
+
+dbTest('catalog audit apply: a record moved as another work never writes over a page of a third one', async () => {
+  // The record claims the film's id, and so finds its page; neither the original title nor the cast is that film's.
+  const film = { tmdbId: 970070, tmdbMediaType: 'movie', imdbId: null };
+  const { movie: third } = await repo.upsertCanonical(providerRecord('auditapply-heaven', { title: 'Auditapply Heaven', originalTitle: 'Auditapply Heaven', overview: 'its own', actors: ['A B', 'C D'], ...film }));
+  const stray = providerRecord('auditapply-oath', { title: 'Auditapply Oath', originalTitle: 'Auditapply Oath', overview: 'another', actors: ['C D', 'E F'], ...film });
+  const original = await pageOf(third.id);
+  const { row, move } = await strayFilm(stray);
+  const refused = await move();
+  assert.deepEqual([refused.status, refused.gate, refused.after, refused.slugs], ['failed', 'landed-wrong-row', { movieId: third.id, slug: 'auditapply-heaven', written: false }, []]);
+  assert.deepEqual(await pageOf(third.id), original, 'not even touched');
+  assert.deepEqual([await sourcesOf(row.id), await sourcesOf(third.id)], [['auditapply-film', 'auditapply-oath'], ['auditapply-heaven']]);
+});
+
+dbTest('catalog audit apply: undoing a move onto an existing page of the same work gives the page its own content back', async () => {
+  const film = { tmdbId: 970070, tmdbMediaType: 'movie' };
+  const { movie: home } = await repo.upsertCanonical(providerRecord('auditapply-heaven', { title: 'Auditapply Heaven', originalTitle: 'Heaven', year: 2017, overview: 'its own', actors: ['A B', 'C D'], duration: '100', ...film }));
+  const stray = providerRecord('auditapply-heaven-2', { title: 'Auditapply Heaven 2', originalTitle: 'Heaven', year: 2018, overview: 'another', actors: ['A B'], duration: '110', ...film });
+  const original = await pageOf(home.id);
+  const { row, source, move } = await strayFilm(stray);
+  const applied = await move();
+  assert.deepEqual([applied.status, applied.after.movieId, applied.after.created], ['applied', home.id, false], JSON.stringify(applied));
+  assert.notDeepEqual(await pageOf(home.id), original);
+  assert.deepEqual(applied.after.overwrote.title, ['Auditapply Heaven', 'Auditapply Heaven 2']);
+  await pool.query("UPDATE movies SET overview='from a later sync' WHERE id=$1", [home.id]);
+  assert.equal((await audit.undoAuditAction(await store('move_source', { sourceId: Number(source.id) }, applied))).action, 'undone');
+  const { updated_at: later, ...now } = await pageOf(home.id);
+  const { updated_at: earlier, ...then } = original;
+  assert.deepEqual(now, { ...then, overview: 'from a later sync' });
+  assert.deepEqual(await sourcesOf(row.id), ['auditapply-film', 'auditapply-heaven-2']);
+});
+
+dbTest('catalog audit apply: a page whose old image is gone keeps the new one, and the move is still undone', async () => {
+  const film = { tmdbId: 970070, tmdbMediaType: 'movie', originalTitle: 'Heaven' };
+  const { movie: home } = await repo.upsertCanonical(providerRecord('auditapply-heaven', { title: 'Auditapply Heaven', year: 2017, thumbUrl: 'https://a.test/old.jpg', ...film }));
+  const { rows: [old] } = await pool.query("INSERT INTO image_assets (source_url) VALUES ('https://a.test/auditapply-old.jpg') RETURNING id");
+  await pool.query('UPDATE movies SET thumb_asset_id=$2 WHERE id=$1', [home.id, old.id]);
+  const { row, source, move } = await strayFilm(providerRecord('auditapply-heaven-2', { title: 'Auditapply Heaven 2', year: 2018, thumbUrl: 'https://a.test/new.jpg', ...film }));
+  const applied = await move();
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  applied.after.overwrote.thumb_asset_id ??= [old.id, null];
+  applied.after.overwrote.thumb_asset_id[0] = old.id;
+  await pool.query('UPDATE movies SET thumb_asset_id=$2 WHERE id=$1', [home.id, applied.after.overwrote.thumb_asset_id[1]]);
+  await pool.query('DELETE FROM image_assets WHERE id=$1', [old.id]);
+  assert.equal((await audit.undoAuditAction(await store('move_source', { sourceId: Number(source.id) }, applied))).action, 'undone');
+  assert.deepEqual([(await pageOf(home.id)).title, await sourcesOf(row.id)], ['Auditapply Heaven', ['auditapply-film', 'auditapply-heaven-2']]);
+});
+
+dbTest('catalog audit apply: undoing a move onto a hidden page hides it again, unless it has gained a source of its own', async () => {
+  const film = { tmdbId: 970070, tmdbMediaType: 'movie' };
+  for (const gained of [false, true]) {
+    const slug = 'auditapply-heaven-' + gained;
+    const id = { tmdbId: film.tmdbId + Number(gained), tmdbMediaType: 'movie' };
+    const { movie: home } = await repo.upsertCanonical(providerRecord(slug, { title: 'Auditapply Heaven', originalTitle: 'Heaven', year: 2017, actors: ['A B', 'C D'], ...id }));
+    await pool.query("UPDATE movies SET catalog_state='unavailable' WHERE id=$1", [home.id]);
+    await pool.query('UPDATE movie_provider_sources SET availability=false WHERE movie_id=$1', [home.id]);
+    const { source, move } = await strayFilm(providerRecord(slug + '-2', { title: 'Auditapply Heaven 2', originalTitle: 'Heaven', year: 2018, actors: ['A B'], ...id }));
+    const applied = await move();
+    const state = async () => (await pool.query('SELECT catalog_state FROM movies WHERE id=$1', [home.id])).rows[0].catalog_state;
+    assert.deepEqual([applied.status, applied.after.movieId, await state()], ['applied', home.id, 'ready'], JSON.stringify(applied));
+    if (gained) await pool.query('UPDATE movie_provider_sources SET availability=true WHERE movie_id=$1', [home.id]);
+    assert.equal((await audit.undoAuditAction(await store('move_source', { sourceId: Number(source.id) }, applied))).action, 'undone');
+    assert.equal(await state(), gained ? 'ready' : 'unavailable');
+    await pool.query("DELETE FROM movies WHERE canonical_slug='auditapply-film'");
+  }
+});
+
 dbTest('catalog audit apply: a page move_source made gives up its TMDB season when the move is undone or lands wrong', async () => {
   const { source, move } = await mixedSeasons({ answer: withTmdb(3) });
   const applied = await move();

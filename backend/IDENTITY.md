@@ -60,7 +60,8 @@ Fill details (the rules are in [backend/CLAUDE.md](CLAUDE.md#identity)):
 - NguonC's tmdb/imdb ids reach the upsert only once `PROVIDER_TMDB_MODE=apply` and the `fill` tier are
   on; before that they live in source metadata only.
 - `createUpsertIdentityGuard` (`providerIdentitySync.js`): one TMDB lookup per row about to be filled,
-  the `PROVIDER_TMDB_VERIFY` year check, at most `PROVIDER_TMDB_LOOKUPS_PER_CYCLE` per cycle. When TMDB
+  the `PROVIDER_TMDB_VERIFY` year check, at most `PROVIDER_TMDB_LOOKUPS_PER_CYCLE` per cycle. A record the audit moves
+  is checked as a new one, outside that budget, and is not written when TMDB fails. Otherwise, when TMDB
   names another year, the lookup fails or the budget is spent, the imdb id sent along may still find the
   film's row (step 2) but is not stored (`imdbUnverified`). A TMDB 404, or no TMDB key, strips only the
   tuple; `PROVIDER_TMDB_VERIFY=false` skips the guard and both ids are used. The same `/tv` answer runs the
@@ -205,19 +206,35 @@ failed. Retries after 5 min, then doubling up to 1 h; after the third failure th
   `NINEROUTER_MODEL_DEDUPE` is set; [AI.md](AI.md#routing-and-fallback)). While the model is unavailable
   (quota, outage) the run waits, 6 h in all, then ends `partial` (`ai-unavailable`), which finishes the
   slot; a pack that times out 3 times is skipped (`failedPacks`). Actions: `set_season`,
-  `move_source`, `merge_rows`, `fix_alias`, `rename_slug`, `clear_tmdb`, `report`.
+  `move_source`, `merge_rows`, `fix_alias`, `rename_slug`, `report`. `clear_tmdb` is no longer offered and,
+  named anyway, is `report-only`: no record of a row proves its entry wrong, and the clear lost good ids.
 - **Gate** (`catalogAuditGate.js`): checks every action against the row's titles, slug, sources and TMDB
   `/tv` facts. A group without enough evidence is `blocked` with a gate reason, never forced. A
   refused model action refuses the model's later ones (`earlier-action-failed`); a refused rule refuses nothing else. Orphans
-  are hidden; only an applied `merge_rows` deletes a row, through the `tmdbIdentity.js` merge.
+  are hidden; only an applied `merge_rows` deletes a row, through the `tmdbIdentity.js` merge. `set_season` and
+  `move_source` leave a pinned row alone (`pinned`), except a move the audit still owes: one proposed beside an applied
+  `set_season` (which pins) that failed, got no answer or hit the cap, until a move of that source is undone.
+- **Second look** (`catalogAuditCheck.js`, both modes, outside the lock): every `move_source`, `merge_rows` and
+  `set_season` the gate let by is held against what the records are. It fetches the provider details and TMDB
+  entries, then asks `DEDUPE` how the two sides relate (or which season the records hold), twice, in other packs (a season by air year, episode count and name); code
+  compares the answers with the action. Both must allow it; `other-work` does not allow a move made as another season.
+  Gates: `check:<answer>`, `check:season-N`, `check:same-film` (two people in common and the same length: not asked),
+  `check:no-record` (the provider dropped every record of a side), `check-unanswered` (a record, TMDB or an answer
+  could not be had) and `check-stale` (the group changed since the question). When most cases are unanswered the run
+  ends `partial` (`check-unanswered`) and alerts. The answers are kept in the action's `after.check`.
+  Measured on graded changes: `test/catalog-audit-graded.test.js` replays the recorded answers, so a rule that lets a
+  wrong one by fails there. A change to the prompt or the shape of a case means asking again, twice, also on changes it was not tuned on.
 - **Apply** (`CATALOG_AUDIT_MODE=off|dry-run|apply`, default `dry-run` = proposals only):
   `catalogAuditApply.js` re-reads the group first; writes past `CATALOG_AUDIT_MAX_ACTIONS` are recorded dry-run `over-cap`.
   Season/merge writes go through `tmdbIdentity.js`; a moved source is re-ingested with
-  `upsertCanonical(…, {relocate:true})`.
+  `upsertCanonical(…, {relocate:true})`, through the upsert identity guard as a new record. Landing on a page that is
+  another work (`sameWork`) rolls the write back (`landed-wrong-row`); what it overwrote on a page that is the
+  same work is kept in `after.overwrote`.
 - **Group memory** (`CATALOG_AUDIT_MEMORY_MODE=off|dry-run|apply`, default `dry-run`;
   `CATALOG_AUDIT_MEMORY_DAYS` default 28, min 1; `catalog_audit_group_memory`, 041, disposable): stores a
   group the model answered with no valid action (`none`) or only refused actions (`blocked`); never
-  `earlier-action-failed`, a group with an applied/failed/dry-run action, or an AI-failed pack. Key
+  `earlier-action-failed`, `check-unanswered`, `check-stale`, a group with an applied/failed/dry-run action, or an
+  AI-failed pack. Key
   `groupHash` = sha256(`AUDIT_MEMORY_VERSION` + `groupForModel` JSON, order-free, usage counts reduced to
   has/hasn't). `apply` leaves groups decided within DAYS out of model packs (`memorySkipped`;
   deterministic proposals still run); `dry-run` reports `memoryWouldSkip` (against `modelGroups`) and
@@ -246,8 +263,8 @@ A script without relative imports can be piped: `docker exec -i -w /app blueflar
 | `tmdb-identity-undo.mjs <changeId>` | reverses one assign/merge (refuses if the identity changed since), pins the row and makes its reviews due at once; the favorites and history of an account deleted since the merge are left out (`userRowsSkipped`). Undoing a merge takes the favorites and history it moved back to the moment of the merge: what a user changed on the survivor since is lost |
 | `provider-identity-report.mjs <out.csv> [--status planned] [--tier overwrite] [--reason R]` | read-only counts + CSV of `provider_identity_reviews` |
 | `catalog-audit-report.mjs <out.csv> [--run <id>] [--status dry-run]` | read-only run summary (detectors, statuses, gate reasons) + actions CSV |
-| `catalog-audit-undo.mjs <actionId>` | reverses one applied action: season fix and merge via `tmdb_identity_changes`, alias/slug/hidden row/moved source from the action's `before`; a moved source also takes back the TMDB tuple it filled on the row it landed on (`after.fill`, kept since 2026-12-24), unless that row was pinned or changed since; the title, year and episodes a KKPhim source wrote on the row it left stay until NguonC's next upsert there (`STALE_SOURCE_DAYS` at most) |
-| `catalog-audit-apply.mjs <groupKey>` | applies one group's recorded, unapplied actions now (e.g. over the cap), re-gated, outside `catalogLock` (a handful of groups only); invalidates |
+| `catalog-audit-undo.mjs <actionId>` | reverses one applied action: season fix and merge via `tmdb_identity_changes`, alias/slug/hidden row/moved source from the action's `before`; a moved source also takes back the TMDB tuple it filled on the row it landed on (`after.fill`, kept since 2026-12-24), unless that row was pinned or changed since, and restores what it overwrote there (`after.overwrote`), column by column, where the written value still stands; the title, year and episodes a KKPhim source wrote on the row it left stay until NguonC's next upsert there (`STALE_SOURCE_DAYS` at most) |
+| `catalog-audit-apply.mjs <groupKey>` | applies one group's recorded, unapplied actions now (e.g. over the cap), re-gated and given the second look (asks the model), outside the worker's `catalogLock` (a handful of groups only); invalidates |
 | `tmdb-match-det-backtest.mjs [--limit 1000] [--status applied\|none]` | replays `gatePassers` on past runs (TMDB only, no model, no write); CSV `movie_id,slug,ai_key,passers,det_key,same`, totals on stderr |
 | `tmdb-ai-backtest.mjs`, `tmdb-ai-classify.mjs`, `tmdb-ai-dryrun.mjs` | development, read-only (call TMDB and the AI module): precision against provider ids, breakdown of rows without identity, dry run on real rows |
 

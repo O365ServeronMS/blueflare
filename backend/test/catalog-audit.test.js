@@ -3,6 +3,7 @@ import test from 'node:test';
 import { analyseCatalog, detectRow, groupForModel, needsModel } from '../src/catalogAuditExtract.js';
 import { createState, deterministicActions, gateProposal } from '../src/catalogAuditGate.js';
 import { auditMaxTokens, createLock, groupHash, lastSlot, nextSlot, packGroups, parseAuditAnswer, runCatalogAudit, runCatalogAuditLoop, runDue } from '../src/catalogAudit.js';
+import { CHECK_SYSTEM_PROMPT, NO_RECORD, buildCase, draftCheck, entryFacts, gatherEvidence, packCases, parseCheckAnswer, peopleInCommon, recordFacts, refusedBy, sameFilm } from '../src/catalogAuditCheck.js';
 import { AiError } from '../src/ai/index.js';
 import { normalizeTitle } from '../src/identity.js';
 
@@ -181,21 +182,96 @@ test('gate: hide_row only when no source is available', () => {
   assert.equal(verdictOf(film(false), { type: 'hide_row', movieId: 'x' }), 'unknown-row');
 });
 
-test('gate: clear_tmdb drops only an inferred id that every KKPhim record contradicts', () => {
-  const show = (tmdbId, over = {}, available = true) => [row({
-    id: 'c', canonical_slug: 'x', title: 'X', tmdb_id: 5, tmdb_media_type: 'tv', tmdb_season_number: 1, tmdb_id_source: 'inferred',
-    sources: [source('kkphim', { title: 'X', slug: 'x', tmdbId, season: 1, available }), source('nguonc', { title: 'X', slug: 'x', tmdbId: 9 })], ...over
-  })];
-  const clear = { type: 'clear_tmdb', movieId: 'c' };
-  assert.equal(verdictOf(show(9), clear), 'ok');
-  assert.equal(verdictOf(show(5), clear), 'a-source-agrees');
-  assert.equal(verdictOf(show(null), clear), 'no-kkphim-tuple', 'a NguonC id alone is not evidence');
-  assert.equal(verdictOf(show(9, {}, false), clear), 'no-kkphim-tuple', 'nor is an unavailable record');
-  assert.equal(verdictOf(show(9, { tmdb_id_source: 'provider' }), clear), 'not-inferred');
-  assert.equal(verdictOf(show(9, { tmdb_id: null }), clear), 'no-tmdb-id');
-  assert.equal(verdictOf(show(9), { ...clear, movieId: 'x' }), 'unknown-row');
-  // The cleared tuple is free for the next action: a second clear finds nothing to drop.
-  assert.deepEqual(gateProposal(createState(show(9)), [clear, clear]).map((v) => v.gate ?? 'ok'), ['ok', 'no-tmdb-id']);
+test('gate: clear_tmdb is only reported, and like a report holds nothing back', () => {
+  const { s3, s4 } = diplomat();
+  const verdicts = gateProposal(createState([s3, s4], { facts }), [{ type: 'clear_tmdb', movieId: 'a4' }, { type: 'set_season', movieId: 'a4', season: 1 }]);
+  assert.equal(verdicts[0].gate, 'report-only');
+  assert.match(verdicts[1].gate, /^contradicted:/, 'the next action meets its own gate');
+});
+
+test('gate: a pinned row keeps its season and its records, and the log says so', () => {
+  const { s3, s4, kk3 } = diplomat();
+  const pinned = { ...s4, tmdb_identity_pinned: true };
+  const options = { facts };
+  assert.equal(verdictOf([s3, pinned], { type: 'set_season', movieId: 'a4', season: 3 }, options), 'already-set');
+  assert.equal(verdictOf([s3, { ...pinned, tmdb_season_number: 2 }], { type: 'set_season', movieId: 'a4', season: 4 }, options), 'contradicted:source:' + kk3.id);
+  const clean = { ...pinned, sources: [s4.sources[1]] };
+  assert.equal(verdictOf([s3, clean], { type: 'set_season', movieId: 'a4', season: 4 }, options), 'pinned');
+  assert.equal(verdictOf([s3, { ...pinned, tmdb_season_number: 4 }], { type: 'move_source', sourceId: kk3.id }, options), 'pinned');
+  assert.equal(groupForModel({ key: 'k', detectors: [], rows: [pinned], flagged: {} }).rows[0].tmdb.pinned, true, 'the model is told');
+});
+
+test('gate: a season only the provider\'s claim names needs the air year, then the episode count, on its side', () => {
+  const seasons = new Map([[30984, { id: 30984, name: 'Bleach', original: 'Bleach', seasons: [{ n: 1, year: 2022, episodes: 13 }, { n: 2, year: 2024, episodes: 14 }, { n: 3, year: 2024, episodes: 10 }] }]]);
+  const move = (over, options = { facts: seasons }) => {
+    const stray = source('kkphim', { title: 'Bleach', slug: 'bleach', season: 1, tmdbId: 30984, year: 2022, ...over });
+    const page = row({ id: 'b', canonical_slug: 'bleach-2', title: 'Bleach', year: 2024, tmdb_id: 30984, tmdb_media_type: 'tv', tmdb_season_number: 2,
+      sources: [stray, source('nguonc', { title: 'Bleach', slug: 'bleach-2', year: 2024, episodes: 14 })] });
+    return verdictOf([page], { type: 'move_source', sourceId: stray.id }, options);
+  };
+  assert.equal(move({}), 'ok');
+  assert.equal(move({ year: 2024 }), 'season-air-year', 'dated as the season of the page');
+  assert.equal(move({ year: 2020 }), 'season-air-year', 'nearer to the claim, near to neither');
+  assert.equal(move({ year: null }), 'season-no-year');
+  assert.equal(move({ season: 3, year: 2024, episodes: 10 }), 'ok', 'a tie goes to the episode count');
+  assert.equal(move({ season: 3, year: 2024, episodes: 12 }), 'season-tie');
+  assert.equal(move({ season: 4, year: 2026 }), 'ok', 'a season TMDB does not list yet refutes nothing');
+  assert.equal(move({}, {}), 'no-tmdb-facts');
+  assert.equal(move({ title: 'Bleach (Phần 1)', year: 2024 }), 'ok', 'the title says it too');
+  assert.equal(move({ tmdbId: 5 }), 'belongs-here', 'a season of another show is no season of this one');
+});
+
+test('gate: a record leaves over its title only without a twin and without the page\'s own TMDB number', () => {
+  const move = (over, twin = {}) => {
+    const stray = source('kkphim', { title: 'Medusa', slug: 'medusa-phan-1', year: 2025, episodes: 12, ...over });
+    Object.assign(stray.metadata, over.meta);
+    const page = row({ id: 'm', canonical_slug: 'xa-nu', title: 'Xà Nữ', year: 2025, tmdb_id: 284792, tmdb_media_type: 'tv', tmdb_season_number: 1,
+      sources: [stray, source('nguonc', { title: 'Xà Nữ', slug: 'xa-nu', year: 2025, episodes: 12, ...twin })] });
+    return verdictOf([page], { type: 'move_source', sourceId: stray.id });
+  };
+  assert.equal(move({}), 'ok');
+  assert.equal(move({ meta: { tmdb_id: 284792, tmdb_type: 'movie' } }), 'tmdb-other-kind');
+  assert.equal(move({ meta: { tmdb_id: 9, tmdb_type: 'movie' } }), 'ok');
+  assert.equal(move({}, { slug: 'medusa-phan-1' }), 'twin-stays');
+  assert.equal(move({}, { slug: 'medusa-phan-1', year: 2022 }), 'ok');
+  assert.equal(move({}, { slug: 'medusa-phan-1', episodes: 1 }), 'ok');
+});
+
+test('gate: the one record with the episode count of the page\'s TMDB season is not the one that leaves', () => {
+  const page = (own, other) => row({
+    title: 'Yojouhan Specials', original_title: 'The Tatami Galaxy Specials', tmdb_id: 36243, tmdb_media_type: 'tv', tmdb_season_number: 1, year: 2010,
+    sources: [{ ...source('nguonc', { title: 'Yojouhan Shinwa Taikei', slug: 'yojouhan', year: 2010 }), id: 1 }, { ...source('nguonc', { title: 'Yojouhan Specials', slug: 'yojouhan-specials', year: 2010 }), id: 2 }]
+      .map((s, i) => ({ ...s, metadata: { ...s.metadata, episode_total: i ? other : own } }))
+  });
+  const facts = new Map([[36243, { id: 36243, seasons: [{ n: 1, year: 2010, episodes: 11 }] }]]);
+  const move = (own, other, known = facts) => { const v = gateProposal(createState([page(own, other)], { facts: known }), [{ type: 'move_source', sourceId: 1 }])[0]; return v.ok ? 'ok' : v.gate; };
+  assert.equal(move(11, 3), 'fits-the-entry');
+  assert.equal(move(3, 11), 'ok');
+  assert.equal(move(11, 11), 'ok', 'both fit: the count says nothing');
+  assert.equal(move(11, 3, new Map()), 'ok');
+});
+
+test('second look: two films with the same people and the same length are one film, whatever the titles say', () => {
+  const film = (over = {}) => ({ cast: ['Samuel L. Jackson', 'Lucy Liu'], director: [], duration: '101 phút', episodes: 'Full / 1', ...over });
+  const ask = (a, b) => sameFilm({ ask: 'relation', side_a: [a], side_b: [film({ cast: [], duration: '90 phút' }), b] });
+  assert.equal(ask(film(), film({ duration: '101 Phút' })), true);
+  assert.equal(ask(film(), film({ duration: '102 phút' })), false);
+  assert.equal(ask(film(), film({ cast: ['Lucy Liu'] })), false);
+  assert.equal(ask(film({ duration: null }), film({ duration: null })), false);
+  assert.equal(ask(film({ episodes: 'Full / 12' }), film({ episodes: 'Full / 12' })), false, 'episodes of a series share their length');
+  assert.equal(sameFilm({ ask: 'season', records: [] }), false);
+});
+
+test('gate: two films that share only a Vietnamese title need two people in common to merge', () => {
+  const film = (id, over) => row({ id, canonical_slug: 'hang-xom-' + id, title: 'Hàng Xóm', media_type: 'movie', display_type: 'single', year: 2019, ...over });
+  const cast = (...actors) => ({ actors, directors: [] });
+  const merge = (a, b) => verdictOf([film('a', { original_title: 'My Neighbor', tmdb_id: 1, tmdb_media_type: 'movie', ...a }), film('b', { original_title: 'Best Friend', ...b })],
+    { type: 'merge_rows', keepId: 'a', dropId: 'b' });
+  assert.equal(merge({}, {}), 'only-title-agrees');
+  assert.equal(merge(cast('A B', 'C D'), cast('C D')), 'only-title-agrees');
+  assert.equal(merge(cast('A B', 'C D'), cast('C D', 'A B')), 'ok');
+  assert.equal(merge({}, { original_title: 'my neighbor' }), 'ok');
+  assert.equal(merge({ original_title: null }, { original_title: null }), 'only-title-agrees', 'two missing names do not agree');
 });
 
 test('gate: rename_slug needs a slug that names another season, evidence for the row, and one sibling at most', () => {
@@ -381,7 +457,7 @@ function fakeDb(rows, memory = new Map(), hidden = []) {
       if (sql.startsWith('INSERT INTO catalog_audit_runs')) { runs.push({ mode: params[0] }); return { rows: [{ id: 7 }] }; }
       if (sql.includes("FROM movies WHERE catalog_state <> 'ready'")) return { rows: hidden };
       if (sql.includes('FROM movies m WHERE m.catalog_state=\'ready\'')) return { rows: params[0].startsWith('0000') ? rows : [] };
-      if (sql.startsWith('INSERT INTO catalog_audit_actions')) { actions.push({ action: params[3], params: JSON.parse(params[4]), status: params[6], gate: params[7], model: params[12], slugs: params[10] }); return { rows: [] }; }
+      if (sql.startsWith('INSERT INTO catalog_audit_actions')) { actions.push({ action: params[3], params: JSON.parse(params[4]), status: params[6], gate: params[7], after: JSON.parse(params[9]), model: params[12], slugs: params[10] }); return { rows: [] }; }
       if (sql.startsWith('UPDATE catalog_audit_runs SET status=$2')) { Object.assign(runs[0], { status: params[1], summary: JSON.parse(params[3]) }); return { rows: [] }; }
       if (sql.startsWith("UPDATE catalog_audit_runs SET status='failed'")) { Object.assign(runs[0], { status: 'failed', error: params[2] }); return { rows: [] }; }
       throw new Error('unexpected query ' + sql.slice(0, 80));
@@ -390,21 +466,34 @@ function fakeDb(rows, memory = new Map(), hidden = []) {
 }
 
 const settings = { catalogAuditMode: 'dry-run', catalogAuditBatch: 8, catalogAuditBatchTokens: 16000, catalogAuditMaxActions: 500, tmdbEnabled: false };
-const tmdb = { get: async (path) => { assert.equal(path, '/tv/' + DIPLOMAT); return { id: DIPLOMAT, name: 'The Diplomat', seasons: facts.get(DIPLOMAT).seasons.map((s) => ({ season_number: s.n, air_date: s.year + '-05-01', episode_count: s.episodes })) }; } };
+const tmdb = { get: async (path) => { assert.equal(path.split('?')[0], '/tv/' + DIPLOMAT); return { id: DIPLOMAT, name: 'The Diplomat', seasons: facts.get(DIPLOMAT).seasons.map((s) => ({ season_number: s.n, air_date: s.year + '-05-01', episode_count: s.episodes })) }; } };
+
+const sentIn = (messages) => JSON.parse(messages[1].content.slice(messages[1].content.indexOf('\n') + 1));
+const isCheck = (messages) => messages[0].content === CHECK_SYSTEM_PROMPT;
+/** Every provider knows every slug. */
+const providers = new Map(['kkphim', 'nguonc'].map((name) => [name, { detail: async (slug) => ({ normalized: { title: slug, actors: ['An Binh'], directors: [] } }) }]));
+/** A model that proposes `actions` for its first group and answers the second look with `check(case, asking)`. */
+const scripted = (actions, check = (c) => ({ answer: c.ask === 'season' ? 4 : 'other-part' })) => {
+  const ai = {
+    checks: [], available: () => true, ready: async () => {},
+    json: async (role, messages, options) => {
+      assert.equal(role, 'DEDUPE');
+      const sent = sentIn(messages);
+      if (!isCheck(messages)) return { value: options.accept({ groups: [{ key: sent[0].key, actions }] }), model: 'test-model' };
+      ai.checks.push(sent);
+      const cases = sent.map((c) => ({ cid: c.cid, facts: 'f', ...check(c, ai.checks.length) })).filter((c) => c.answer !== undefined);
+      return { value: options.accept({ cases }), model: 'test-model', served: 'served-model' };
+    }
+  };
+  return ai;
+};
+const diplomatFixes = (kk3) => [{ type: 'set_season', movieId: 'a4', season: 4, reason: 'r' }, { type: 'move_source', sourceId: kk3.id, reason: 'r' }];
 
 test('a dry-run records the gated model proposal and writes nothing', async () => {
   const { s3, s4, kk3 } = diplomat();
   const db = fakeDb([s3, s4]);
-  const ai = {
-    available: () => true, ready: async () => {},
-    json: async (role, messages, options) => {
-      assert.equal(role, 'DEDUPE');
-      const sent = JSON.parse(messages[1].content.slice(messages[1].content.indexOf('\n') + 1));
-      const answer = { groups: [{ key: sent[0].key, actions: [{ type: 'set_season', movieId: 'a4', season: 4, reason: 'r' }, { type: 'move_source', sourceId: kk3.id, reason: 'r' }] }] };
-      return { value: options.accept(answer), model: 'test-model' };
-    }
-  };
-  const result = await runCatalogAudit({ db, ai, tmdb, config: settings, log: () => {} });
+  const ai = scripted(diplomatFixes(kk3));
+  const result = await runCatalogAudit({ db, ai, tmdb, providers, config: settings, log: () => {} });
   assert.equal(result.status, 'done');
   assert.deepEqual(db.actions.map((a) => [a.action, a.status, a.model]), [['set_season', 'dry-run', 'test-model'], ['move_source', 'dry-run', 'test-model']]);
   assert.equal(db.runs[0].summary.requests, 1);
@@ -428,14 +517,8 @@ test('a run gates set_season against a tuple a hidden row holds', async () => {
 
 test('a run merges the double page the model found although the rule\'s rename is refused', async () => {
   const db = fakeDb(doubledSeason());
-  const ai = {
-    available: () => true, ready: async () => {},
-    json: async (role, messages, options) => {
-      const sent = JSON.parse(messages[1].content.slice(messages[1].content.indexOf('\n') + 1));
-      return { value: options.accept({ groups: [{ key: sent[0].key, actions: [{ ...rename, reason: 'r' }, { ...merge, reason: 'r' }] }] }), model: 'm' };
-    }
-  };
-  await runCatalogAudit({ db, ai, tmdb: { get: async () => null }, config: settings, log: () => {} });
+  const ai = scripted([{ ...rename, reason: 'r' }, { ...merge, reason: 'r' }], () => ({ answer: 'same' }));
+  await runCatalogAudit({ db, ai, tmdb: { get: async () => null }, providers, config: settings, log: () => {} });
   assert.deepEqual(db.actions.map((a) => [a.action, a.status, a.gate ?? null]), [['rename_slug', 'blocked', 'several-siblings'], ['merge_rows', 'dry-run', null]]);
   assert.deepEqual(db.actions.map((a) => Object.keys(a.params)), [['movieId'], ['keepId', 'dropId']], 'the log holds the action, not who proposed it');
 });
@@ -537,6 +620,127 @@ test('AI packs that fail or are refused do not fail the run; three failed in a r
 });
 
 
+// ---- the second look -----------------------------------------------------------------------
+
+/** One dry-run over the Diplomat pages: `[action, status, gate]` per logged action, the summary, the model. */
+async function looked(check, over = {}) {
+  const { s3, s4, kk3 } = diplomat();
+  const memory = new Map();
+  const db = fakeDb([s3, s4], memory);
+  const ai = scripted(diplomatFixes(kk3), check);
+  const { status, summary } = await runCatalogAudit({ db, ai, tmdb, providers, config: { ...settings, catalogAuditMemoryMode: 'dry-run' }, log: () => {}, warn: () => {}, sleep: async () => {}, ...over });
+  return { actions: db.actions.map((a) => [a.action, a.status, a.gate ?? null]), after: db.actions.map((a) => a.after), status, summary, ai, remembered: [...memory.values()].map((m) => m.outcome) };
+}
+const yes = (c) => ({ answer: c.ask === 'season' ? 4 : 'other-part' });
+
+test('a write needs the same facts from two askings; the first refusal stops the rest of the proposal', async () => {
+  const both = await looked(yes);
+  assert.deepEqual(both.actions, [['set_season', 'dry-run', null], ['move_source', 'dry-run', null]]);
+  assert.deepEqual(both.summary.check, { cases: 2, allowed: 2, refused: 0, unanswered: 0, requests: 2, models: { 'served-model': 2 } });
+  assert.deepEqual(both.after[1].check.map((a) => [a.answer, a.facts, a.model]), Array(2).fill(['other-part', 'f', 'served-model']), 'the log keeps the answers');
+
+  const no = await looked((c) => (c.ask === 'season' ? { answer: null } : yes(c)));
+  assert.deepEqual(no.actions, [['set_season', 'blocked', 'check:season-none'], ['move_source', 'blocked', 'earlier-action-failed']]);
+  assert.deepEqual(no.ai.checks.map((p) => p.length), [2, 1], 'what the first asking refused is not asked again');
+
+  const second = await looked((c, asking) => (c.ask === 'relation' && asking === 2 ? { answer: 'same' } : yes(c)));
+  assert.deepEqual(second.actions, [['set_season', 'dry-run', null], ['move_source', 'blocked', 'check:same']]);
+  assert.deepEqual([second.summary.check.allowed, second.summary.check.refused], [1, 1]);
+});
+
+test('the questions are put on the state the earlier actions leave, without the records the proposal moves away', async () => {
+  const { ai } = await looked(yes);
+  const [season, relation] = ai.checks[0];
+  assert.deepEqual([season.ask, season.id, season.records.map((r) => r.slug)], ['season', 'tv:' + DIPLOMAT, ['nha-ngoai-giao-phan-4']]);
+  assert.deepEqual([relation.ask, relation.side_a[0].slug, relation.side_b[0].slug], ['relation', 'nha-ngoai-giao-phan-3', 'nha-ngoai-giao-phan-4']);
+  assert.doesNotMatch(CHECK_SYSTEM_PROMPT, /approve|reject/i, 'asked for a verdict the model mixes the two up');
+});
+
+test('no answer is no write, and the group is asked again next week', async () => {
+  const unanswered = [['set_season', 'blocked', 'check-unanswered'], ['move_source', 'blocked', 'earlier-action-failed']];
+  const silent = await looked(() => ({}));
+  assert.deepEqual([silent.actions, silent.remembered, silent.status, silent.summary.stopped], [unanswered, [], 'partial', 'check-unanswered']);
+  assert.equal(silent.summary.check.unanswered, 2);
+  const offline = new Map([...providers, ['nguonc', { detail: async () => { throw new Error('timeout'); } }]]);
+  const unread = await looked(yes, { providers: offline });
+  assert.deepEqual([unread.actions, unread.ai.checks.length, unread.status], [unanswered, 0, 'partial'], 'nor is a case asked whose records could not be read');
+  const noTmdb = await looked(yes, { tmdb: { get: async (path) => { if (path.includes('?')) throw new Error('503'); return tmdb.get(path); } } });
+  assert.deepEqual(noTmdb.actions, unanswered);
+  // The model dies between the proposal and the check: nothing is written and the run says so.
+  const dead = await looked(() => { throw new AiError('down', { kind: 'unavailable', retryAfterMs: 7 * 3600000 }); });
+  assert.deepEqual([dead.actions, dead.status, dead.summary.stopped], [unanswered, 'partial', 'ai-unavailable']);
+  assert.deepEqual((await looked((c) => (c.ask === 'season' ? { answer: 2 } : yes(c)))).remembered, [], 'the move behind a refusal was never judged');
+});
+
+test('a refused write is settled: the group is remembered as blocked', async () => {
+  const { s3, s4, kk3 } = diplomat();
+  const memory = new Map();
+  const own = { ...s4, tmdb_season_number: 4 };
+  await runCatalogAudit({ db: fakeDb([s3, own], memory), ai: scripted([{ type: 'move_source', sourceId: kk3.id, reason: 'r' }], () => ({ answer: 'same' })), tmdb, providers,
+    config: { ...settings, catalogAuditMemoryMode: 'dry-run' }, log: () => {} });
+  assert.deepEqual([...memory.values()].map((m) => m.outcome), ['blocked']);
+});
+
+test('refusedBy: what each kind of answer allows', () => {
+  const move = { type: 'move_source' };
+  for (const [draft, answer, gate] of [
+    [move, { answer: 'other-work' }, null], [move, { answer: 'other-part' }, null], [move, { answer: 'same' }, 'check:same'], [move, { answer: 'unsure' }, 'check:unsure'],
+    [{ ...move, basis: 'season' }, { answer: 'other-part' }, null], [{ ...move, basis: 'season' }, { answer: 'other-work' }, 'check:other-work'],
+    [move, undefined, 'check-unanswered'], [move, { answer: null }, 'check:none'],
+    [{ type: 'merge_rows' }, { answer: 'same' }, null], [{ type: 'merge_rows' }, { answer: 'other-part' }, 'check:other-part'],
+    [{ type: 'set_season', season: 2 }, { answer: 2 }, null], [{ type: 'set_season', season: 2 }, { answer: '2' }, null], [{ type: 'set_season', season: 2 }, { answer: 3 }, 'check:season-3'],
+    [{ type: 'set_season', season: 0 }, { answer: null }, 'check:season-none']
+  ]) assert.equal(refusedBy(draft, answer), gate, JSON.stringify([draft, answer]));
+});
+
+test('peopleInCommon ignores order, accents and placeholders, and says when a side names nobody', () => {
+  const cast = (...names) => [{ cast: names }];
+  assert.equal(peopleInCommon(cast('Lee Byung-hun', 'Trấn Thành'), cast('Byung Hun Lee', 'Tran Thanh')), 2);
+  assert.equal(peopleInCommon(cast('Kim Su Hyun'), [{ cast: [], director: ['Kim Su Hyun (I)'] }]), 1);
+  assert.equal(peopleInCommon(cast('Đang cập nhật'), cast('A B')), 'unknown');
+  assert.equal(peopleInCommon(cast('A B'), cast('C D')), 0);
+  assert.equal(peopleInCommon(cast('Minh Anh', 'Nguyễn Minh Anh'), cast('Nguyen Minh Anh')), 1, 'one person spelled twice');
+});
+
+test('a retired record is described by what was stored; a side with nothing more is not asked about', async () => {
+  const { s4, kk3 } = diplomat();
+  const draft = draftCheck({ type: 'move_source', sourceId: kk3.id }, createState([s4]));
+  const gone = Object.assign(new Error('gone'), { status: 404 });
+  const answer = (kk, nc) => new Map([['kkphim', { detail: kk }], ['nguonc', { detail: nc }]]);
+  const known = async () => ({ normalized: { title: 'T', overview: '<p>Nội   dung</p>', streams: [{ server_data: [{ filename: 'Tập 1' }] }], actors: [{ name: 'A B' }], countries: [{ name: 'Mỹ' }] } });
+  const shaped = async (kk, nc) => buildCase('c1', draft, await gatherEvidence([draft], { providers: answer(kk, nc), tmdb }));
+  const fine = await shaped(known, known);
+  assert.deepEqual([fine.side_a[0].plot, fine.side_a[0].file, fine.side_a[0].cast, fine.side_a[0].country], ['Nội dung', 'Tập 1', ['A B'], ['Mỹ']]);
+  assert.equal(await shaped(async () => { throw gone; }, known), NO_RECORD);
+  assert.equal(await shaped(known, async () => { throw gone; }), NO_RECORD);
+  assert.equal(await shaped(known, async () => { throw new Error('503'); }), null, 'not read is not gone');
+  assert.deepEqual(recordFacts(draft.a[0], null), { provider: 'kkphim', slug: 'nha-ngoai-giao-phan-3', claims: 'tv:' + DIPLOMAT + ':S3', title: 'Nhà Ngoại Giao (Phần 3)', original: 'The Diplomat (Season 3)', year: 2025 });
+  assert.deepEqual(entryFacts('movie:1', null), { id: 'movie:1', missing: true });
+});
+
+test('a record the provider has dropped is a refusal, remembered; it does not make the run a failed one', async () => {
+  const gone = new Map([...providers, ['kkphim', { detail: async () => { throw Object.assign(new Error('gone'), { status: 404 }); } }]]);
+  const result = await looked(yes, { providers: gone });
+  assert.deepEqual([result.actions.at(-1), result.status], [['move_source', 'blocked', 'check:no-record'], 'done']);
+});
+
+test('the gate: a pinned page lets go only of the record whose move the audit still owes it', () => {
+  const { s3, s4, kk3 } = diplomat();
+  const move = (over) => verdictOf([s3, { ...s4, tmdb_season_number: 4, tmdb_identity_pinned: true, ...over }], { type: 'move_source', sourceId: kk3.id });
+  assert.equal(move({}), 'pinned');
+  assert.equal(move({ unfinished_moves: [String(kk3.id)] }), 'ok');
+  assert.equal(move({ unfinished_moves: [String(kk3.id + 1)] }), 'pinned');
+});
+
+test('packCases keeps to six cases and the token budget; an answer about a case not sent is dropped', () => {
+  const cases = Array.from({ length: 8 }, (_, i) => ({ cid: 'c' + i }));
+  assert.deepEqual(packCases(cases).map((p) => p.length), [6, 2]);
+  assert.deepEqual(packCases(cases.slice(0, 3).map((c) => ({ ...c, pad: 'x'.repeat(30000) }))).map((p) => p.length), [1, 1, 1]);
+  assert.deepEqual([...parseCheckAnswer({ cases: [{ cid: 'c1', answer: 'same' }, { cid: 'c1', answer: 'unsure' }, { cid: 'zz', answer: 'same' }] }, cases)].map(([cid, a]) => [cid, a.answer]), [['c1', 'same']]);
+  assert.throws(() => parseCheckAnswer({}, cases), (e) => e.permanent === true);
+});
+
+
 // ---- group memory --------------------------------------------------------------------------
 
 test('groupHash ignores order and usage counts, changes with a source', () => {
@@ -622,7 +826,7 @@ test('memory: blocked is remembered, a group with an applied or dry-run action i
   assert.deepEqual([...bad.values()].map((m) => m.outcome), ['blocked']);
 
   const good = new Map();
-  await runCatalogAudit({ db: fakeDb([s3, s4], good), ai: answerWith([{ type: 'set_season', movieId: 'a4', season: 4, reason: 'r' }, { type: 'move_source', sourceId: kk3.id, reason: 'r' }]), tmdb, config: memorySettings({ catalogAuditMode: 'dry-run' }), log: () => {} });
+  await runCatalogAudit({ db: fakeDb([s3, s4], good), ai: scripted(diplomatFixes(kk3)), tmdb, providers, config: memorySettings({ catalogAuditMode: 'dry-run' }), log: () => {} });
   assert.equal(good.size, 0, 'a group the model got an action out of is not remembered');
 });
 

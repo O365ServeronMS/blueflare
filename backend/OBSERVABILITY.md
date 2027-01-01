@@ -131,7 +131,7 @@ violation in an upsert repeating every cycle.
 | `[worker] ai quota ledger save failed\|could not load` (warn) | ledger counted in memory until it recovers | persistent |
 | `[ai] attempt role=… provider=… model=… key=k1 error="…" status=… ms=… out=… [detail="…"]` | one failed attempt (successes not logged); `bad JSON: invalid JSON` is asked once more, `detail` shows where the answer broke | same pair failing for hours; the pass's own `ai failed` line right after a `bad JSON`: the second answer was broken too |
 | `[worker] catalog audit run=N mode=… rows=… groups=… loadMs=…` | audit started | |
-| `[worker] catalog audit run=N done\|partial\|failed statuses={…} requests=… [aiWaitMs=…] [memory=… memorySkipped=… memoryWouldSkip=…]` | audit finished | `failed`, or `failedPacks` |
+| `[worker] catalog audit run=N done\|partial\|failed statuses={…} requests=… [aiWaitMs=…] [check={…}] [memory=… memorySkipped=… memoryWouldSkip=…]` | audit finished; `check` counts the second look: cases, allowed, refused, unanswered, requests per model that served | `failed`, `failedPacks`, or `unanswered` near `cases` |
 | `[worker] catalog audit run=N waiting <s>s for the model: <reason>` | 9router has no usable model; the run waits and asks again | repeated: ChatGPT quota or login in 9router |
 | `[worker] catalog audit loop stopped unexpectedly` (error) | the audit loop died | any |
 

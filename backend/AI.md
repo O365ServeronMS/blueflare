@@ -4,7 +4,7 @@ Owns: the AI module (`backend/src/ai/`): call API, roles, routing, fallback, quo
 Not here: what the callers do with answers ([IDENTITY.md](IDENTITY.md)).
 
 Every model call goes through `backend/src/ai/` (root `CLAUDE.md`). Callers today: the TMDB AI match
-(role `MATCH`, `tmdbMatchAi.js`), the weekly catalog audit (role `DEDUPE`, `catalogAudit.js`), missing
+(role `MATCH`, `tmdbMatchAi.js`), the weekly catalog audit (role `DEDUPE`, `catalogAudit.js`, `catalogAuditCheck.js`), missing
 descriptions (role `DESCRIBE`, `tmdbDescriptionsSync.js`) and review summaries (role `REVIEW`, `reviewSummarySync.js`).
 
 ## Calling it
@@ -30,7 +30,8 @@ pair, a throw with `.permanent` counts as a content refusal), `estTokens`, `sign
 `only: { provider, model }`.
 
 Result (`AiResult`): `text`, `data` (json), `value` (what `accept` returned, else text/data),
-`model`, `provider`, `key` (`k1`, never the key), `usage { promptTokens, completionTokens,
+`model`, `served` (the model the answer names, `null` when it names none: a combo hides it), `provider`,
+`key` (`k1`, never the key), `usage { promptTokens, completionTokens,
 thoughtTokens, totalTokens, cost }`, `attempts [{ provider, model, reason }]`.
 
 Errors: only `AiError`, with `attempts` and `kind`:

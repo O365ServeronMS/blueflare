@@ -532,6 +532,9 @@ export function resetProviderIdentityCursor() {
  * providerIdentitySync later decides it (the ids stay in the source metadata). A missing key, an
  * exhausted per-cycle budget or a failed lookup also strip the tuple: unverified ids are never written.
  * One TMDB lookup per row that is about to be filled, cached by title for the process.
+ * `relocate` (the audit moving a record, as upsertCanonical's): the page it is on now vouches for nothing, so its ids are
+ * checked as a new record's; a TMDB that fails to answer throws (with none configured they are stripped). Few and never
+ * repeated, those lookups are outside the budget.
  */
 export function createUpsertIdentityGuard({ settings = config, db = pool, client = null } = {}) {
   const budget = Math.max(0, settings.providerTmdbLookupsPerCycle ?? 0);
@@ -542,7 +545,7 @@ export function createUpsertIdentityGuard({ settings = config, db = pool, client
   // The imdb id stays usable to find the film's own row (a provider's wrong year is common) but is not stored.
   const unverified = (record) => ({ ...strip(record), imdbUnverified: true });
 
-  const guard = async (incoming) => {
+  const guard = async (incoming, { relocate = false } = {}) => {
     if (settings.providerTmdbVerify === false) return incoming;
     const view = upsertIdentityView(incoming, settings);
     const id = Number(view.tmdbId);
@@ -558,7 +561,7 @@ export function createUpsertIdentityGuard({ settings = config, db = pool, client
       [incoming.provider, incoming.providerSlug, incoming.providerMovieId]
     ).catch(() => ({ rows: [] }))).rows[0];
     // The upsert will give this record a page of its own on the strength of this id: check it as for a new record.
-    const replaced = recordReplaced(existing, existing?.source_year, view);
+    const replaced = relocate || recordReplaced(existing, existing?.source_year, view);
     if (existing && !replaced) {
       if (existing.tmdb_identity_pinned === true) return incoming;
       const empty = existing.tmdb_id === null || existing.tmdb_id === undefined;
@@ -569,7 +572,7 @@ export function createUpsertIdentityGuard({ settings = config, db = pool, client
     const year = (replaced ? null : existing?.year) ?? incoming.year;
     // Written without an answer the record would stay on the other film's page, with nothing left to tell it by.
     const unanswered = () => {
-      if (replaced) throw new Error('TMDB did not confirm the film that replaced ' + incoming.providerSlug + '; asked again next time');
+      if (replaced) throw new Error('TMDB did not confirm the film ' + (relocate ? 'moved with ' : 'that replaced ') + incoming.providerSlug + '; asked again next time');
       return unverified(incoming);
     };
     const key = mediaType + ':' + id;
@@ -577,8 +580,10 @@ export function createUpsertIdentityGuard({ settings = config, db = pool, client
     if (body === undefined) {
       const ready = Boolean(tmdb) || Boolean(settings.tmdbEnabled !== false && settings.tmdbApiKey);
       if (!ready) return strip(incoming); // no TMDB at all: nothing will ever check the imdb id either
-      if (used >= budget) return unanswered();
-      used += 1;
+      if (!relocate) {
+        if (used >= budget) return unanswered();
+        used += 1;
+      }
       tmdb ??= createTmdbClient({ concurrency: 2 });
       try { body = await tmdb.get('/' + mediaType + '/' + id, { language: '' }); } catch { return unanswered(); }
       if (body === undefined) return unanswered();

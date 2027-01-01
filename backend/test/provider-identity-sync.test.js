@@ -376,6 +376,19 @@ test('upsert guard: a record the provider turned into another film is checked by
   await assert.rejects(guardHarness({ existing, settings: { providerTmdbLookupsPerCycle: 0 } }).guard(remake), /did not confirm/);
 });
 
+test('upsert guard: a record the audit moves is checked as a new one, whatever its old page holds', async () => {
+  const existing = { year: 2018, tmdb_id: 10, tmdb_media_type: 'movie', tmdb_season_number: null, tmdb_identity_pinned: false, source_year: '2018' };
+  const relocate = { relocate: true };
+  const wrong = { bodies: { '/movie/10': { title: 'X', release_date: '1950-01-01' } } };
+  assert.equal((await guardHarness({ existing, ...wrong }).guard(incomingFilm())).tmdbId, 10, 'staying, its page vouches for it');
+  for (const page of [existing, { ...existing, tmdb_identity_pinned: true }, { ...existing, tmdb_id: null }]) {
+    assert.equal((await guardHarness({ existing: page, ...wrong }).guard(incomingFilm(), relocate)).tmdbId, null);
+  }
+  await assert.rejects(guardHarness({ existing }).guard(incomingFilm(), relocate), /did not confirm the film moved/);
+  const spent = guardHarness({ existing, ...wrong, settings: { providerTmdbLookupsPerCycle: 0 } });
+  assert.equal((await spent.guard(incomingFilm(), relocate)).tmdbId, null, 'asked although the sync spent the cycle\'s lookups');
+});
+
 test('upsert guard: a tv season is checked against that season\'s air date', async () => {
   const body = { first_air_date: '2010-01-01', seasons: [{ season_number: 2, air_date: '2020-03-01' }] };
   const ok = guardHarness({ bodies: { '/tv/7': body } });

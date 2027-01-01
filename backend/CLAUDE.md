@@ -17,7 +17,8 @@ Not obvious from the names:
   snapshot, page keys, rebuild, revalidate.
 - `syncSkip.js` holds the summary-fallback rule; `ratingSort.js` the type filters and order of every list.
 - `identity.js` is title matching and season parsing; `tmdbIdentity.js` is the identity write path.
-- `catalogAudit.js` owns `catalogLock`; its `Extract`, `Gate` and `Apply` files are detectors, pure gate, writes.
+- `catalogAudit.js` owns `catalogLock`; its `Extract`, `Gate`, `Check` and `Apply` files are detectors, pure gate,
+  second look, writes.
 - `scripts/` (DB scripts) and `tools/` are not in the image; run them inside the worker with
   `docker cp` ([IDENTITY.md](IDENTITY.md#scripts)).
 
@@ -60,7 +61,7 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
   pinned row, a type conflict or a tuple another row holds. It never re-points a source attached to
   another row, except a record the provider turned into another film (`recordReplaced`). Every upsert
   runs through `createUpsertIdentityGuard`; a tuple that fails or cannot be checked is stripped so the
-  provider pass decides it later.
+  provider pass decides it later (a record changing pages is not written at all).
 - A provider id is never trusted on its own: providers send one id for unrelated films. An id held by a row
   that is a different work (`differentWork`) neither attaches the record to that row nor fills its own. Nor is a
   provider's season: one the record's title does not back is held against TMDB's dates before it is used.
@@ -83,7 +84,8 @@ Details and the pass order: [IDENTITY.md](IDENTITY.md). The rules:
 - Catalog audit: the model only names actions on ids of its own group; the pure gate checks each and a
   refused model action refuses the model's later ones (a refused rule action refuses nothing else);
   `report` is never applied; apply holds `catalogLock` (shared with the sync cycle) and writes at most
-  `CATALOG_AUDIT_MAX_ACTIONS` a run.
+  `CATALOG_AUDIT_MAX_ACTIONS` a run. No move, merge or season is written unless two separate askings about the
+  records themselves allow it (`catalogAuditCheck.js`): the model states facts, code decides, anything missing means no write.
 - Season inference never assigns a `multi-season-span`; declines are not retried for
   `BLOCK_RETRY_DAYS` (constant, 30 days).
 - Undo scripts write the DB only; invalidate the affected slugs afterwards. A snapshot row goes back through
